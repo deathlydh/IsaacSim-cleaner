@@ -1,0 +1,273 @@
+{
+  "engine": "opencv_pixel_v1",
+  "single_class_exact_match": "42/42",
+  "single_class_accuracy_pct": 100.0,
+  "clean_frames_pass": "12/12",
+  "occlusion_classification_pass": "15/15",
+  "latency_ms": {
+    "mean": 19.87,
+    "p95": 27.79,
+    "max": 41.35
+  },
+  "per_class": {
+    "dry_snow": {
+      "exact": 6,
+      "total": 6,
+      "accuracy_pct": 100.0,
+      "mean_ms": 17.02
+    },
+    "wet_snow": {
+      "exact": 6,
+      "total": 6,
+      "accuracy_pct": 100.0,
+      "mean_ms": 16.76
+    },
+    "ice_patch": {
+      "exact": 6,
+      "total": 6,
+      "accuracy_pct": 100.0,
+      "mean_ms": 16.47
+    },
+    "large_obstacle": {
+      "exact": 12,
+      "total": 12,
+      "accuracy_pct": 100.0,
+      "mean_ms": 22.15
+    },
+    "dry_trash": {
+      "exact": 6,
+      "total": 6,
+      "accuracy_pct": 100.0,
+      "mean_ms": 25.94
+    },
+    "wet_hazard": {
+      "exact": 6,
+      "total": 6,
+      "accuracy_pct": 100.0,
+      "mean_ms": 29.17
+    }
+  },
+  "occlusion_sweep": [
+    {
+      "lighting": "day",
+      "simulated_pct": 0.0,
+      "estimated_pct": 0.0,
+      "sensor_fouled": false,
+      "expected_fouled": false,
+      "pass": true
+    },
+    {
+      "lighting": "day",
+      "simulated_pct": 20.0,
+      "estimated_pct": 17.97,
+      "sensor_fouled": false,
+      "expected_fouled": false,
+      "pass": true
+    },
+    {
+      "lighting": "day",
+      "simulated_pct": 50.0,
+      "estimated_pct": 45.98,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "day",
+      "simulated_pct": 75.0,
+      "estimated_pct": 71.65,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "day",
+      "simulated_pct": 95.0,
+      "estimated_pct": 97.8,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "dusk",
+      "simulated_pct": 0.0,
+      "estimated_pct": 0.0,
+      "sensor_fouled": false,
+      "expected_fouled": false,
+      "pass": true
+    },
+    {
+      "lighting": "dusk",
+      "simulated_pct": 20.0,
+      "estimated_pct": 18.24,
+      "sensor_fouled": false,
+      "expected_fouled": false,
+      "pass": true
+    },
+    {
+      "lighting": "dusk",
+      "simulated_pct": 50.0,
+      "estimated_pct": 46.66,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "dusk",
+      "simulated_pct": 75.0,
+      "estimated_pct": 72.12,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "dusk",
+      "simulated_pct": 95.0,
+      "estimated_pct": 97.88,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "night",
+      "simulated_pct": 0.0,
+      "estimated_pct": 0.0,
+      "sensor_fouled": false,
+      "expected_fouled": false,
+      "pass": true
+    },
+    {
+      "lighting": "night",
+      "simulated_pct": 20.0,
+      "estimated_pct": 18.42,
+      "sensor_fouled": false,
+      "expected_fouled": false,
+      "pass": true
+    },
+    {
+      "lighting": "night",
+      "simulated_pct": 50.0,
+      "estimated_pct": 45.75,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "night",
+      "simulated_pct": 75.0,
+      "estimated_pct": 72.4,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    },
+    {
+      "lighting": "night",
+      "simulated_pct": 95.0,
+      "estimated_pct": 98.03,
+      "sensor_fouled": true,
+      "expected_fouled": true,
+      "pass": true
+    }
+  ],
+  "before_after": [
+    {
+      "site_id": "street_plaza",
+      "kind": "dry_snow",
+      "before_score": 63.54,
+      "after_score": 100.0,
+      "improvement_pct": 36.46,
+      "verified_clean": true
+    },
+    {
+      "site_id": "street_plaza",
+      "kind": "wet_snow",
+      "before_score": 64.72,
+      "after_score": 100.0,
+      "improvement_pct": 35.28,
+      "verified_clean": true
+    },
+    {
+      "site_id": "campus_hall",
+      "kind": "dry_trash",
+      "before_score": 73.84,
+      "after_score": 100.0,
+      "improvement_pct": 26.16,
+      "verified_clean": true
+    }
+  ],
+  "samples": [
+    {
+      "file": "street_plaza_winter_snow_ice.jpg",
+      "site_id": "street_plaza",
+      "lighting": "day",
+      "detections": [
+        "dry_snow",
+        "ice_patch"
+      ],
+      "cleanliness_score": 19.64,
+      "sensor_occlusion_pct": 0.0,
+      "recommended_action": "slow_ice",
+      "processing_ms": 13.5
+    },
+    {
+      "file": "street_plaza_wet_snow_cone_night.jpg",
+      "site_id": "street_plaza",
+      "lighting": "night",
+      "detections": [
+        "wet_snow",
+        "large_obstacle"
+      ],
+      "cleanliness_score": 32.97,
+      "sensor_occlusion_pct": 0.0,
+      "recommended_action": "bypass_obstacle",
+      "processing_ms": 13.08
+    },
+    {
+      "file": "street_plaza_sensor_fouled_dusk.jpg",
+      "site_id": "street_plaza",
+      "lighting": "dusk",
+      "detections": [
+        "wet_snow"
+      ],
+      "cleanliness_score": 36.89,
+      "sensor_occlusion_pct": 63.11,
+      "recommended_action": "activate_heater_or_dock",
+      "processing_ms": 19.73
+    },
+    {
+      "file": "street_plaza_cleared_after.jpg",
+      "site_id": "street_plaza",
+      "lighting": "day",
+      "detections": [],
+      "cleanliness_score": 100.0,
+      "sensor_occlusion_pct": 0.0,
+      "recommended_action": "continue",
+      "processing_ms": 14.3
+    },
+    {
+      "file": "campus_hall_trash_puddle.jpg",
+      "site_id": "campus_hall",
+      "lighting": "day",
+      "detections": [
+        "wet_hazard",
+        "dry_trash"
+      ],
+      "cleanliness_score": 50.52,
+      "sensor_occlusion_pct": 0.0,
+      "recommended_action": "bypass_obstacle",
+      "processing_ms": 19.76
+    },
+    {
+      "file": "campus_hall_backpack_obstacle.jpg",
+      "site_id": "campus_hall",
+      "lighting": "day",
+      "detections": [
+        "large_obstacle"
+      ],
+      "cleanliness_score": 77.68,
+      "sensor_occlusion_pct": 0.0,
+      "recommended_action": "bypass_obstacle",
+      "processing_ms": 20.02
+    }
+  ]
+}
