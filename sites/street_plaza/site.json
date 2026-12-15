@@ -1,8 +1,14 @@
 {
   "site_id": "street_plaza",
-  "name": "Улица · Зима — Снегоуборка площади и аллеи кампуса",
-  "environment": "outdoor_winter",
-  "attachment_type": "snow_plow_auger",
+  "name": "Улица — Площадь и аллея кампуса (Зима: Снег / Осень: Листодув)",
+  "environment": "outdoor_all_season",
+  "default_season": "winter",
+  "supported_seasons": ["winter", "autumn"],
+  "season_attachments": {
+    "winter": "snow_blower_plow",
+    "autumn": "leaf_blower"
+  },
+  "attachment_type": "snow_blower_plow",
   "uses_hopper": false,
   "default_cleaning_mode": "snow_blower",
   "bounds_m": {
@@ -15,18 +21,19 @@
     "ceiling_z": 18.0
   },
   "dock_station": {
-    "id": "DOCK_WINTER",
-    "label": "Тёплая станция зарядки и оттайки датчиков",
+    "id": "DOCK_WIRELESS_PAD",
+    "label": "Беспроводная зарядная плита с подогревом (Yarbo-style)",
+    "type": "wireless_heated_pad",
     "x": -17.2,
     "y": -10.8,
     "yaw_deg": 0.0,
     "approach_x": -14.8,
     "approach_y": -10.8,
-    "capabilities": ["charge", "deice_sensors", "auger_defrost"]
+    "capabilities": ["wireless_charge", "deice_sensors", "auger_defrost"]
   },
   "snow_dump_zones": [
-    {"id": "DUMP_SOUTH", "label": "Зона отвала снега (Юг)", "rect_m": [-8.0, -13.5, 8.0, -11.4]},
-    {"id": "DUMP_NORTH", "label": "Газон сброса снега (Север)", "rect_m": [-16.0, 12.0, 16.0, 13.6]}
+    {"id": "DUMP_SOUTH", "label": "Зона сброса снега / листвы (Юг)", "rect_m": [-8.0, -13.5, 8.0, -11.4]},
+    {"id": "DUMP_NORTH", "label": "Газон сброса снега / листвы (Север)", "rect_m": [-16.0, 12.0, 16.0, 13.6]}
   ],
   "robot_spawn": {
     "x": -17.2,
@@ -39,6 +46,7 @@
       "code": "E1",
       "name": "Входная группа кампуса",
       "default_mode": "snow_plow",
+      "autumn_mode": "leaf_blow",
       "priority": 1,
       "color": "#38bdf8",
       "rect_m": [-18.0, -8.0, -7.5, 3.0]
@@ -46,8 +54,9 @@
     {
       "id": "S1",
       "code": "S1",
-      "name": "Главная площадь (сугробы)",
+      "name": "Главная площадь",
       "default_mode": "snow_blower",
+      "autumn_mode": "leaf_blow",
       "priority": 2,
       "color": "#818cf8",
       "rect_m": [-7.0, -10.8, 7.5, 3.5]
@@ -55,8 +64,9 @@
     {
       "id": "G1",
       "code": "G1",
-      "name": "Сквер со скамейками (мокрый снег)",
+      "name": "Сквер со скамейками",
       "default_mode": "turbo",
+      "autumn_mode": "turbo",
       "priority": 3,
       "color": "#f59e0b",
       "rect_m": [8.0, -10.8, 17.5, 3.5]
@@ -66,6 +76,7 @@
       "code": "P1",
       "name": "Центральная пешеходная аллея",
       "default_mode": "snow_blower",
+      "autumn_mode": "leaf_blow",
       "priority": 4,
       "color": "#a78bfa",
       "rect_m": [-17.5, 4.5, 17.5, 11.4]
@@ -75,8 +86,8 @@
     {"id": "lamp_1", "kind": "street_lamp", "label": "Фонарь 1", "x": -11.0, "y": 3.8, "w": 0.6, "h": 0.6},
     {"id": "lamp_2", "kind": "street_lamp", "label": "Фонарь 2", "x": 0.0, "y": 3.8, "w": 0.6, "h": 0.6},
     {"id": "lamp_3", "kind": "street_lamp", "label": "Фонарь 3", "x": 11.0, "y": 3.8, "w": 0.6, "h": 0.6},
-    {"id": "tree_1", "kind": "tree_planter", "label": "Заснеженная клумба 1", "x": -4.0, "y": -4.5, "w": 2.2, "h": 2.2},
-    {"id": "tree_2", "kind": "tree_planter", "label": "Заснеженная клумба 2", "x": 12.5, "y": -4.5, "w": 2.2, "h": 2.2},
+    {"id": "tree_1", "kind": "tree_planter", "label": "Клумба 1", "x": -4.0, "y": -4.5, "w": 2.2, "h": 2.2},
+    {"id": "tree_2", "kind": "tree_planter", "label": "Клумба 2", "x": 12.5, "y": -4.5, "w": 2.2, "h": 2.2},
     {"id": "bench_s1", "kind": "bench", "label": "Уличная скамейка 1", "x": 2.0, "y": -9.0, "w": 2.6, "h": 0.9},
     {"id": "bench_s2", "kind": "bench", "label": "Уличная скамейка 2", "x": 12.5, "y": -9.0, "w": 2.6, "h": 0.9},
     {"id": "bench_s3", "kind": "bench", "label": "Скамейка аллеи", "x": -5.0, "y": 11.8, "w": 2.6, "h": 0.9},
@@ -90,16 +101,25 @@
     "hold_s": 2.5
   },
   "default_targets": [
-    {"id": "snow_01", "zone_id": "E1", "kind": "dry_snow", "label": "Свежий сухой снег у входа", "x": -13.0, "y": -4.5, "radius_m": 1.10, "depth_cm": 9.0},
-    {"id": "snow_02", "zone_id": "E1", "kind": "wet_snow", "label": "Утоптанный мокрый снег", "x": -10.0, "y": -0.5, "radius_m": 0.95, "depth_cm": 12.0},
-    {"id": "snow_03", "zone_id": "S1", "kind": "dry_snow", "label": "Перемёт у клумбы", "x": -1.5, "y": -6.0, "radius_m": 1.35, "depth_cm": 14.0},
-    {"id": "snow_04", "zone_id": "S1", "kind": "ice_patch", "label": "Участок наледи", "x": 3.2, "y": -2.5, "radius_m": 0.85, "depth_cm": 2.0},
-    {"id": "snow_05", "zone_id": "S1", "kind": "dry_snow", "label": "Снежный нанос на площади", "x": 4.8, "y": 1.0, "radius_m": 1.20, "depth_cm": 11.0},
-    {"id": "snow_06", "zone_id": "G1", "kind": "wet_snow", "label": "Тяжёлый мокрый сугроб в сквере", "x": 10.2, "y": -6.8, "radius_m": 1.30, "depth_cm": 16.0},
-    {"id": "snow_07", "zone_id": "G1", "kind": "wet_snow", "label": "Снежная каша у скамеек", "x": 15.0, "y": -2.0, "radius_m": 1.00, "depth_cm": 10.0},
-    {"id": "snow_08", "zone_id": "G1", "kind": "large_obstacle", "label": "Дорожный конус в снегу", "x": 11.2, "y": 1.2, "radius_m": 0.40, "depth_cm": 0.0},
-    {"id": "snow_09", "zone_id": "P1", "kind": "dry_snow", "label": "Сугроб на аллее (запад)", "x": -9.5, "y": 7.8, "radius_m": 1.40, "depth_cm": 13.0},
-    {"id": "snow_10", "zone_id": "P1", "kind": "ice_patch", "label": "Гололёд на аллее", "x": 5.5, "y": 8.4, "radius_m": 0.90, "depth_cm": 2.5},
-    {"id": "snow_11", "zone_id": "P1", "kind": "wet_snow", "label": "Мокрый снег у выхода с аллеи", "x": 13.8, "y": 7.0, "radius_m": 1.25, "depth_cm": 14.0}
+    {"id": "snow_01", "zone_id": "E1", "kind": "dry_snow", "label": "Свежий сухой снег у входа", "x": -13.0, "y": -4.5, "radius_m": 1.15, "depth_cm": 12.0},
+    {"id": "snow_02", "zone_id": "E1", "kind": "wet_snow", "label": "Утоптанный мокрый снег", "x": -10.0, "y": -0.5, "radius_m": 1.00, "depth_cm": 15.0},
+    {"id": "snow_03", "zone_id": "S1", "kind": "dry_snow", "label": "Глубокий перемёт у клумбы", "x": -1.5, "y": -6.0, "radius_m": 1.40, "depth_cm": 22.0},
+    {"id": "snow_04", "zone_id": "S1", "kind": "ice_patch", "label": "Участок наледи", "x": 3.2, "y": -2.5, "radius_m": 0.90, "depth_cm": 2.0},
+    {"id": "snow_05", "zone_id": "S1", "kind": "dry_snow", "label": "Снежный нанос на площади", "x": 4.8, "y": 1.0, "radius_m": 1.25, "depth_cm": 18.0},
+    {"id": "snow_06", "zone_id": "G1", "kind": "wet_snow", "label": "Тяжёлый мокрый сугроб в сквере", "x": 10.2, "y": -6.8, "radius_m": 1.35, "depth_cm": 24.0},
+    {"id": "snow_07", "zone_id": "G1", "kind": "wet_snow", "label": "Снежная каша у скамеек", "x": 15.0, "y": -2.0, "radius_m": 1.05, "depth_cm": 14.0},
+    {"id": "snow_08", "zone_id": "G1", "kind": "large_obstacle", "label": "Дорожный конус в снегу", "x": 11.2, "y": 1.2, "radius_m": 0.42, "depth_cm": 0.0},
+    {"id": "snow_09", "zone_id": "P1", "kind": "dry_snow", "label": "Сугроб на аллее (запад)", "x": -9.5, "y": 7.8, "radius_m": 1.45, "depth_cm": 20.0},
+    {"id": "snow_10", "zone_id": "P1", "kind": "ice_patch", "label": "Гололёд на аллее", "x": 5.5, "y": 8.4, "radius_m": 0.95, "depth_cm": 2.5},
+    {"id": "snow_11", "zone_id": "P1", "kind": "wet_snow", "label": "Мокрый снег у выхода с аллеи", "x": 13.8, "y": 7.0, "radius_m": 1.30, "depth_cm": 19.0}
+  ],
+  "autumn_targets": [
+    {"id": "leaf_01", "zone_id": "E1", "kind": "leaves", "label": "Скопление листьев у входа", "x": -13.0, "y": -4.5, "radius_m": 1.20},
+    {"id": "leaf_02", "zone_id": "S1", "kind": "leaves", "label": "Ковёр листвы у клумбы", "x": -1.5, "y": -6.0, "radius_m": 1.50},
+    {"id": "leaf_03", "zone_id": "S1", "kind": "leaves", "label": "Листья на главной площади", "x": 4.8, "y": 1.0, "radius_m": 1.30},
+    {"id": "leaf_04", "zone_id": "G1", "kind": "leaves", "label": "Плотная куча листьев в сквере", "x": 10.2, "y": -6.8, "radius_m": 1.45},
+    {"id": "leaf_05", "zone_id": "G1", "kind": "large_obstacle", "label": "Дорожный конус", "x": 11.2, "y": 1.2, "radius_m": 0.42},
+    {"id": "leaf_06", "zone_id": "P1", "kind": "leaves", "label": "Листва на центральной аллее", "x": -9.5, "y": 7.8, "radius_m": 1.40},
+    {"id": "leaf_07", "zone_id": "P1", "kind": "leaves", "label": "Наметённая листва у выхода", "x": 13.8, "y": 7.0, "radius_m": 1.35}
   ]
 }

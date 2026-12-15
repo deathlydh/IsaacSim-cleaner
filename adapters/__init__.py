@@ -9,6 +9,7 @@ from adapters.base import (
     NavigationResult,
     ResourceState,
     RobotPose,
+    SeasonPreset,
     ServiceActionResult,
 )
 
@@ -22,5 +23,6 @@ __all__ = [
     "NavigationResult",
     "ResourceState",
     "RobotPose",
+    "SeasonPreset",
     "ServiceActionResult",
 ]

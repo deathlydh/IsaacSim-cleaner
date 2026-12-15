@@ -1,12 +1,12 @@
 """Shared CleanerHAL protocol for Sim-to-Real parity across Mock, Isaac Sim, and Real CleanBot S1.
 
-Implements the 3-module swappable hardware architecture (docs/concept_sketch.jpg):
-  1. DriveBase (black 4WD rover chassis)        -> locomotion only (cmd_vel, odom, battery, E-STOP)
-  2. PerceptionDeck (top red sensor/ECU rack)   -> analyzes environment while base moves + monitors
-                                                   wet-snow sensor occlusion & optical heater
-  3. CleaningAttachment (front violet L-unit)   -> quick-swap front implement with strict motion interlock:
-       - snow_plow_auger (priority #1, street winter): plow blade / rotary auger + discharge chute (NO vacuum)
-       - indoor_vacuum   (module #2, campus indoor):   side brushes + dry vacuum + debris hopper
+Implements the Yarbo-Core-inspired 3-module swappable tracked architecture:
+  1. DriveBase (black rubber-tracked Yarbo Core chassis) -> locomotion only (cmd_vel, odom, battery, E-STOP, wireless charging pad)
+  2. PerceptionDeck (top red RTK-GNSS + LiDAR + camera rack) -> analyzes while base moves + monitors wet-snow optic fouling & heater
+  3. CleaningAttachment (front violet quick-hitch module) -> strict motion interlock, 3 swappable implements:
+       - snow_blower_plow (priority #1, winter outdoor): rotary snow auger (throw 2..12 m) + bulldozer plow blade
+       - leaf_blower      (module #2, autumn outdoor):   high-velocity directional air blower (up to 305 km/h)
+       - indoor_vacuum    (module #3, campus indoor):    side brushes + dry vacuum + 35L debris hopper
 """
 from __future__ import annotations
 
@@ -19,17 +19,25 @@ import numpy as np
 
 
 class AttachmentType(str, Enum):
-    SNOW_PLOW_AUGER = "snow_plow_auger"  # Priority #1: Outdoor winter snow plow + rotary auger blower
-    INDOOR_VACUUM = "indoor_vacuum"      # Module #2: Indoor campus brushes + vacuum + hopper
+    SNOW_BLOWER_PLOW = "snow_blower_plow"  # Priority #1: Winter outdoor rotary snow blower + plow blade
+    LEAF_BLOWER = "leaf_blower"            # Module #2: Autumn outdoor high-velocity leaf blower
+    INDOOR_VACUUM = "indoor_vacuum"        # Module #3: Indoor campus brushes + dry vacuum + hopper
+
+
+class SeasonPreset(str, Enum):
+    WINTER = "winter"    # street_plaza with snowdrifts, wet snow, ice
+    AUTUMN = "autumn"    # street_plaza with fallen leaves & windrows
+    INDOOR = "indoor"    # campus_hall with dry trash, puddles (wet_hazard), obstacles
 
 
 class CleaningMode(str, Enum):
     IDLE = "idle"                  # attachment disengaged (transit / docked)
-    SNOW_PLOW = "snow_plow"        # blade down, pushes snow to edge / dump zone
-    SNOW_BLOWER = "snow_blower"    # rotary auger spinning, throws snow via discharge chute
+    SNOW_BLOWER = "snow_blower"    # rotary auger spinning, throws snow via chute (2..12 m)
+    SNOW_PLOW = "snow_plow"        # bulldozer blade down, pushes wet/loose snow to dump edge
+    LEAF_BLOW = "leaf_blow"        # directional air turbine blowing leaves to collection edge
     VACUUM_ECO = "vacuum_eco"      # indoor campus dry sweeping + vacuum
     VACUUM_TURBO = "vacuum_turbo"  # indoor campus heavy debris turbo pass
-    TURBO = "turbo"                # high-power snow blower or vacuum pass for heavy buildup
+    TURBO = "turbo"                # max power pass (heavy wet snow or thick leaf pile)
 
 
 @dataclass
@@ -50,12 +58,16 @@ class RobotPose:
 class ResourceState:
     battery_pct: float = 96.0
     voltage_v: float = 51.2
-    remaining_min: float = 82.0
+    remaining_min: float = 110.0
     charging: bool = False
-    # Outdoor snow metrics (snow_plow_auger)
+    wireless_pad_locked: bool = True
+    # Outdoor snow metrics (snow_blower_plow)
     snow_cleared_m3: float = 0.0
     snow_pushed_kg: float = 0.0
     blade_snow_load_pct: float = 0.0
+    # Outdoor leaf metrics (leaf_blower)
+    leaves_cleared_m2: float = 0.0
+    airflow_kmh: float = 0.0
     # Sensor winter health (wet snow sticking to camera/LiDAR)
     sensor_occlusion_pct: float = 0.0
     sensor_heater_active: bool = False
@@ -70,9 +82,12 @@ class ResourceState:
             "voltage_v": round(self.voltage_v, 2),
             "remaining_min": round(self.remaining_min, 1),
             "charging": bool(self.charging),
+            "wireless_pad_locked": bool(self.wireless_pad_locked),
             "snow_cleared_m3": round(self.snow_cleared_m3, 3),
             "snow_pushed_kg": round(self.snow_pushed_kg, 2),
             "blade_snow_load_pct": round(self.blade_snow_load_pct, 2),
+            "leaves_cleared_m2": round(self.leaves_cleared_m2, 2),
+            "airflow_kmh": round(self.airflow_kmh, 1),
             "sensor_occlusion_pct": round(self.sensor_occlusion_pct, 2),
             "sensor_heater_active": bool(self.sensor_heater_active),
             "hopper_fill_pct": round(self.hopper_fill_pct, 2),
@@ -85,20 +100,22 @@ class ResourceState:
 class ModuleStatus:
     """Explicit Sim-to-Real status of the 3 decoupled hardware modules."""
 
-    drive_base_moving: bool = False        # Black module: 4WD wheels moving (|vx| > 0.03 or |wz| > 0.05)
+    drive_base_moving: bool = False        # Black tracked base moving (|vx| > 0.03 or |wz| > 0.05)
     drive_base_ok: bool = True
-    perception_analyzing: bool = False     # Red module: active analysis gated on motion / scan
+    rtk_fix_ok: bool = True                # RTK-GNSS centimeter fix (outdoor) / LiDAR SLAM (indoor)
+    perception_analyzing: bool = False     # Red module analyzing while base moves / scans
     perception_ok: bool = True
-    perception_snow_fouled: bool = False   # True when wet snow sticks to camera/LiDAR (>45%)
-    attachment_type: str = AttachmentType.SNOW_PLOW_AUGER.value
-    attachment_coupled: bool = True        # Violet module: front quick-hitch locked
-    attachment_interlock_ok: bool = False  # True only when drive_base_moving & mode != idle & not estop
-    attachment_active: bool = False        # Auger/plow or vacuum/brushes physically running
+    perception_snow_fouled: bool = False   # True when wet snow sticks to optics (>=45%)
+    attachment_type: str = AttachmentType.SNOW_BLOWER_PLOW.value
+    attachment_coupled: bool = True        # Violet front Quick-Hitch locked
+    attachment_interlock_ok: bool = False  # True strictly when drive_base_moving & mode != idle & not estop
+    attachment_active: bool = False        # Auger/plow, air turbine, or vacuum/brushes physically active
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "drive_base_moving": bool(self.drive_base_moving),
             "drive_base_ok": bool(self.drive_base_ok),
+            "rtk_fix_ok": bool(self.rtk_fix_ok),
             "perception_analyzing": bool(self.perception_analyzing),
             "perception_ok": bool(self.perception_ok),
             "perception_snow_fouled": bool(self.perception_snow_fouled),
@@ -115,21 +132,24 @@ class CleanerTelemetry:
     resources: ResourceState = field(default_factory=ResourceState)
     modules: ModuleStatus = field(default_factory=ModuleStatus)
     site_id: str = "street_plaza"
-    attachment_type: str = AttachmentType.SNOW_PLOW_AUGER.value
+    season: str = SeasonPreset.WINTER.value
+    attachment_type: str = AttachmentType.SNOW_BLOWER_PLOW.value
     vx: float = 0.0
     vy: float = 0.0
     wz: float = 0.0
     connected: bool = True
     localization_ok: bool = True
-    localization_cov: float = 0.02
+    localization_cov: float = 0.015
     docked: bool = True
     servicing: bool = False
-    service_stage: str | None = None  # None|docking|deicing_sensors|emptying_hopper|charging
+    service_stage: str | None = None  # None|docking|deicing_sensors|emptying_hopper|wireless_charging
     dock_xy: tuple[float, float] = (-17.2, -10.8)
     cleaning_mode: str = CleaningMode.IDLE.value
     auger_active: bool = False
     plow_down: bool = False
     chute_angle_deg: float = 45.0
+    throw_distance_m: float = 6.0
+    blower_active: bool = False
     brushes_active: bool = False
     led_color: str = "blue"  # green|cyan|violet|blue|amber|red
     estop_active: bool = False
@@ -177,6 +197,7 @@ class CapturedFrame:
     source: str  # mock_sim|isaac|real_cleanbot
     camera_role: str = "front"  # front|floor
     site_id: str = "street_plaza"
+    season: str = SeasonPreset.WINTER.value
     lighting: str = "day"  # day|dusk|night
     pose: RobotPose | None = None
     zone_id: str | None = None
@@ -197,19 +218,24 @@ class CleanerHAL(ABC):
         """Gracefully stop motion, disengage front attachment, and release backend resources."""
 
     @abstractmethod
-    def set_site(self, site_id: str) -> bool:
-        """Switch active site preset ('street_plaza' winter snow or 'campus_hall' indoor vacuum)."""
+    def set_site(self, site_id: str, season: SeasonPreset | str | None = None) -> bool:
+        """Switch active site & season ('street_plaza'+winter|autumn or 'campus_hall'+indoor)."""
 
     @abstractmethod
     def set_attachment(self, attachment_type: AttachmentType | str) -> bool:
-        """Swap front violet quick-hitch module ('snow_plow_auger' or 'indoor_vacuum')."""
+        """Swap front violet quick-hitch module ('snow_blower_plow', 'leaf_blower', or 'indoor_vacuum')."""
 
     @abstractmethod
     def get_telemetry(self) -> CleanerTelemetry:
         """Return latest snapshot of pose, 3-module states, resources, safety, and LiDAR."""
 
     @abstractmethod
-    def set_cleaning_mode(self, mode: CleaningMode | str, chute_angle_deg: float | None = None) -> bool:
+    def set_cleaning_mode(
+        self,
+        mode: CleaningMode | str,
+        chute_angle_deg: float | None = None,
+        throw_distance_m: float | None = None,
+    ) -> bool:
         """Request mode on active front CleaningAttachment (actual engagement honors motion interlock)."""
 
     @abstractmethod
@@ -227,7 +253,7 @@ class CleanerHAL(ABC):
         timeout_s: float = 60.0,
         cancel_check: Any = None,
     ) -> NavigationResult:
-        """Drive base to target pose; honor motion interlocks, snow occlusion, safety supervisor, and resource rules."""
+        """Drive tracked base to target pose; honor motion interlocks, snow occlusion, safety supervisor, and resource rules."""
 
     @abstractmethod
     def stop(self) -> None:
@@ -262,7 +288,7 @@ class CleanerHAL(ABC):
         deice_sensors: bool = True,
         cancel_check: Any = None,
     ) -> ServiceActionResult:
-        """Dock at station for charging, sensor de-icing/cleaning, and (in indoor mode) hopper dump."""
+        """Park on wireless heated charging pad for charging, sensor de-icing, and (indoor) hopper dump."""
 
     def inject_fault(self, fault_type: str, params: dict[str, Any] | None = None) -> None:
         """Optional simulation-only fault/scenario injection hook (no-op on real hardware)."""
