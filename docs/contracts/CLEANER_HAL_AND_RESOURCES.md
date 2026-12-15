@@ -1,40 +1,38 @@
-# Контракт 1: CleanerHAL, 3-модульный гусеничный Sim-to-Real, ресурсы и границы Swarm
+# Контракт 1: CleanerHAL, 3-модульный Sim-to-Real, ресурсы и границы Swarm
 
-## 1. Общий интерфейс `adapters/base.py`
-Файл `adapters/base.py` зафиксирован и реализует гусеничную 3-модульную архитектуру в стиле **Yarbo Core**:
-- `AttachmentType`: `snow_blower_plow` (зима/улица, приоритет №1) | `leaf_blower` (осень/улица) | `indoor_vacuum` (кампус/внутри)
-- `SeasonPreset`: `winter` | `autumn` | `indoor`
-- `CleaningMode`: `idle` | `snow_blower` | `snow_plow` | `leaf_blow` | `vacuum_eco` | `vacuum_turbo` | `turbo`
+## 1. Общий интерфейс `adapters/base.py` (3-модульный Sim-to-Real)
+Файл `adapters/base.py` зафиксирован и реализует архитектуру `docs/concept_sketch.jpg` + сменные модули (`robots/cleanbot_s1.json`):
+- `AttachmentType`: `snow_plow_auger` (приоритет №1, зима/улица) | `indoor_vacuum` (модуль №2, кампус/внутри)
+- `CleaningMode`: `idle` | `snow_plow` | `snow_blower` | `vacuum_eco` | `vacuum_turbo` | `turbo`
 - `RobotPose(x, y, yaw_deg)`
-- `ResourceState`: `battery_pct`, `voltage_v`, `remaining_min`, `charging`, `wireless_pad_locked`, `snow_cleared_m3`, `snow_pushed_kg`, `blade_snow_load_pct`, `leaves_cleared_m2`, `airflow_kmh`, `sensor_occlusion_pct`, `sensor_heater_active`, `hopper_fill_pct`, `hopper_collected_kg`, `uses_hopper`.
-- `ModuleStatus` — аппаратный **interlock** трёх модулей:
-  - **Чёрная гусеничная база (`DriveBase`):** `drive_base_moving` (`|vx| > 0.03` или `|wz| > 0.05`), `drive_base_ok`.
-  - **Красный аналитический блок (`PerceptionDeck`):** `rtk_fix_ok`, `perception_analyzing`, `perception_ok`, `perception_snow_fouled` (`sensor_occlusion_pct >= 45%`).
-  - **Фиолетовый передний модуль (`CleaningAttachment`):** `attachment_type`, `attachment_coupled`, `attachment_interlock_ok` (`drive_base_moving and attachment_coupled and mode != idle and not estop_active`), `attachment_active`.
-- `CleanerTelemetry` — дополнительно содержит `season`, `chute_angle_deg`, `throw_distance_m` (`2..12 м`), `auger_active`, `plow_down`, `blower_active`, `brushes_active`.
+- `ResourceState`: `battery_pct`, `voltage_v`, `remaining_min`, `charging`, `snow_cleared_m3`, `snow_pushed_kg`, `blade_snow_load_pct`, `sensor_occlusion_pct`, `sensor_heater_active`, `hopper_fill_pct`, `hopper_collected_kg`, `uses_hopper`.
+- `ModuleStatus` — аппаратный **interlock** трёх независимых модулей:
+  - **Чёрный (`DriveBase`):** `drive_base_moving` (`|vx| > 0.03` или `|wz| > 0.05`), `drive_base_ok`.
+  - **Красный (`PerceptionDeck`):** `perception_analyzing` (при движении/сканировании), `perception_ok`, `perception_snow_fouled` (`True` при залеплении оптики мокрым снегом `>= 45%`).
+  - **Фиолетовый (`CleaningAttachment`):** `attachment_type`, `attachment_coupled`, `attachment_interlock_ok` (`True` строго при `drive_base_moving and attachment_coupled and mode != idle and not estop_active`), `attachment_active`.
+- `CleanerTelemetry`, `NavigationResult`, `ServiceActionResult`, `CapturedFrame`.
 
 ## 2. Реализации HAL
 1. `adapters/resource_sim.py::ResourceSimulator`:
-   - Расход батареи (повышенный при мокром снеге и максимальном потоке воздуха).
-   - **Зима (`snow_blower_plow`):** накопление `snow_cleared_m3`, `snow_pushed_kg`, нагрузка на отвал `blade_snow_load_pct`, **нарастание `sensor_occlusion_pct`** на мокром снегу + очистка через `activate_sensor_heater(True)` или оттайку на беспроводной плите.
-   - **Осень (`leaf_blower`):** расчёт `leaves_cleared_m2` и `airflow_kmh` (до `305 км/ч` в `turbo`).
-   - **Кампус (`indoor_vacuum`):** наполнение бункера `hopper_fill_pct` / `hopper_collected_kg`, возврат при `>= 95%`.
-   - Возврат на беспроводную плиту / базу при `battery <= 20%`, `hopper >= 95%` (кампус) или неустранённом залеплении датчиков.
+   - Расход батареи (повышенный при толкании/отбрасывании тяжёлого мокрого снега и на холоде).
+   - **Зимний режим (`snow_plow_auger`):** накопление `snow_cleared_m3`, `snow_pushed_kg`, нагрузка на отвал `blade_snow_load_pct` (сбрасывается при выгрузке у края/зоны отвала), плюс реалистичное **нарастание `sensor_occlusion_pct`** при проходе по мокрому снегу `wet_snow` и очистка через `activate_sensor_heater(True)` или оттайку на базе!
+   - **Кампусный режим (`indoor_vacuum`):** наполнение бункера `hopper_fill_pct` / `hopper_collected_kg`, автовозврат при `hopper >= 95%`.
+   - Возврат на станцию при `battery <= 20%`, `hopper >= 95%` (в кампусе) или критическом залеплении датчиков, не снятом обогревом.
 2. `adapters/mock_cleaner.py::MockCleanerAdapter`:
-   - Полностью автономный стенд для всех 3 пресетов (`street_plaza`+`winter` по умолчанию, `street_plaza`+`autumn`, `campus_hall`+`indoor`) без GPU.
+   - Полностью автономный стенд для обеих локаций (`street_plaza` зима по умолчанию, `campus_hall` кампус) без GPU.
+   - Управляет сменным модулем, LiDAR (90 лучей), пешеходом, расчисткой снега / сбором мусора, налипанием мокрого снега на камеру, сервисным циклом на базе, всеми 7 демо-сценариями и кадрами из `sim/debris_simulator.py`.
 3. `adapters/sim_cleaner.py::SimCleanerAdapter`:
-   - Подключение к живому Isaac Sim 6.1 (`:8227` + камера `:8765`), управление гусеничной базой, шнеком/желобом/отвалом, раструбом листодува, щётками пылесоса, LED, расчисткой 3D-снега/листвы/мусора.
+   - Подключение к живому Isaac Sim 6.1 (`:8227` + камера `:8765`), управление 4WD шасси, шнеком/отвалом/желобом или щётками, LED, расчисткой 3D-снега до брусчатки и сбором мусора.
 4. `adapters/real_cleaner.py::RealCleanerAdapter`:
-   - Sim-to-Real каркас на ROS 2 / CAN топиках из `robots/cleanbot_s1.json` (`/base/cmd_vel`, `/base/odom`, `/perception/rtk_fix`, `/perception/scan`, `/attachment/snow/cmd`, `/attachment/blower/cmd`, `/attachment/vacuum/cmd`), покрытый dry-run тестами.
+   - Sim-to-Real каркас на ROS 2 / CAN топиках из `robots/cleanbot_s1.json` (`/base/cmd_vel`, `/base/odom`, `/perception/scan`, `/perception/sensor_health`, `/attachment/snow/cmd`, `/attachment/vacuum/cmd`), покрытый dry-run тестами.
 
 ## 3. Планировщик покрытия и безопасности (`planner/`)
 - `planner/coverage_planner.py`:
   - Читает `sites/<site_id>/site.json` (`zones`, `static_obstacles`, `dock_station`, `snow_dump_zones`).
-  - Сетка покрытия по модулю (`0.75 м` снег, `0.85 м` листодув, `0.60 м` пылесос), змейка + кромки.
-  - Для снега и листодува динамически рассчитывает угол (`chute_angle_deg` `-75°..+75°`) и дальность выброса (`throw_distance_m` `2..12 м`) в сторону ближайшего `snow_dump_zones` / обочины, не засыпая расчищенные дорожки!
-  - Сохраняет индекс неубранной клетки для точного возобновления после обслуживания.
-- `planner/obstacle_avoidance.py`: A* маршрутизация, возврат на беспроводную плиту, локальный объезд препятствий (`large_obstacle`, `wet_hazard` в кампусе).
-- `planner/safety_supervisor.py`: радарная зона безопасности Yarbo (предупреждение `2.0 м` спереди / `10.0 м` сбоку, жёсткий стоп `< 1.2 м` перед пешеходом, ожидание `8.0 с`, перестроение), реакция на `sensor_occlusion_pct >= 45%`, E-STOP watchdog.
+  - Разбивает зоны на сетку (`0.75 м` для снега, `0.60 м` для пылесоса — по `robots/cleanbot_s1.json`), строит змейку + кромки, в зимнем режиме вычисляет оптимальный угол желоба выброса `chute_angle_deg` в сторону ближайшей обочины / `snow_dump_zones` (не кидая снег обратно на уже расчищенное!).
+  - Хранит индекс неубранной клетки для точного возобновления после зарядки/оттайки/сброса бункера.
+- `planner/obstacle_avoidance.py`: A* маршрутизация по сетке проходимости, возврат на базу, локальный объезд препятствий (`large_obstacle`, `wet_hazard` в кампусе).
+- `planner/safety_supervisor.py`: стоп перед пешеходом `< 1.2 м`, ожидание `8.0 с`, перестроение, реакция на залепление датчиков `sensor_occlusion_pct >= 45%`, E-STOP watchdog.
 
 ## 4. Строгие границы владения файлами (Swarm)
 

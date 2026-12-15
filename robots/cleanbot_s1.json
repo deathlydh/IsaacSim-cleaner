@@ -1,69 +1,67 @@
 {
   "robot_id": "cleanbot_s1",
-  "display_name": "CleanBot S1 Tracked Core (Yarbo-Style Modular)",
-  "category": "all_season_tracked_modular_robot",
+  "display_name": "CleanBot S1 Modular (Snow & Campus)",
+  "category": "modular_autonomous_snow_and_campus_robot",
   "concept_sketch": "docs/concept_sketch.jpg",
-  "concept_render_yarbo_tracked": "docs/concept_render_yarbo.jpg",
-  "concept_render_v1_proto": "docs/concept_render_proto.jpg",
-  "concept_render_v2_target": "docs/concept_render.jpg",
-  "default_site_id": "street_plaza",
-  "default_season": "winter",
-  "default_attachment_type": "snow_blower_plow",
-  "architecture_summary": {
-    "drive_base": "Чёрная всепогодная гусеничная база в стиле Yarbo Core (резиновые гусеницы, уклон до 35°, -30..+60°C, плоская беспроводная зарядная плита с подогревом, передний Quick-Hitch, аппаратный E-STOP): задача — ЕХАТЬ.",
-    "perception_deck": "Красный верхний аналитический блок (2 RTK-GNSS антенны для улицы без кабеля + 360° LiDAR для улицы и кампуса + стереокамеры с обогревом + мм-радар 2 м спереди / 10 м сбоку + LED): задача — АНАЛИЗИРОВАТЬ при движении и контролировать налипание мокрого снега.",
-    "cleaning_attachment": "Фиолетовый быстросъёмный передний модуль на сцепке Quick-Hitch с жёстким аппаратным interlock (работает ТОЛЬКО когда чёрная гусеничная база едет). 3 сменных модуля: (1) Зима — шнекороторный снегоуборщик до 12 м + отвал, (2) Осень — листодув до 305 км/ч, (3) Кампус внутри — пылесос с бункером 35 л."
-  },
+  "concept_render_primary_v1": "docs/concept_render_proto.jpg",
+  "concept_render_target_v2": "docs/concept_render.jpg",
   "visual_design_notes": {
-    "scale_note": "Полноразмерная кампусная гусеничная платформа (~1.38 м длина с модулем, 0.92 м ширина захвата, ~0.96-1.08 м высота до желоба/антенн).",
-    "drive_base": "Гусеничная база в стиле Yarbo Core: две широкие чёрные резиновые гусеницы с грунтозацепами, катки и ведущие звёздочки, плотный матовый чёрно-графитовый корпус со скосами, видимый жёлто-красный E-STOP сбоку, силовая передняя сцепка Quick-Hitch и задний фаркоп.",
-    "perception_deck": "Красный фрезерованный корпус поверх гусеничной базы со скошенными гранями, 2 белые RTK-GNSS антенны, 360° LiDAR, фронтальная чёрная маска стереокамер и радара с обогревом оптики, LED-полоса статуса.",
-    "attachments": "Три быстросъёмных фиолетовых передних модуля: (1) snow_blower_plow — ковш 0.92 м со стальным зубчатым шнеком, 2 LED-фарами и поворотным желобом выброса; (2) leaf_blower — направленная турбина-раструб с регулируемым углом обдува; (3) indoor_vacuum — низкая дека с 2 боковыми щётками, вакуумным соплом и бункером 35 л."
+    "scale_note": "ВАЖНО: на рендерах робот выглядит слишком маленьким. В 3D-модели и симуляции строим ПОЛНОРАЗМЕРНЫЙ кампусный робот (~1.42 м длина, 0.92 м ширина ковша, ~0.92-1.08 м высота, колёса d=38 см), чтобы уверенно чистить тротуары и сугробы!",
+    "drive_base": "Полевой прототип V1 (docs/concept_render_proto.jpg): 4WD база на раме из конструкционного алюминиевого профиля 40x40, видимый жёлто-красный аппаратный грибок E-STOP на борту, силовые батареи, внедорожные колёса d=38 см с зимними цепями, наклейка 'БАЗА (ПРИВОД)', передняя силовая сцепка. Стремимся к чистым кожухам V2 (docs/concept_render.jpg).",
+    "perception_deck": "Верхний красный защитный бокс поверх алюминиевой рамы ('АНАЛИЗАТОР / SENSORS', 'НЕ ТРОГАТЬ!'), скошенные фаски, камеры, 360 LiDAR, RTK-антенна, вычислитель сверху и RGB LED-индикатор.",
+    "snow_plow_auger": "Насыщенный фиолетовый металлический шнекороторный ковш ('СНЕГООЧИСТИТЕЛЬ', ширина 0.92 м) со стальным зубчатым спиральным шнеком, 2 LED-фарами сверху и поворотным желобом выброса снега."
+  },
+  "default_site_id": "street_plaza",
+  "default_attachment_type": "snow_plow_auger",
+  "architecture_summary": {
+    "drive_base": "Чёрный модуль (4WD CAD-шасси Clearpath Husky/Jackal + fallback Blender): задача — ехать (cmd_vel -> колёса, одометрия, тяговая батарея, E-STOP).",
+    "perception_deck": "Красный верхний модуль (сенсоры + вычислитель): задача — анализировать при движении (360 LiDAR, фронтальная/напольная камеры, CV, детекция налипания снега на оптику + обогрев, LED-индикатор).",
+    "cleaning_attachment": "Фиолетовый сменный передний Г-образный модуль на быстросъёмной сцепке: задача — чистить, ТОЛЬКО когда чёрный модуль едет (interlock). Два сменных модуля: (1) Снегоуборочный отвал + шнекоротор (улица/зима, приоритет №1), (2) Модуль пылесоса с бункером (внутрянка кампуса)."
   },
   "overall_dimensions_m": {
-    "total_length": 1.38,
+    "total_length": 1.42,
     "width": 0.92,
     "height": 1.04,
-    "footprint_radius_m": 0.76,
-    "ground_clearance_m": 0.10
+    "footprint_radius_m": 0.78,
+    "ground_clearance_m": 0.11
   },
   "custom_glb_overrides": {
     "drive_base": "assets/meshes/custom_drive_base.glb",
     "perception_deck": "assets/meshes/custom_perception_deck.glb",
-    "snow_blower_plow": "assets/meshes/custom_snow_module.glb",
-    "leaf_blower": "assets/meshes/custom_leaf_blower.glb",
+    "snow_plow_auger": "assets/meshes/custom_snow_module.glb",
     "indoor_vacuum": "assets/meshes/custom_vacuum_module.glb"
   },
   "modules": {
     "drive_base": {
       "role": "locomotion",
       "color_accent": "matte_graphite_black",
-      "drive_type": "tracked_skid_differential",
-      "track_specs": {
-        "track_length_m": 0.86,
-        "track_width_m": 0.14,
-        "track_height_m": 0.28,
-        "track_separation_m": 0.64,
-        "max_slope_deg": 35.0,
-        "operating_temp_c": [-30, 60],
-        "physx_bogie_wheels_per_side": 3,
-        "bogie_wheel_radius_m": 0.135
-      },
-      "charging_pad": {
-        "type": "wireless_heated_pad",
-        "size_m": [1.55, 1.15, 0.05]
-      },
-      "blender_mesh": "assets/meshes/tracked_drive_base.usdc",
+      "preferred_isaac_cad_assets": [
+        "/Isaac/Robots/Clearpath/Husky/husky.usd",
+        "/Isaac/Robots/Clearpath/Jackal/jackal.usd",
+        "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"
+      ],
+      "fallback_blender_mesh": "assets/meshes/drive_base_shell.usdc",
       "usd_prim": "/World/Robot/DriveBase",
-      "front_hitch_xyz_m": [0.46, 0.0, 0.24],
+      "dimensions_m": {
+        "length": 0.98,
+        "width": 0.78,
+        "height": 0.40,
+        "z_bottom": 0.12,
+        "wheel_track_m": 0.68,
+        "wheelbase_m": 0.60,
+        "wheel_radius_m": 0.19,
+        "wheel_width_m": 0.11
+      },
+      "drive_type": "4wd_skid_differential",
+      "wheels": ["FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel"],
+      "front_hitch_xyz_m": [0.50, 0.0, 0.28],
       "kinematics": {
-        "max_vx_mps": 0.80,
-        "snow_blower_vx_mps": 0.40,
-        "snow_plow_vx_mps": 0.48,
-        "leaf_blower_vx_mps": 0.55,
+        "max_vx_mps": 0.95,
+        "snow_plow_vx_mps": 0.45,
+        "snow_blower_vx_mps": 0.35,
         "vacuum_vx_mps": 0.55,
-        "transit_vx_mps": 0.75,
-        "max_wz_rps": 1.10,
+        "transit_vx_mps": 0.85,
+        "max_wz_rps": 1.15,
         "motion_active_threshold_mps": 0.03
       },
       "sim2real_interface": {
@@ -77,58 +75,47 @@
     "perception_deck": {
       "role": "analyze_while_moving",
       "color_accent": "industrial_crimson_and_dark_alu",
-      "blender_mesh": "assets/meshes/perception_deck_shell.usdc",
+      "fallback_blender_mesh": "assets/meshes/perception_deck_shell.usdc",
       "usd_prim": "/World/Robot/PerceptionDeck",
       "dimensions_m": {
-        "length": 0.82,
-        "width": 0.62,
-        "height": 0.30,
-        "z_bottom": 0.44
-      },
-      "localization_modes": {
-        "outdoor": "rtk_gnss_plus_lidar_vision",
-        "indoor": "lidar_slam_plus_vision"
-      },
-      "radar_safety_m": {
-        "front_detect_m": 2.0,
-        "side_detect_m": 10.0,
-        "hard_stop_m": 1.2
+        "length": 0.88,
+        "width": 0.66,
+        "height": 0.34,
+        "z_bottom": 0.52
       },
       "interlock_rule": "perception_active_when_driving_or_scanning",
       "sensor_occlusion_threshold_pct": 45.0,
       "sensor_heater_clear_rate_pct_per_s": 18.0,
       "sensors": {
-        "rtk_gnss_dual": {
-          "antennas_xyz_m": [[-0.26, -0.18, 0.78], [-0.26, 0.18, 0.78]]
-        },
         "lidar_360": {
+          "preferred_cad": "Ouster_OS1_or_Velodyne_VLP16",
           "prim_rel_path": "Sensors/Lidar360",
-          "mount_xyz_m": [0.22, 0.0, 0.80],
+          "mount_xyz_m": [0.24, 0.0, 0.92],
           "range_min_m": 0.25,
           "range_max_m": 20.0,
           "num_rays_telemetry": 90
         },
         "front_camera": {
+          "preferred_cad": "Intel_RealSense_D455",
           "prim_rel_path": "Sensors/FrontCamera",
-          "mount_xyz_m": [0.44, 0.0, 0.64],
+          "mount_xyz_m": [0.48, 0.0, 0.74],
           "pitch_deg": -22.0,
           "resolution": [1280, 720],
           "hfov_deg": 78.0
         },
         "floor_camera": {
           "prim_rel_path": "Sensors/FloorCamera",
-          "mount_xyz_m": [0.84, 0.0, 0.50],
+          "mount_xyz_m": [0.90, 0.0, 0.56],
           "pitch_deg": -50.0,
           "resolution": [1280, 720],
           "hfov_deg": 74.0
         },
         "imu": {
-          "mount_xyz_m": [0.0, 0.0, 0.54]
+          "mount_xyz_m": [0.0, 0.0, 0.60]
         }
       },
       "sim2real_interface": {
         "scan_topic": "/perception/scan",
-        "rtk_fix_topic": "/perception/rtk_fix",
         "front_image_topic": "/perception/camera/front/image_raw",
         "floor_image_topic": "/perception/camera/floor/image_raw",
         "imu_topic": "/perception/imu",
@@ -137,63 +124,38 @@
       }
     },
     "attachments": {
-      "snow_blower_plow": {
-        "display_name": "Снегоуборщик (Шнекоротор + Отвал)",
-        "season": "winter",
+      "snow_plow_auger": {
+        "display_name": "Снегоуборочный модуль (Отвал + Шнекоротор)",
         "environment": "outdoor",
         "role": "clear_snow_while_base_moves",
         "color_accent": "violet_industrial_steel",
-        "blender_mesh": "assets/meshes/snow_blower_plow_shell.usdc",
+        "blender_mesh": "assets/meshes/snow_plow_auger_shell.usdc",
         "usd_prim": "/World/Robot/CleaningAttachment",
-        "mount_type": "front_quick_hitch",
+        "mount_type": "front_quick_hitch_L_frame",
         "interlock_rule": "auger_and_plow_active_only_when_drive_base_moving_and_enabled",
-        "supported_modes": ["idle", "snow_blower", "snow_plow", "turbo"],
+        "supported_modes": ["idle", "snow_plow", "snow_blower", "turbo"],
         "clearing_width_m": 0.92,
-        "max_snow_depth_cm": 30.0,
         "coverage_cell_m": 0.75,
         "overlap_ratio": 0.15,
-        "auger_rpm_normal": 190,
-        "auger_rpm_turbo": 280,
+        "auger_rpm_normal": 180,
+        "auger_rpm_turbo": 260,
         "chute_angle_range_deg": [-75.0, 75.0],
-        "throw_distance_range_m": [2.0, 12.0],
+        "throw_distance_m": 3.5,
         "uses_hopper": false,
         "sim2real_interface": {
           "cmd_topic": "/attachment/snow/cmd",
           "status_topic": "/attachment/snow/status",
-          "chute_topic": "/attachment/snow/chute_control"
-        }
-      },
-      "leaf_blower": {
-        "display_name": "Воздуходувка / Листодув (Осень · Двор)",
-        "season": "autumn",
-        "environment": "outdoor",
-        "role": "blow_leaves_while_base_moves",
-        "color_accent": "violet_industrial_composite",
-        "blender_mesh": "assets/meshes/leaf_blower_shell.usdc",
-        "usd_prim": "/World/Robot/CleaningAttachment",
-        "mount_type": "front_quick_hitch",
-        "interlock_rule": "turbine_active_only_when_drive_base_moving_and_enabled",
-        "supported_modes": ["idle", "leaf_blow", "turbo"],
-        "clearing_width_m": 1.10,
-        "coverage_cell_m": 0.85,
-        "overlap_ratio": 0.15,
-        "max_airflow_kmh": 305.0,
-        "nozzle_angle_range_deg": [-60.0, 60.0],
-        "uses_hopper": false,
-        "sim2real_interface": {
-          "cmd_topic": "/attachment/blower/cmd",
-          "status_topic": "/attachment/blower/status"
+          "chute_topic": "/attachment/snow/chute_angle"
         }
       },
       "indoor_vacuum": {
         "display_name": "Модуль пылесоса для кампуса (Щётки + Вакуум + Бункер)",
-        "season": "all_season_indoor",
         "environment": "indoor",
         "role": "vacuum_while_base_moves",
         "color_accent": "violet_industrial_polymer",
         "blender_mesh": "assets/meshes/indoor_vacuum_shell.usdc",
         "usd_prim": "/World/Robot/CleaningAttachment",
-        "mount_type": "front_quick_hitch",
+        "mount_type": "front_quick_hitch_L_frame",
         "interlock_rule": "brushes_and_vacuum_active_only_when_drive_base_moving_and_enabled",
         "supported_modes": ["idle", "vacuum_eco", "vacuum_turbo"],
         "clearing_width_m": 0.76,
@@ -201,7 +163,7 @@
         "overlap_ratio": 0.15,
         "side_brush_rpm_normal": 95,
         "side_brush_rpm_turbo": 145,
-        "suction_capture_radius_m": 0.48,
+        "suction_capture_radius_m": 0.45,
         "uses_hopper": true,
         "hopper_capacity_liters": 35.0,
         "sim2real_interface": {
@@ -213,7 +175,7 @@
     }
   },
   "resources": {
-    "battery_capacity_wh": 2400.0,
+    "battery_capacity_wh": 1920.0,
     "battery_nominal_v": 48.0,
     "battery_return_pct": 20.0,
     "battery_resume_pct": 85.0,
@@ -225,8 +187,6 @@
   "usd_prims": {
     "root": "/World/Robot",
     "drive_base": "/World/Robot/DriveBase",
-    "left_track": "/World/Robot/DriveBase/LeftTrack",
-    "right_track": "/World/Robot/DriveBase/RightTrack",
     "perception_deck": "/World/Robot/PerceptionDeck",
     "cleaning_attachment": "/World/Robot/CleaningAttachment",
     "led_strip": "/World/Robot/PerceptionDeck/LedStatusBar",
@@ -234,7 +194,6 @@
     "snow_auger": "/World/Robot/CleaningAttachment/SnowAuger",
     "snow_chute": "/World/Robot/CleaningAttachment/DischargeChute",
     "snow_blade": "/World/Robot/CleaningAttachment/PlowBlade",
-    "blower_nozzle": "/World/Robot/CleaningAttachment/BlowerNozzle",
     "left_brush": "/World/Robot/CleaningAttachment/LeftSideBrush",
     "right_brush": "/World/Robot/CleaningAttachment/RightSideBrush"
   }
