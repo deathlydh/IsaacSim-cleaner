@@ -1,0 +1,548 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "CleanBot S1 Modular 3-Module Autonomous Snow & Campus Robot (OpenUSD)."
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def Xform "Robot" (
+        prepend apiSchemas = ["PhysicsArticulationRootAPI", "PhysxArticulationAPI"]
+        variants = {
+            string attachment = "snow_plow_auger"
+        }
+        prepend variantSets = "attachment"
+    )
+    {
+        custom string cleaner:activeAttachment = "snow_plow_auger"
+        custom double cleaner:footprintRadiusM = 0.78
+        custom double cleaner:heightM = 1.04
+        custom string cleaner:robotId = "cleanbot_s1"
+        custom double cleaner:totalLengthM = 1.42
+        custom double cleaner:widthM = 0.92
+        bool physxArticulation:enabledSelfCollisions = 0
+        float3 xformOp:rotateXYZ = (0, 0, 0)
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+
+        def Scope "Materials"
+        {
+            def Material "LedStatusMat"
+            {
+                token outputs:surface.connect = </World/Robot/Materials/LedStatusMat/Surface.outputs:surface>
+
+                def Shader "Surface"
+                {
+                    uniform token info:id = "UsdPreviewSurface"
+                    color3f inputs:diffuseColor = (0.12, 0.48, 0.98)
+                    color3f inputs:emissiveColor = (0.18, 0.72, 1.5)
+                    float inputs:metallic = 0
+                    float inputs:roughness = 0.18
+                    token outputs:surface
+                }
+            }
+
+            def Material "SafetyBeaconMat"
+            {
+                token outputs:surface.connect = </World/Robot/Materials/SafetyBeaconMat/Surface.outputs:surface>
+
+                def Shader "Surface"
+                {
+                    uniform token info:id = "UsdPreviewSurface"
+                    color3f inputs:diffuseColor = (0.98, 0.64, 0.06)
+                    color3f inputs:emissiveColor = (1.5, 0.92, 0.08)
+                    float inputs:metallic = 0
+                    float inputs:roughness = 0.16
+                    token outputs:surface
+                }
+            }
+        }
+
+        def Xform "DriveBase" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            custom string cleaner:assetSource = "blender_usdc"
+            custom string cleaner:customGlbOverride = "assets/meshes/custom_drive_base.glb"
+            custom string cleaner:moduleRole = "locomotion"
+            custom string[] cleaner:preferredIsaacAssets = ["/Isaac/Robots/Clearpath/Husky/husky.usd", "/Isaac/Robots/Clearpath/Jackal/jackal.usd", "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"]
+            float physics:mass = 68
+
+            def Xform "Visuals" (
+                prepend references = @../assets/meshes/drive_base_shell.usdc@
+            )
+            {
+            }
+
+            def Mesh "ChassisCollider" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                float3[] extent = [(-0.4606, -0.2448, 0.14), (0.4606, 0.2448, 0.5)]
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                point3f[] points = [(-0.4606, -0.2448, 0.5), (0.4606, -0.2448, 0.5), (0.4606, 0.2448, 0.5), (-0.4606, 0.2448, 0.5), (-0.4606, 0.2448, 0.14), (0.4606, 0.2448, 0.14), (0.4606, -0.2448, 0.14), (-0.4606, -0.2448, 0.14), (0.4606, -0.2448, 0.14), (0.4606, 0.2448, 0.14), (0.4606, 0.2448, 0.5), (0.4606, -0.2448, 0.5), (-0.4606, 0.2448, 0.14), (-0.4606, -0.2448, 0.14), (-0.4606, -0.2448, 0.5), (-0.4606, 0.2448, 0.5), (0.4606, 0.2448, 0.14), (-0.4606, 0.2448, 0.14), (-0.4606, 0.2448, 0.5), (0.4606, 0.2448, 0.5), (-0.4606, -0.2448, 0.14), (0.4606, -0.2448, 0.14), (0.4606, -0.2448, 0.5), (-0.4606, -0.2448, 0.5)]
+                texCoord2f[] primvars:st = [(0, 0), (0.9212, 0), (0.9212, 0.4896), (0, 0.4896), (0, 0), (0.9212, 0), (0.9212, 0.4896), (0, 0.4896), (0, 0), (0.4896, 0), (0.4896, 0.36), (0, 0.36), (0, 0), (0.4896, 0), (0.4896, 0.36), (0, 0.36), (0, 0), (0.9212, 0), (0.9212, 0.36), (0, 0.36), (0, 0), (0.9212, 0), (0.9212, 0.36), (0, 0.36)] (
+                    interpolation = "vertex"
+                )
+                uniform token subdivisionScheme = "none"
+                token visibility = "invisible"
+            }
+
+            def Xform "FrontHitch"
+            {
+                double3 xformOp:translate = (0.5, 0, 0.28)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+
+            def Xform "FrontLeftWheel" (
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 6.5
+                double3 xformOp:translate = (0.3, 0.34, 0.19)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+
+                def Xform "Visuals" (
+                    prepend references = @../assets/meshes/wheel_chained.usdc@
+                )
+                {
+                }
+
+                def Cylinder "Collider" (
+                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                )
+                {
+                    uniform token axis = "Y"
+                    double height = 0.11
+                    double radius = 0.19
+                    token visibility = "invisible"
+                }
+            }
+
+            def Xform "FrontRightWheel" (
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 6.5
+                double3 xformOp:translate = (0.3, -0.34, 0.19)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+
+                def Xform "Visuals" (
+                    prepend references = @../assets/meshes/wheel_chained.usdc@
+                )
+                {
+                }
+
+                def Cylinder "Collider" (
+                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                )
+                {
+                    uniform token axis = "Y"
+                    double height = 0.11
+                    double radius = 0.19
+                    token visibility = "invisible"
+                }
+            }
+
+            def Xform "RearLeftWheel" (
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 6.5
+                double3 xformOp:translate = (-0.3, 0.34, 0.19)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+
+                def Xform "Visuals" (
+                    prepend references = @../assets/meshes/wheel_chained.usdc@
+                )
+                {
+                }
+
+                def Cylinder "Collider" (
+                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                )
+                {
+                    uniform token axis = "Y"
+                    double height = 0.11
+                    double radius = 0.19
+                    token visibility = "invisible"
+                }
+            }
+
+            def Xform "RearRightWheel" (
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            )
+            {
+                float physics:mass = 6.5
+                double3 xformOp:translate = (-0.3, -0.34, 0.19)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+
+                def Xform "Visuals" (
+                    prepend references = @../assets/meshes/wheel_chained.usdc@
+                )
+                {
+                }
+
+                def Cylinder "Collider" (
+                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                )
+                {
+                    uniform token axis = "Y"
+                    double height = 0.11
+                    double radius = 0.19
+                    token visibility = "invisible"
+                }
+            }
+        }
+
+        def Scope "Joints"
+        {
+            def PhysicsRevoluteJoint "FrontLeftWheelJoint" (
+                prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
+            )
+            {
+                float drive:angular:physics:damping = 120
+                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:stiffness = 0
+                float drive:angular:physics:targetVelocity = 0
+                uniform token drive:angular:physics:type = "force"
+                uniform token physics:axis = "Y"
+                rel physics:body0 = </World/Robot/DriveBase>
+                rel physics:body1 = </World/Robot/DriveBase/FrontLeftWheel>
+                point3f physics:localPos0 = (0.3, 0.34, 0.19)
+                point3f physics:localPos1 = (0, 0, 0)
+            }
+
+            def PhysicsRevoluteJoint "FrontRightWheelJoint" (
+                prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
+            )
+            {
+                float drive:angular:physics:damping = 120
+                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:stiffness = 0
+                float drive:angular:physics:targetVelocity = 0
+                uniform token drive:angular:physics:type = "force"
+                uniform token physics:axis = "Y"
+                rel physics:body0 = </World/Robot/DriveBase>
+                rel physics:body1 = </World/Robot/DriveBase/FrontRightWheel>
+                point3f physics:localPos0 = (0.3, -0.34, 0.19)
+                point3f physics:localPos1 = (0, 0, 0)
+            }
+
+            def PhysicsRevoluteJoint "RearLeftWheelJoint" (
+                prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
+            )
+            {
+                float drive:angular:physics:damping = 120
+                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:stiffness = 0
+                float drive:angular:physics:targetVelocity = 0
+                uniform token drive:angular:physics:type = "force"
+                uniform token physics:axis = "Y"
+                rel physics:body0 = </World/Robot/DriveBase>
+                rel physics:body1 = </World/Robot/DriveBase/RearLeftWheel>
+                point3f physics:localPos0 = (-0.3, 0.34, 0.19)
+                point3f physics:localPos1 = (0, 0, 0)
+            }
+
+            def PhysicsRevoluteJoint "RearRightWheelJoint" (
+                prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
+            )
+            {
+                float drive:angular:physics:damping = 120
+                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:stiffness = 0
+                float drive:angular:physics:targetVelocity = 0
+                uniform token drive:angular:physics:type = "force"
+                uniform token physics:axis = "Y"
+                rel physics:body0 = </World/Robot/DriveBase>
+                rel physics:body1 = </World/Robot/DriveBase/RearRightWheel>
+                point3f physics:localPos0 = (-0.3, -0.34, 0.19)
+                point3f physics:localPos1 = (0, 0, 0)
+            }
+
+            def PhysicsFixedJoint "PerceptionDeckJoint"
+            {
+                rel physics:body0 = </World/Robot/DriveBase>
+                rel physics:body1 = </World/Robot/PerceptionDeck>
+            }
+
+            def PhysicsFixedJoint "CleaningAttachmentJoint"
+            {
+                rel physics:body0 = </World/Robot/DriveBase>
+                rel physics:body1 = </World/Robot/CleaningAttachment>
+                point3f physics:localPos0 = (0.5, 0, 0.28)
+                point3f physics:localPos1 = (0.5, 0, 0.28)
+            }
+        }
+
+        def Xform "PerceptionDeck" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            custom string cleaner:assetSource = "blender_usdc"
+            custom string cleaner:customGlbOverride = "assets/meshes/custom_perception_deck.glb"
+            custom string cleaner:interlockRule = "perception_active_when_driving_or_scanning"
+            custom string cleaner:moduleRole = "analyze_while_moving"
+            float physics:mass = 16
+
+            def Xform "Visuals" (
+                prepend references = @../assets/meshes/perception_deck_shell.usdc@
+            )
+            {
+            }
+
+            def Mesh "LedStatusBar" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                custom string cleaner:ledColor = "blue"
+                float3[] extent = [(0.442, -0.155, 0.821), (0.454, 0.155, 0.839)]
+                int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+                int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                rel material:binding = </World/Robot/Materials/LedStatusMat>
+                point3f[] points = [(0.442, -0.155, 0.839), (0.454, -0.155, 0.839), (0.454, 0.155, 0.839), (0.442, 0.155, 0.839), (0.442, 0.155, 0.821), (0.454, 0.155, 0.821), (0.454, -0.155, 0.821), (0.442, -0.155, 0.821), (0.454, -0.155, 0.821), (0.454, 0.155, 0.821), (0.454, 0.155, 0.839), (0.454, -0.155, 0.839), (0.442, 0.155, 0.821), (0.442, -0.155, 0.821), (0.442, -0.155, 0.839), (0.442, 0.155, 0.839), (0.454, 0.155, 0.821), (0.442, 0.155, 0.821), (0.442, 0.155, 0.839), (0.454, 0.155, 0.839), (0.442, -0.155, 0.821), (0.454, -0.155, 0.821), (0.454, -0.155, 0.839), (0.442, -0.155, 0.839)]
+                bool primvars:doNotCastShadows = 1
+                texCoord2f[] primvars:st = [(0, 0), (0.012, 0), (0.012, 0.31), (0, 0.31), (0, 0), (0.012, 0), (0.012, 0.31), (0, 0.31), (0, 0), (0.31, 0), (0.31, 0.018), (0, 0.018), (0, 0), (0.31, 0), (0.31, 0.018), (0, 0.018), (0, 0), (0.012, 0), (0.012, 0.018), (0, 0.018), (0, 0), (0.012, 0), (0.012, 0.018), (0, 0.018)] (
+                    interpolation = "vertex"
+                )
+                uniform token subdivisionScheme = "none"
+            }
+
+            def Cylinder "SafetyBeacon" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                uniform token axis = "Z"
+                double height = 0.05
+                rel material:binding = </World/Robot/Materials/SafetyBeaconMat>
+                double radius = 0.036
+                double3 xformOp:translate = (-0.3, 0, 0.9090000000000001)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+
+            def Xform "Sensors"
+            {
+                def Xform "Lidar360"
+                {
+                    custom int cleaner:numRaysTelemetry = 90
+                    custom string cleaner:preferredCad = "Ouster_OS1_or_Velodyne_VLP16"
+                    custom double cleaner:rangeMaxM = 20
+                    custom double cleaner:rangeMinM = 0.25
+                    double3 xformOp:translate = (0.24, 0, 0.92)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                }
+
+                def Camera "FrontCamera"
+                {
+                    custom double cleaner:hfovDeg = 78
+                    custom double cleaner:pitchDeg = -22
+                    custom int2 cleaner:resolution = (1280, 720)
+                    float2 clippingRange = (0.05, 80)
+                    float focalLength = 22.22815
+                    float horizontalAperture = 36
+                    token projection = "perspective"
+                    float verticalAperture = 20.25
+                    quatd xformOp:orient = (0.5862180894121044, 0.39540909403555957, -0.39540909403555957, -0.5862180894121044)
+                    double3 xformOp:translate = (0.48, 0, 0.74)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+                }
+
+                def Camera "FloorCamera"
+                {
+                    custom double cleaner:hfovDeg = 74
+                    custom double cleaner:pitchDeg = -50
+                    custom int2 cleaner:resolution = (1280, 720)
+                    float2 clippingRange = (0.05, 80)
+                    float focalLength = 23.886806
+                    float horizontalAperture = 36
+                    token projection = "perspective"
+                    float verticalAperture = 20.25
+                    quatd xformOp:orient = (0.6644630243886747, 0.24184476264797525, -0.24184476264797525, -0.6644630243886747)
+                    double3 xformOp:translate = (0.9, 0, 0.56)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+                }
+
+                def Xform "IMU"
+                {
+                    double3 xformOp:translate = (0, 0, 0.6)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                }
+            }
+        }
+
+        def Xform "CleaningAttachment" (
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+        )
+        {
+            custom string cleaner:activeAttachment = "snow_plow_auger"
+            custom string cleaner:mountType = "front_quick_hitch_L_frame"
+            float physics:mass = 24
+
+            def Xform "SnowShell" (
+                prepend references = @../assets/meshes/snow_plow_auger_shell.usdc@
+            )
+            {
+                custom string cleaner:assetSource = "blender_usdc"
+                custom string cleaner:customGlbOverride = "assets/meshes/custom_snow_module.glb"
+            }
+
+            def Xform "SnowAuger" (
+                prepend references = @../assets/meshes/snow_auger.usdc@
+            )
+            {
+                double xformOp:rotateY = 0
+                double3 xformOp:translate = (0.76, 0, 0.23)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+            }
+
+            def Xform "DischargeChute" (
+                prepend references = @../assets/meshes/snow_chute.usdc@
+            )
+            {
+                double xformOp:rotateZ = 35
+                double3 xformOp:translate = (0.68, 0, 0.48)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
+            }
+
+            def Xform "PlowBlade" (
+                prepend references = @../assets/meshes/plow_blade.usdc@
+            )
+            {
+                double3 xformOp:translate = (0.72, 0, 0.032)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+
+            def Xform "VacuumShell" (
+                prepend references = @../assets/meshes/indoor_vacuum_shell.usdc@
+            )
+            {
+                custom string cleaner:assetSource = "blender_usdc"
+                custom string cleaner:customGlbOverride = "assets/meshes/custom_vacuum_module.glb"
+            }
+
+            def Xform "LeftSideBrush" (
+                prepend references = @../assets/meshes/side_brush.usdc@
+            )
+            {
+                double xformOp:rotateZ = 0
+                double3 xformOp:translate = (0.82, 0.31, 0.045)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
+            }
+
+            def Xform "RightSideBrush" (
+                prepend references = @../assets/meshes/side_brush.usdc@
+            )
+            {
+                double xformOp:rotateZ = 0
+                double3 xformOp:translate = (0.82, -0.31, 0.045)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
+            }
+        }
+        variantSet "attachment" = {
+            "indoor_vacuum" {
+                custom string cleaner:activeAttachment = "indoor_vacuum"
+
+                over "CleaningAttachment"
+                {
+                    custom string cleaner:activeAttachment = "indoor_vacuum"
+
+                    over "SnowShell"
+                    {
+                        token visibility = "invisible"
+                    }
+
+                    over "SnowAuger"
+                    {
+                        token visibility = "invisible"
+                    }
+
+                    over "DischargeChute"
+                    {
+                        token visibility = "invisible"
+                    }
+
+                    over "PlowBlade"
+                    {
+                        token visibility = "invisible"
+                    }
+
+                    over "VacuumShell"
+                    {
+                        token visibility = "inherited"
+                    }
+
+                    over "LeftSideBrush"
+                    {
+                        token visibility = "inherited"
+                    }
+
+                    over "RightSideBrush"
+                    {
+                        token visibility = "inherited"
+                    }
+                }
+
+            }
+            "snow_plow_auger" {
+                custom string cleaner:activeAttachment = "snow_plow_auger"
+
+                over "CleaningAttachment"
+                {
+                    custom string cleaner:activeAttachment = "snow_plow_auger"
+
+                    over "SnowShell"
+                    {
+                        token visibility = "inherited"
+                    }
+
+                    over "SnowAuger"
+                    {
+                        token visibility = "inherited"
+                    }
+
+                    over "DischargeChute"
+                    {
+                        token visibility = "inherited"
+                    }
+
+                    over "PlowBlade"
+                    {
+                        token visibility = "inherited"
+                    }
+
+                    over "VacuumShell"
+                    {
+                        token visibility = "invisible"
+                    }
+
+                    over "LeftSideBrush"
+                    {
+                        token visibility = "invisible"
+                    }
+
+                    over "RightSideBrush"
+                    {
+                        token visibility = "invisible"
+                    }
+                }
+
+            }
+        }
+    }
+}
+
+def PhysicsScene "PhysicsScene" (
+    prepend apiSchemas = ["PhysxSceneAPI"]
+)
+{
+    vector3f physics:gravityDirection = (0, 0, -1)
+    float physics:gravityMagnitude = 9.81
+    token physxScene:broadphaseType = "MBP"
+    bool physxScene:enableGPUDynamics = 0
+    token physxScene:solverType = "TGS"
+    uint physxScene:timeStepsPerSecond = 200
+}
