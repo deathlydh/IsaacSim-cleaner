@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Build & local caches
+build/
+install/
+log/
+out/
+.pytest_cache/
+.mypy_cache/
+
+# Blender backups
+*.blend1
+*.blend2
+
+# Frontend dependencies & runtime SQLite / media / outbox state
+frontend/node_modules/
+data/*.db
+data/*.db-*
+data/outbox.jsonl
+data/media/
+data/logs/
+scenes/textures/live/
+
+# Local heavy dumps (keep verification & preview reports tracked)
+reports/*
+!reports/final_verification/
+!reports/final_verification/**
+!reports/scene_preview/
+!reports/cv_eval/
+
+# Large videos & temp captures
+shots/*.mp4
+shots/*.avi
+
+# Editor & OS temporary files
+.DS_Store
+Thumbs.db
+*.tmp
+*.local.bat

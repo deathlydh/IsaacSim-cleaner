@@ -1,0 +1,85 @@
+{
+  "robot_id": "cleanbot_s1",
+  "display_name": "CleanBot S1 Pro",
+  "category": "autonomous_sweeper_scrubber",
+  "dimensions_m": {
+    "length": 0.85,
+    "width": 0.65,
+    "height": 0.78,
+    "wheelbase_track_m": 0.50,
+    "wheel_radius_m": 0.11,
+    "wheel_width_m": 0.055,
+    "ground_clearance_m": 0.05,
+    "footprint_radius_m": 0.48
+  },
+  "cleaning_deck": {
+    "sweep_width_m": 0.62,
+    "coverage_cell_m": 0.50,
+    "overlap_ratio": 0.15,
+    "side_brushes": {
+      "count": 2,
+      "radius_m": 0.16,
+      "mount_x_m": 0.34,
+      "mount_y_offset_m": 0.24,
+      "rpm_normal": 95,
+      "rpm_turbo": 145
+    },
+    "main_roller_width_m": 0.44,
+    "squeegee_width_m": 0.58,
+    "suction_capture_radius_m": 0.42
+  },
+  "kinematics": {
+    "drive_type": "differential",
+    "max_vx_mps": 0.90,
+    "cleaning_vx_mps": 0.55,
+    "turbo_vx_mps": 0.35,
+    "transit_vx_mps": 0.85,
+    "max_wz_rps": 1.20
+  },
+  "resources": {
+    "battery_capacity_wh": 1440.0,
+    "battery_nominal_v": 48.0,
+    "battery_return_pct": 20.0,
+    "battery_resume_pct": 85.0,
+    "hopper_capacity_liters": 35.0,
+    "hopper_return_pct": 95.0,
+    "clean_water_capacity_liters": 28.0,
+    "clean_water_return_pct": 10.0,
+    "dirty_water_capacity_liters": 30.0,
+    "dirty_water_return_pct": 95.0
+  },
+  "sensors": {
+    "lidar_360": {
+      "prim_rel_path": "LidarTurret/LidarSensor",
+      "mount_xyz_m": [0.12, 0.0, 0.74],
+      "range_min_m": 0.25,
+      "range_max_m": 18.0,
+      "num_rays_telemetry": 90
+    },
+    "front_camera": {
+      "prim_rel_path": "Sensors/FrontCamera",
+      "mount_xyz_m": [0.41, 0.0, 0.58],
+      "pitch_deg": -24.0,
+      "resolution": [1280, 720],
+      "hfov_deg": 78.0
+    },
+    "floor_camera": {
+      "prim_rel_path": "Sensors/FloorCamera",
+      "mount_xyz_m": [0.43, 0.0, 0.32],
+      "pitch_deg": -48.0,
+      "resolution": [1280, 720],
+      "hfov_deg": 72.0
+    }
+  },
+  "usd_prims": {
+    "root": "/World/Robot",
+    "body_shell": "/World/Robot/BodyShell",
+    "led_strip": "/World/Robot/BodyShell/LedStatusBar",
+    "beacon": "/World/Robot/BodyShell/SafetyBeacon",
+    "left_wheel": "/World/Robot/Wheels/LeftWheel",
+    "right_wheel": "/World/Robot/Wheels/RightWheel",
+    "left_brush": "/World/Robot/CleaningDeck/LeftSideBrush",
+    "right_brush": "/World/Robot/CleaningDeck/RightSideBrush",
+    "squeegee": "/World/Robot/CleaningDeck/RearSqueegee"
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "site_id": "campus_hall",
+  "name": "Кампус — Главный атриум и коридоры",
+  "environment": "indoor",
+  "water_enabled": true,
+  "default_cleaning_mode": "wet",
+  "bounds_m": {
+    "x_min": -16.0,
+    "x_max": 16.0,
+    "y_min": -12.0,
+    "y_max": 12.0,
+    "width": 32.0,
+    "height": 24.0,
+    "ceiling_z": 6.5
+  },
+  "dock_station": {
+    "id": "DOCK_CAMPUS",
+    "label": "База обслуживания CleanBot",
+    "x": -13.8,
+    "y": -9.6,
+    "yaw_deg": 0.0,
+    "approach_x": -11.8,
+    "approach_y": -9.6,
+    "capabilities": ["charge", "hopper_empty", "clean_water_refill", "dirty_water_drain"]
+  },
+  "robot_spawn": {
+    "x": -13.8,
+    "y": -9.6,
+    "yaw_deg": 0.0
+  },
+  "zones": [
+    {
+      "id": "V1",
+      "code": "V1",
+      "name": "Входной вестибюль",
+      "default_mode": "wet",
+      "priority": 1,
+      "color": "#38bdf8",
+      "rect_m": [-14.5, -7.5, -5.0, 2.0]
+    },
+    {
+      "id": "A1",
+      "code": "A1",
+      "name": "Главный атриум",
+      "default_mode": "wet",
+      "priority": 2,
+      "color": "#10b981",
+      "rect_m": [-4.5, -9.5, 6.5, 4.0]
+    },
+    {
+      "id": "K1",
+      "code": "K1",
+      "name": "Коворкинг и кофе-поинт",
+      "default_mode": "wet",
+      "priority": 3,
+      "color": "#f59e0b",
+      "rect_m": [7.0, -9.5, 14.5, 2.5]
+    },
+    {
+      "id": "C1",
+      "code": "C1",
+      "name": "Коридор лекториев",
+      "default_mode": "dry",
+      "priority": 4,
+      "color": "#a78bfa",
+      "rect_m": [-14.0, 4.5, 14.0, 10.5]
+    }
+  ],
+  "static_obstacles": [
+    {"id": "col_1", "kind": "column", "label": "Колонна A1", "x": -3.5, "y": -3.5, "w": 0.8, "h": 0.8},
+    {"id": "col_2", "kind": "column", "label": "Колонна A2", "x": 4.5, "y": -3.5, "w": 0.8, "h": 0.8},
+    {"id": "col_3", "kind": "column", "label": "Колонна A3", "x": -3.5, "y": 2.5, "w": 0.8, "h": 0.8},
+    {"id": "col_4", "kind": "column", "label": "Колонна A4", "x": 4.5, "y": 2.5, "w": 0.8, "h": 0.8},
+    {"id": "bench_1", "kind": "bench", "label": "Скамейка атриума 1", "x": 0.5, "y": -7.5, "w": 2.4, "h": 0.8},
+    {"id": "bench_2", "kind": "bench", "label": "Скамейка атриума 2", "x": 0.5, "y": 1.8, "w": 2.4, "h": 0.8},
+    {"id": "coffee_kiosk", "kind": "kiosk", "label": "Кофе-поинт", "x": 12.6, "y": -4.0, "w": 2.0, "h": 3.4},
+    {"id": "planter_1", "kind": "planter", "label": "Кашпо вход", "x": -9.5, "y": -2.5, "w": 1.4, "h": 1.4},
+    {"id": "bin_1", "kind": "trash_bin", "label": "Урна у кофе", "x": 11.0, "y": -1.6, "w": 0.6, "h": 0.6},
+    {"id": "bin_2", "kind": "trash_bin", "label": "Урна коридор", "x": -6.0, "y": 9.8, "w": 0.6, "h": 0.6}
+  ],
+  "pedestrian_patrol": {
+    "actor_id": "Pedestrian01",
+    "waypoints": [[-2.0, 7.5], [4.5, 7.5], [4.5, -1.0], [-2.0, -1.0]],
+    "speed_mps": 0.95,
+    "hold_s": 3.0
+  },
+  "default_debris": [
+    {"id": "c_deb_01", "zone_id": "V1", "kind": "dry_trash", "label": "Бумажный стаканчик", "x": -10.5, "y": -5.0, "radius_m": 0.22},
+    {"id": "c_deb_02", "zone_id": "V1", "kind": "liquid_spill", "label": "Следы дождя у входа", "x": -7.8, "y": -1.2, "radius_m": 0.45},
+    {"id": "c_deb_03", "zone_id": "A1", "kind": "dry_trash", "label": "Упаковка снеков", "x": -1.2, "y": -5.2, "radius_m": 0.20},
+    {"id": "c_deb_04", "zone_id": "A1", "kind": "liquid_spill", "label": "Разлитый напиток", "x": 2.2, "y": -1.8, "radius_m": 0.48},
+    {"id": "c_deb_05", "zone_id": "A1", "kind": "dry_trash", "label": "Смятая бумага", "x": 3.5, "y": 0.6, "radius_m": 0.18},
+    {"id": "c_deb_06", "zone_id": "K1", "kind": "liquid_spill", "label": "Разлитый кофе у киоска", "x": 9.6, "y": -4.2, "radius_m": 0.50},
+    {"id": "c_deb_07", "zone_id": "K1", "kind": "dry_trash", "label": "Крышка и стакан", "x": 8.4, "y": -6.8, "radius_m": 0.24},
+    {"id": "c_deb_08", "zone_id": "K1", "kind": "large_obstacle", "label": "Забытый рюкзак", "x": 10.2, "y": 0.5, "radius_m": 0.35},
+    {"id": "c_deb_09", "zone_id": "C1", "kind": "dry_trash", "label": "Листовки в коридоре", "x": -4.0, "y": 7.2, "radius_m": 0.25},
+    {"id": "c_deb_10", "zone_id": "C1", "kind": "dry_trash", "label": "Пластиковая бутылка", "x": 6.8, "y": 8.0, "radius_m": 0.22}
+  ]
+}
