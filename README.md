@@ -1,6 +1,10 @@
 # CleanBot S1 — Модульный автономный снегоуборщик и уборщик кампуса (NVIDIA Isaac Sim 6.1)
 
-Sim-to-Real цифровой двойник **3-модульного автономного робота** (по концепту `docs/concept_sketch.jpg`):
+<p align="center">
+  <img src="docs/concept_render.jpg" alt="CleanBot S1 — 3-модульный концепт робота-снегоуборщика" width="82%" />
+</p>
+
+Sim-to-Real цифровой двойник **3-модульного автономного робота** (концепт [docs/concept_render.jpg](docs/concept_render.jpg) и схема [docs/concept_sketch.jpg](docs/concept_sketch.jpg)):
 - **Чёрный модуль (`DriveBase`):** 4WD CAD-ровер (Clearpath Husky/Jackal + fallback Blender 5.0) — отвечает строго за движение (`/base/cmd_vel`, `/base/odom`, E-STOP).
 - **Красный модуль (`PerceptionDeck`):** верхняя сенсорно-вычислительная надстройка (360° LiDAR, 2 камеры с обогревом оптики, IMU, CV, детекция налипания мокрого снега) — анализирует обстановку при движении.
 - **Фиолетовый модуль (`CleaningAttachment`):** быстросъёмный передний Г-образный агрегат с аппаратным **interlock** (работает только когда база едет):

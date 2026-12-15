@@ -3,6 +3,12 @@
   "display_name": "CleanBot S1 Modular (Snow & Campus)",
   "category": "modular_autonomous_snow_and_campus_robot",
   "concept_sketch": "docs/concept_sketch.jpg",
+  "concept_render": "docs/concept_render.jpg",
+  "visual_design_notes": {
+    "drive_base": "Матовое чёрное 4WD шасси с внедорожными колёсами (+ зимние цепи противоскольжения), жёлтыми значками безопасности и передней параллелограммной сцепкой.",
+    "perception_deck": "Красный фрезерованный корпус со скошенными фасками ('ANALYTICS & PERCEPTION SYSTEM'), чёрная передняя сенсорная маска с камерами и решёткой, 2 компактных 360 LiDAR сверху (спереди и сзади), белые RTK-GNSS шайбы, антенны и RGB LED-индикатор статуса.",
+    "snow_plow_auger": "Насыщенный фиолетовый металлический ковш ('SNOW CLEARING MODULE') с чёрно-жёлтой полосой безопасности, стальным зубчатым спиральным шнеком, 2 LED-фарами на ковше и поворотным желобом выброса снега."
+  },
   "default_site_id": "street_plaza",
   "default_attachment_type": "snow_plow_auger",
   "architecture_summary": {
