@@ -1,22 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Camera,
   Eye,
+  Flame,
   Layers,
-  Map as MapIcon,
-  Navigation,
+  PanelRightOpen,
   Radar,
+  Route,
   ShieldAlert,
+  Tag,
 } from 'lucide-react';
+import { MapInspectorCard, type MapSelection } from '../components/MapInspectorCard';
 import {
   DEFAULT_MAP_LAYERS,
   SiteMapCanvas,
   type MapLayerToggles,
 } from '../components/SiteMapCanvas';
-import { IncidentKindBadge, MissionStateBadge } from '../components/StatusBadges';
-import { ACTION_TAKEN_RU, formatTimestamp } from '../constants/cleaner';
+import { MissionStateBadge } from '../components/StatusBadges';
 import { useApp } from '../context/AppContext';
-import type { IncidentRecord } from '../types/api';
+import type { IncidentRecord, MapTarget, ZoneConfig } from '../types/api';
 
 export const MapView: React.FC = () => {
   const {
@@ -25,49 +27,96 @@ export const MapView: React.FC = () => {
     incidents,
     activeSiteId,
     activeLighting,
-    openIncidentLightbox,
+    toggleSensorHeater,
   } = useApp();
 
   const [layers, setLayers] = useState<MapLayerToggles>(DEFAULT_MAP_LAYERS);
-  const [selectedIncident, setSelectedIncident] = useState<IncidentRecord | null>(null);
+  const [selection, setSelection] = useState<MapSelection | null>(null);
 
   const isWinter = activeSiteId === 'street_plaza';
-  const siteIncidents = incidents.filter((i) => i.site_id === activeSiteId);
+  const siteIncidents = useMemo(
+    () => incidents.filter((i) => i.site_id === activeSiteId),
+    [activeSiteId, incidents]
+  );
+
+  // Pick a clean default selection on initial mount or site switch (latest incident, or primary target/zone)
+  useEffect(() => {
+    const firstInc = incidents.find((i) => i.site_id === activeSiteId);
+    if (firstInc) {
+      setSelection({ type: 'incident', incidentId: firstInc.id });
+      return;
+    }
+    const firstTarget = mapData.targets.find((t) => !t.cleared) ?? mapData.targets[0];
+    if (firstTarget) {
+      setSelection({ type: 'target', targetId: firstTarget.id });
+      return;
+    }
+    if (mapData.zones[0]) {
+      setSelection({ type: 'zone', zoneId: mapData.zones[0].id });
+    }
+    // Only reset default when active site changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSiteId]);
 
   const toggleLayer = (key: keyof MapLayerToggles) => {
     setLayers((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const handleSelectIncident = (inc: IncidentRecord) => {
-    setSelectedIncident(inc);
-    openIncidentLightbox(inc);
+    setSelection({ type: 'incident', incidentId: inc.id });
   };
 
+  const handleSelectTarget = (target: MapTarget, linkedIncident: IncidentRecord | null) => {
+    if (linkedIncident) {
+      setSelection({ type: 'incident', incidentId: linkedIncident.id });
+    } else {
+      setSelection({ type: 'target', targetId: target.id });
+    }
+  };
+
+  const handleSelectZone = (zone: ZoneConfig) => {
+    setSelection({ type: 'zone', zoneId: zone.id });
+  };
+
+  const selectedIncidentId =
+    selection?.type === 'incident' ? selection.incidentId : null;
+  const selectedTargetId =
+    selection?.type === 'target' ? selection.targetId : null;
+  const selectedZoneId =
+    selection?.type === 'zone' ? selection.zoneId : null;
+
+  const occlusion = Math.round(telemetry.resources.sensor_occlusion_pct);
+  const sensorFouled = telemetry.robot.modules.perception_snow_fouled || occlusion >= 45;
+
   return (
-    <div className="space-y-3">
-      {/* Top Toolbar */}
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <MapIcon className="w-5 h-5 text-cyan-400" />
-          <h1 className="text-lg font-bold text-white">
-            Интерактивная карта 60 FPS ·{' '}
-            {isWinter ? 'Площадь 40×28 м (Зима)' : 'Атриум кампуса 32×24 м'}
+    <div className="h-[calc(100vh-5.5rem)] min-h-[620px] flex flex-col gap-2.5">
+      {/* Top Map Toolbar (Go2 SCADA Single-Row Blueprint Standard) */}
+      <div className="scada-card rounded-xl px-3.5 py-2 flex items-center justify-between flex-wrap xl:flex-nowrap gap-2 shrink-0">
+        <div className="min-w-0">
+          <h1 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
+            <span className="truncate">
+              Интерактивная карта •{' '}
+              {isWinter ? 'Площадь 40×28 м (Зима)' : 'Атриум 32×24 м (Пылесос)'}
+            </span>
+            <MissionStateBadge
+              state={telemetry.mission_state}
+              labelOverride={telemetry.mission_state_ru}
+            />
           </h1>
-          <MissionStateBadge
-            state={telemetry.mission_state}
-            labelOverride={telemetry.mission_state_ru}
-          />
+          <p className="text-[11px] text-slate-400 truncate">
+            Колесо мыши — масштаб, перетаскивание — панорамирование, клик по объекту или зоне — карточка инспекции.
+          </p>
         </div>
 
-        {/* Layer Toggle Bar */}
-        <div className="flex items-center gap-1.5 flex-wrap">
+        {/* Layer Toggles */}
+        <div className="flex items-center gap-1 flex-wrap xl:flex-nowrap shrink-0">
           {(
             [
+              { key: 'showCoverage', label: 'Покрытие', icon: Layers },
+              { key: 'showPath', label: 'Маршрут', icon: Route },
               { key: 'showLidar', label: 'LiDAR', icon: Radar },
-              { key: 'showCoverage', label: 'Сетка', icon: Layers },
-              { key: 'showZones', label: 'Зоны', icon: Eye },
-              { key: 'showObstacles', label: 'Препятствия', icon: ShieldAlert },
-              { key: 'showPath', label: 'Маршрут A*', icon: Navigation },
+              { key: 'showZones', label: 'Зоны', icon: Tag },
+              { key: 'showObstacles', label: 'Объекты', icon: Eye },
               { key: 'showIncidents', label: 'Инциденты', icon: Camera },
             ] as Array<{
               key: keyof MapLayerToggles;
@@ -81,10 +130,10 @@ export const MapView: React.FC = () => {
                 key={key}
                 type="button"
                 onClick={() => toggleLayer(key)}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap transition-colors ${
                   on
-                    ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-100'
-                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                    ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
@@ -92,132 +141,171 @@ export const MapView: React.FC = () => {
               </button>
             );
           })}
+
+          {!selection && (
+            <button
+              type="button"
+              onClick={() =>
+                setSelection(
+                  siteIncidents[0]
+                    ? { type: 'incident', incidentId: siteIncidents[0].id }
+                    : mapData.zones[0]
+                      ? { type: 'zone', zoneId: mapData.zones[0].id }
+                      : { type: 'incidents_list' }
+                )
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border bg-slate-800 hover:bg-slate-700 border-slate-700 text-[11px] font-medium text-cyan-200 whitespace-nowrap transition-colors"
+              title="Открыть карточку инспекции"
+            >
+              <PanelRightOpen className="w-3.5 h-3.5" />
+              <span>Инспектор</span>
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Main Canvas + Right Side Legend/Incidents Panel */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <div className="xl:col-span-9 h-[680px]">
-          <SiteMapCanvas
-            mapData={mapData}
-            telemetry={telemetry}
-            incidents={incidents}
-            lighting={activeLighting}
-            layers={layers}
-            selectedIncidentId={selectedIncident?.id ?? null}
-            onSelectIncident={handleSelectIncident}
-          />
-        </div>
-
-        <div className="xl:col-span-3 space-y-3 flex flex-col h-[680px]">
-          {/* Site Legend */}
-          <div className="scada-card rounded-xl p-3.5 space-y-2.5 shrink-0">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-              Легенда карты
-            </h2>
-            <div className="space-y-1.5 text-xs text-slate-300">
-              {isWinter ? (
-                <>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded bg-[#9EB2C8] border border-slate-400 shrink-0" />
-                    <span>Неубранный снег на площади</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded bg-[#1A2434] border border-cyan-500/40 shrink-0" />
-                    <span>Расчищенная мокрая брусчатка</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded bg-slate-200/80 border border-dashed border-sky-400 shrink-0" />
-                    <span>Зоны отвала снега (DUMP)</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-cyan-400/70 border border-cyan-200 shrink-0" />
-                    <span>Наледь / гололёд (реагент)</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-orange-500 border border-orange-200 shrink-0" />
-                    <span>Дорожный конус (объезд)</span>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded bg-[#1C2940] border border-slate-500 shrink-0" />
-                    <span>Керамогранит кампуса</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded bg-emerald-500/30 border border-emerald-400/50 shrink-0" />
-                    <span>Убранные клетки покрытия</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-amber-400/70 border border-amber-200 shrink-0" />
-                    <span>Сухой мусор (всасывание)</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-blue-600 border border-blue-300 shrink-0" />
-                    <span>Лужа wet_hazard (НЕ сосать!)</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <span className="w-3.5 h-3.5 rounded-full bg-orange-500 border border-orange-200 shrink-0" />
-                    <span>Крупный предмет / рюкзак</span>
-                  </div>
-                </>
-              )}
-              <div className="flex items-center gap-2 pt-1 border-t border-slate-800">
-                <span className="w-3.5 h-3.5 rounded bg-violet-500 border border-violet-200 shrink-0" />
-                <span>CleanBot S1 (3-модульный + выброс)</span>
+      {/* Main Split: Full-Breathing-Room 60 FPS Canvas + Right-Hand Inspection Card */}
+      <div className="flex-1 min-h-0 flex gap-3.5">
+        <div className="flex-1 min-w-0 flex flex-col gap-2">
+          {/* Dynamic Pedestrian / Obstacle Alert Ribbon */}
+          {telemetry.robot.obstacle_detected && (
+            <div className="rounded-xl bg-red-950/85 border border-red-500/50 px-3.5 py-2 flex items-center justify-between gap-3 shadow-glowRed shrink-0">
+              <div className="flex items-center gap-2 text-xs">
+                <ShieldAlert className="w-4 h-4 text-red-400 animate-pulse shrink-0" />
+                <span className="font-bold text-red-200">ПРЕПЯТСТВИЕ НА МАРШРУТЕ</span>
+                <span className="text-red-300/90">
+                  Безопасная остановка (дистанция{' '}
+                  <strong className="font-mono-num">
+                    {telemetry.robot.obstacle_distance_m?.toFixed(2) ?? '1.10'} м
+                  </strong>
+                  ) • Навесной модуль заблокирован по аппаратному Interlock.
+                </span>
               </div>
             </div>
+          )}
+
+          {/* Sensor Snow Fouling Alert Ribbon */}
+          {!telemetry.robot.obstacle_detected && sensorFouled && (
+            <div className="rounded-xl bg-rose-950/80 border border-rose-500/50 px-3.5 py-2 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2 text-xs">
+                <Flame className="w-4 h-4 text-amber-300 animate-pulse shrink-0" />
+                <span className="font-bold text-rose-100">
+                  ЗАЛЕПЛЕНИЕ ОПТИКИ СНЕГОМ ({occlusion}%)
+                </span>
+                <span className="text-rose-200/85">
+                  {telemetry.resources.sensor_heater_active
+                    ? 'Выполняется обогрев и оттайка камер PerceptionDeck.'
+                    : 'Рекомендуется включить обогрев оптики или оттайку на тёплой станции.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void toggleSensorHeater(!telemetry.resources.sensor_heater_active)}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/50 text-amber-100 text-[11px] font-semibold shrink-0"
+              >
+                {telemetry.resources.sensor_heater_active ? 'Обогрев ВКЛ' : 'Включить обогрев'}
+              </button>
+            </div>
+          )}
+
+          {/* 60 FPS Architectural Blueprint Canvas */}
+          <div className="flex-1 min-h-0">
+            <SiteMapCanvas
+              mapData={mapData}
+              telemetry={telemetry}
+              incidents={incidents}
+              lighting={activeLighting}
+              layers={layers}
+              selectedIncidentId={selectedIncidentId}
+              selectedTargetId={selectedTargetId}
+              selectedZoneId={selectedZoneId}
+              onSelectIncident={handleSelectIncident}
+              onSelectTarget={handleSelectTarget}
+              onSelectZone={handleSelectZone}
+              interactive
+            />
           </div>
 
-          {/* Clickable Incident List */}
-          <div className="scada-card rounded-xl p-3.5 flex-1 min-h-0 flex flex-col gap-2">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                Фотоинциденты на карте
-              </h2>
-              <span className="font-mono-num text-[11px] text-cyan-300">
-                {siteIncidents.length}
-              </span>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Нажмите на маркер на карте или строку ниже, чтобы открыть сравнение «До / После».
-            </p>
-            <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-              {siteIncidents.length === 0 ? (
-                <div className="text-xs text-slate-500 py-8 text-center">
-                  На этой локации пока нет зафиксированных инцидентов.
-                </div>
+          {/* Compact Go2-Style Bottom Legend & Live Coordinates Bar */}
+          <div className="scada-card-flat rounded-xl px-3.5 py-2 flex items-center justify-between flex-wrap gap-2.5 text-[11px] text-slate-400 shrink-0">
+            <div className="flex items-center flex-wrap gap-x-3.5 gap-y-1">
+              {isWinter ? (
+                <>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-slate-200/20 border border-slate-200" />
+                    Сухой снег
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-blue-500/30 border border-blue-400" />
+                    Мокрый снег
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rotate-45 bg-cyan-400/30 border border-cyan-300" />
+                    Наледь
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm border border-dashed border-orange-400 bg-orange-500/20" />
+                    Объезд (конус)
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-3.5 h-2 rounded-sm bg-emerald-500/35 border border-emerald-400/60" />
+                    Убрано
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-3.5 h-0.5 border-b border-dashed border-sky-400 inline-block" />
+                    Змейка
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-full bg-violet-500/50 border border-violet-300" />
+                    Выброс {Math.round(telemetry.robot.chute_angle_deg)}°
+                  </span>
+                </>
               ) : (
-                siteIncidents.map((inc) => (
-                  <button
-                    key={inc.id}
-                    type="button"
-                    onClick={() => handleSelectIncident(inc)}
-                    className={`w-full text-left rounded-lg border p-2.5 transition-all ${
-                      selectedIncident?.id === inc.id
-                        ? 'bg-cyan-500/15 border-cyan-400/50'
-                        : 'bg-[#0A1120] hover:bg-slate-800/70 border-slate-800'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <IncidentKindBadge kind={inc.kind} />
-                      <span className="font-mono-num text-[10px] text-slate-500">
-                        {formatTimestamp(inc.created_at)}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-300 mt-1.5 flex items-center justify-between">
-                      <span>{ACTION_TAKEN_RU[inc.action_taken] ?? inc.action_taken}</span>
-                      <span className="font-mono-num text-slate-400">
-                        ({inc.x.toFixed(1)}, {inc.y.toFixed(1)})
-                      </span>
-                    </div>
-                  </button>
-                ))
+                <>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-amber-400/30 border border-amber-400" />
+                    Сухой мусор
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm border border-dashed border-red-400 bg-blue-500/30" />
+                    Лужа (объезд)
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm border border-dashed border-orange-400 bg-orange-500/20" />
+                    Рюкзак (объезд)
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-3.5 h-2 rounded-sm bg-emerald-500/35 border border-emerald-400/60" />
+                    Убрано
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-3.5 h-0.5 border-b border-dashed border-sky-400 inline-block" />
+                    Маршрут
+                  </span>
+                </>
               )}
+            </div>
+
+            <div className="font-mono-num text-slate-300 whitespace-nowrap">
+              Док: [{mapData.dock_station.x.toFixed(1)}, {mapData.dock_station.y.toFixed(1)}] •
+              CleanBot S1: [{telemetry.robot.pose.x.toFixed(2)}, {telemetry.robot.pose.y.toFixed(2)}] •{' '}
+              <span className="text-emerald-300 font-semibold">
+                {telemetry.coverage.coverage_pct.toFixed(1)}%
+              </span>
             </div>
           </div>
         </div>
+
+        {/* Right-Hand Interactive Inspection Card (Go2 Station Card Standard) */}
+        {selection && (
+          <MapInspectorCard
+            mapData={mapData}
+            siteIncidents={siteIncidents}
+            selection={selection}
+            onChangeSelection={setSelection}
+            onClose={() => setSelection(null)}
+          />
+        )}
       </div>
     </div>
   );
