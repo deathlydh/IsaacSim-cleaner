@@ -160,7 +160,15 @@ class SystemManager:
 
     def probe_isaac(self) -> dict[str, Any]:
         with self._lock:
-            res = self.sim_adapter.probe()
+            res = dict(self.sim_adapter.probe())
+            reachable = bool(res.get("reachable"))
             self._last_probe = res
-            self._isaac_connected = bool(res.get("reachable"))
-            return dict(res)
+            self._isaac_connected = reachable
+            res["connected"] = reachable
+            res.setdefault(
+                "message",
+                "Isaac Sim 6.1 (:8227) и камера (:8765) отвечают"
+                if reachable
+                else "Мост Isaac Sim 6.1 (:8227) не обнаружен — запустите сцену и tools/isaac/start_cleaner.py",
+            )
+            return res

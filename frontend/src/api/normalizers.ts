@@ -594,7 +594,25 @@ export function normalizeDemoScenarios(raw: unknown): DemoScenario[] {
 
 export function normalizeMissionReport(raw: unknown): MissionReportDetail {
   const o = asObj(raw);
-  const mission = normalizeMission(o.mission ?? o);
+  const metrics = asObj(o.metrics);
+  const rawMission = o.mission
+    ? o.mission
+    : {
+        ...o,
+        id: o.id ?? o.mission_id,
+        name: o.name ?? o.mission_name,
+        total_cells: o.total_cells ?? metrics.total_cells,
+        cleaned_cells: o.cleaned_cells ?? metrics.cleaned_cells,
+        skipped_cells: o.skipped_cells ?? metrics.skipped_cells,
+        cleaned_area_m2: o.cleaned_area_m2 ?? metrics.cleaned_area_m2,
+        coverage_pct: o.coverage_pct ?? metrics.coverage_pct,
+        snow_cleared_m3: o.snow_cleared_m3 ?? metrics.snow_cleared_m3,
+        collected_items: o.collected_items ?? metrics.collected_items,
+        collected_kg: o.collected_kg ?? metrics.collected_kg,
+        service_cycles: o.service_cycles ?? metrics.service_cycles_count,
+        incidents_count: o.incidents_count ?? metrics.incidents_count,
+      };
+  const mission = normalizeMission(rawMission);
   const incidents = Array.isArray(o.incidents) ? o.incidents.map(normalizeIncident) : [];
   const rawCycles = Array.isArray(o.service_cycles) ? o.service_cycles : [];
   const service_cycles: ServiceCycleRecord[] = rawCycles.map((c, idx) => {

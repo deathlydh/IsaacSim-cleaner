@@ -112,8 +112,13 @@ def build_mission_report(db: DataService, mission_id: int) -> dict[str, Any] | N
         k = inc["kind"]
         by_kind[k] = by_kind.get(k, 0) + 1
 
+    mission_payload = dict(mission)
+    mission_payload["incidents_count"] = len(incidents)
+    mission_payload["service_cycles"] = max(int(mission.get("service_cycles") or 0), len(service_cycles))
+
     return {
         "report_type": "cleanbot_mission_report",
+        "mission": mission_payload,
         "mission_id": mission["id"],
         "mission_name": mission["name"],
         "site_id": mission["site_id"],

@@ -245,44 +245,18 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
         }
       }
 
-      // 3. Functional cleaning zones
+      // 3. Functional cleaning zones (fills first; borders + readable tags drawn after coverage tiles)
       if (layers.showZones) {
         for (const z of mapData.zones) {
           const [zx0, zy0, zx1, zy1] = z.rect_m;
           const [sx0, syTop] = toScreen(zx0, zy1);
           const [sx1, syBot] = toScreen(zx1, zy0);
-          const isCurrentZone = telemetry.coverage.current_zone_id === z.id;
 
           ctx.save();
           ctx.fillStyle = z.enabled
             ? `${z.color}${isWinter ? '1A' : '14'}`
             : 'rgba(15, 23, 42, 0.45)';
           ctx.fillRect(sx0, syTop, sx1 - sx0, syBot - syTop);
-
-          ctx.strokeStyle = isCurrentZone
-            ? z.color
-            : z.enabled
-              ? `${z.color}88`
-              : 'rgba(100, 116, 139, 0.35)';
-          ctx.lineWidth = isCurrentZone ? 2 : 1.2;
-          ctx.setLineDash(isCurrentZone ? [] : [5, 4]);
-          ctx.strokeRect(sx0, syTop, sx1 - sx0, syBot - syTop);
-          ctx.setLineDash([]);
-
-          // Zone tag pill
-          const tagText = compact ? z.code : `${z.code} · ${z.name}`;
-          ctx.font = compact
-            ? '700 9px JetBrains Mono, monospace'
-            : '700 10px Inter, Segoe UI, sans-serif';
-          const tw = ctx.measureText(tagText).width + 10;
-          ctx.fillStyle = 'rgba(8, 12, 21, 0.78)';
-          ctx.beginPath();
-          ctx.roundRect(sx0 + 5, syTop + 5, tw, 16, 4);
-          ctx.fill();
-          ctx.fillStyle = z.enabled ? z.color : '#94A3B8';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(tagText, sx0 + 10, syTop + 13.5);
           ctx.restore();
         }
       }
@@ -335,6 +309,48 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
         // Also overlay live WS cleaned trail immediately between map refreshes
         for (const [cx, cy] of cleanedTrailRef.current.values()) {
           drawCleanedCell(cx, cy, false);
+        }
+      }
+
+      // 4b. Zone outlines & crisp zone tag pills rendered above coverage tiles
+      if (layers.showZones) {
+        for (const z of mapData.zones) {
+          const [zx0, zy0, zx1, zy1] = z.rect_m;
+          const [sx0, syTop] = toScreen(zx0, zy1);
+          const [sx1, syBot] = toScreen(zx1, zy0);
+          const zoneW = sx1 - sx0;
+          const isCurrentZone = telemetry.coverage.current_zone_id === z.id;
+
+          ctx.save();
+          ctx.strokeStyle = isCurrentZone
+            ? z.color
+            : z.enabled
+              ? `${z.color}99`
+              : 'rgba(100, 116, 139, 0.40)';
+          ctx.lineWidth = isCurrentZone ? 2.2 : 1.3;
+          ctx.setLineDash(isCurrentZone ? [] : [5, 4]);
+          ctx.strokeRect(sx0, syTop, zoneW, syBot - syTop);
+          ctx.setLineDash([]);
+
+          ctx.font = compact
+            ? '700 9px JetBrains Mono, monospace'
+            : '700 10px Inter, Segoe UI, sans-serif';
+          const fullText = compact ? z.code : `${z.code} · ${z.name}`;
+          const maxPillW = Math.max(36, zoneW - 10);
+          let tagText = fullText;
+          if (ctx.measureText(tagText).width + 10 > maxPillW) {
+            tagText = z.code;
+          }
+          const tw = Math.min(maxPillW, ctx.measureText(tagText).width + 10);
+          ctx.fillStyle = 'rgba(8, 12, 21, 0.84)';
+          ctx.beginPath();
+          ctx.roundRect(sx0 + 5, syTop + 5, tw, 16, 4);
+          ctx.fill();
+          ctx.fillStyle = z.enabled ? z.color : '#94A3B8';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tagText, sx0 + 10, syTop + 13.5);
+          ctx.restore();
         }
       }
 
