@@ -53,26 +53,33 @@
 
 ---
 
-## 2. Быстрый старт
+## 2. Быстрый старт (честный запуск в 1 клик)
+
+Никаких ручных терминальных команд и `isaacsim_send.py` не требуется — оба режима запускаются **одним двойным кликом** из корня репозитория:
 
 ### Вариант А — Автономный Mock-стенд в 1 клик (0 GPU, готов сразу)
-Двойной клик по **`Cleaner_Mock_Start.bat`** (или из PowerShell):
-```powershell
-python launcher.py --mode mock
-```
-Скрипт проверит Python-зависимости, запустит FastAPI + WebSocket (`10 Гц`) на **`http://127.0.0.1:8000`**, предзаполнит БД SQLite WAL (`street_plaza` активна по умолчанию + 2 исторические смены с реальными CV-снимками «До / После») и откроет SCADA-пульт в браузере.
+Двойной клик по **`Cleaner_Mock_Start.bat`** (чистый Mock-режим без запуска Isaac Sim):
+- Проверяет Python-зависимости, поднимает FastAPI + WebSocket (`10 Гц`) на **`http://127.0.0.1:8000`**, предзаполняет БД SQLite WAL (`street_plaza` активна по умолчанию + 2 исторические смены с реальными CV-снимками «До / После») и сразу открывает SCADA-пульт в браузере.
 
-### Вариант Б — Полный 3D-режим в NVIDIA Isaac Sim 6.1
-> **Важно (правило Isaac Sim 6.1 на Windows):** Isaac Sim запускается **вручную двойным кликом в Проводнике**, а не из фонового процесса агента.
+### Вариант Б — Полный 3D-режим NVIDIA Isaac Sim 6.1 в 1 клик
+Двойной клик по **`Cleaner_Full_3D_Start.bat`** — **один клик запускает и 3D Isaac Sim 6.1, и SCADA-пульт с автопереключением**:
+1. Скрипт быстро проверяет TCP-мост `127.0.0.1:8227`. Если Isaac Sim 6.1 ещё не открыт, в отдельном окне автоматически запускается **`start_cleaner_3d.bat`** (поднимает NVIDIA Isaac Sim 6.1 с `python_server` на `:8226` и через `--exec tools/isaac/run_in_kit.py` автоматически загружает `scenes/street_plaza.usda`, подключает RTX-камеры и стартует `LiveCleanerController` на `:8227` + HTTP-камеру на `:8765`).
+2. Без ожидания загрузки 3D-вьюпорта сразу стартует **`python launcher.py --auto-isaac`** и открывает отзывчивый SCADA-пульт на **`http://localhost:8000`** (никакого ожидания на чёрной консоли!).
+3. Как только сцена в Isaac Sim 6.1 прогрузится и `:8227` ответит на `ping`, фоновый наблюдатель (`auto_isaac_watching`) **автоматически переключит SCADA из Mock в `Isaac Sim 3D`**, синхронизирует активную локацию/модуль и отправит событие **`ISAAC_AUTO_CONNECTED`** по WebSocket — **ноль дополнительных кликов**.
+4. Если оператор вручную переключится обратно в `Mock-стенд` в верхнем баре SCADA, наблюдатель сохранит выбор и не будет переключать режим принудительно.
 
-1. **Откройте Проводник** и запустите двойным кликом **`D:\isaacsim\isaac-sim.claude.bat`** (поднимает NVIDIA Isaac Sim 6.1 с включённым локальным `python_server` на `127.0.0.1:8226`). Дождитесь появления главного окна и вьюпорта.
-2. **Загрузите 3D-сцену и поднимите мост (`:8227` + камера `:8765`)** в терминале PowerShell:
-   ```powershell
-   python D:\isaacsim\skills\isaac-sim-remote\scripts\isaacsim_send.py --file D:\IsaacSim-cleaner\tools\isaac\start_cleaner.py
-   ```
-   Скрипт безопасно остановит таймлайн, выдержит 10 кадров, откроет `scenes/street_plaza.usda` (или `campus_hall.usda` при `CLEANBOT_SITE_ID=campus_hall`), подключит RTX-камеры `FrontCamera` / `FloorCamera` и поднимет `LiveCleanerController` (`127.0.0.1:8227`) и HTTP-камеру (`127.0.0.1:8765`).
-3. **Запустите SCADA в 3D-режиме** двойным кликом по **`Cleaner_Full_3D_Start.bat`** (или `python launcher.py --mode isaac`).
-4. В верхнем баре SCADA нажмите меню режима → **«Проверить мост Isaac Sim (:8227)»** и убедитесь в статусе **«Онлайн»**.
+<details>
+<summary><b>Для разработчиков:</b> раздельный запуск 3D-сцены, выбор <code>campus_hall</code>, кастомный путь Isaac Sim и отладка через <code>:8226</code></summary>
+
+- **Отдельный запуск только Isaac Sim 6.1 (без SCADA):** двойной клик по `start_cleaner_3d.bat` (по умолчанию открывает `scenes/street_plaza.usda`) или из PowerShell `.\start_cleaner_3d.bat campus_hall` для стартового открытия интерьера кампуса.
+- **Нестандартный путь установки Isaac Sim:** создайте рядом с `.bat`-файлами необязательный файл `cleaner.local.bat` со строкой `set "CLEANER_ISAAC_DIR=E:\path\to\isaacsim"` (по умолчанию `D:\isaacsim`).
+- **Порты без коллизий:** `python_server` Kit закреплён на `127.0.0.1:8226`, `LiveCleanerController` — на `127.0.0.1:8227`, HTTP-камера — на `127.0.0.1:8765`. При необходимости ручной отправки скрипта в уже запущенный Kit используйте:
+  ```powershell
+  python D:\isaacsim\skills\isaac-sim-remote\scripts\isaacsim_send.py --port 8226 --file D:\IsaacSim-cleaner\tools\isaac\start_cleaner.py
+  ```
+- **Запуск бэкенда из PowerShell:** `python launcher.py --mode mock` (чистый Mock) или `python launcher.py --auto-isaac` (Mock с автоподхватом `:8227`).
+
+</details>
 
 Подробный сценарий демонстрации всех 7 демо-сценариев, ручного управления, отчётов и 3D-прогона см. в **[`docs/DEMO_RUNBOOK.md`](docs/DEMO_RUNBOOK.md)**.
 
@@ -89,9 +96,9 @@ python launcher.py --mode mock
 | `mission/` | 16-состояний FSM (`fsm.py`), `MissionManager` (`manager.py`), отказоустойчивый `PersistentOutbox`, `FaultController` и 7 демо-сценариев в 1 клик (`demo_scenarios.py`). |
 | `backend/` | FastAPI (`main.py`), SQLite 3 WAL (`database.py` — 9 таблиц), автосидер (`seed.py`), WebSocket `/ws/telemetry` (10 Гц) и `/ws/events`, MJPEG/JPEG камера (`camera_stream.py`), кириллические PDF (ReportLab) и UTF-8 BOM CSV акты уборки (`reports.py`). |
 | `frontend/` | SCADA-пульт диспетчера (React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS Canvas, 6 экранов на русском, 3-модульный виджет + Interlock, панель «Демо в 1 клик», Before/After Lightbox). Готовая сборка — `frontend/dist/`. |
-| `tools/blender/` & `tools/isaac/` | Генератор 3D-ассетов в Blender 5.0 (`build_cleanbot_assets.py`), генератор PBR-текстур (`generate_textures.py`), сборщики OpenUSD робота и двух PBR-сцен (`scenes/street_plaza.usda`, `scenes/campus_hall.usda`), 101-суставный пешеход (`humanoid_actor.py`), `live_scene_controller.py` и `start_cleaner.py`. |
+| `tools/blender/` & `tools/isaac/` | Генератор 3D-ассетов в Blender 5.0 (`build_cleanbot_assets.py`), генератор PBR-текстур (`generate_textures.py`), сборщики OpenUSD робота и двух PBR-сцен (`scenes/street_plaza.usda`, `scenes/campus_hall.usda`), 101-суставный пешеход (`humanoid_actor.py`), `live_scene_controller.py`, `start_cleaner.py` и `run_in_kit.py` (`--exec` бутстраппер для 1-клик запуска `start_cleaner_3d.bat` / `Cleaner_Full_3D_Start.bat`). |
 | `sites/` & `robots/` | Зафиксированные конфигурации площадок (`street_plaza/site.json`, `campus_hall/site.json`) и робота (`cleanbot_s1.json`). |
-| `tests/` | 8 тестовых модулей (`56` автотестов) от OpenUSD-валидации и AST-аудита CV до FSM, всех 7 демо-сценариев, REST/WS API и PDF/CSV отчётов. |
+| `tests/` | 8 тестовых модулей (`59` автотестов) от OpenUSD-валидации и AST-аудита CV до FSM, всех 7 демо-сценариев, REST/WS API, 1-клик лаунчера / автоподключения `:8227` и PDF/CSV отчётов. |
 
 ---
 
@@ -101,7 +108,7 @@ python launcher.py --mode mock
 ```powershell
 python -m unittest discover -s tests -v
 ```
-Ожидаемый результат: **56 тестов PASS (0 failures, 0 errors, 0 skips)**, включая:
+Ожидаемый результат: **59 тестов PASS (0 failures, 0 errors, 0 skips)**, включая:
 - `test_scenes_usd.py` — проверка `.usdc` мешей Blender, `cleanbot_s1.usd`, `street_plaza.usda`, `campus_hall.usda`, всех 14 TCP-команд контроллера и 4-ракурсных рендеров;
 - `test_cv_no_truth_leak.py` — AST-аудит полной изоляции пакета `cv/` от `omni`, `pxr`, `sim`, `backend`, `mission`;
 - `test_cv_pipeline.py` — точность детекции всех 6 классов (`day`/`dusk`/`night`, `front`/`floor`) и налипания мокрого снега на линзу;
@@ -109,7 +116,7 @@ python -m unittest discover -s tests -v
 - `test_hal_and_resources.py` — строгий 3-модульный interlock, расход ресурсов зима/кампус, обогрев оптики, `SimCleanerAdapter` и `RealCleanerAdapter`;
 - `test_mission_fsm.py` — все 16 состояний FSM, валидация переходов, `PersistentOutbox` и возобновление с точной неубранной клетки;
 - `test_demo_scenarios.py` — сквозное выполнение всех 7 демо-сценариев;
-- `test_backend_api.py` — REST API, WebSocket 10 Гц, камера, медиа-файлы, кириллические PDF и UTF-8 BOM CSV.
+- `test_backend_api.py` — REST API, WebSocket 10 Гц, камера, медиа-файлы, кириллические PDF и UTF-8 BOM CSV, 1-клик `.bat`-лаунчеры (`:8226` vs `:8227`), `run_in_kit.py` и автопереключение `mock -> isaac` (`ISAAC_AUTO_CONNECTED`).
 
 ### Пересборка SCADA-фронтенда (при необходимости)
 ```powershell

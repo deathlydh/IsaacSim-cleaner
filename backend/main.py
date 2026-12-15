@@ -110,6 +110,9 @@ def create_app(
     seed_historical: bool = True,
     frontend_dist_dir: str | Path = FRONTEND_DIST_DIR,
     initial_mode: str | None = None,
+    auto_isaac: bool | None = None,
+    auto_monitor_interval_s: float = 2.0,
+    probe_timeout_s: float = 0.35,
 ) -> FastAPI:
     """Create a configured CleanBot S1 FastAPI application (isolated paths supported for tests)."""
     data_root = Path(os.environ.get("CLEANBOT_DATA_DIR", str(REPO_ROOT / "data")))
@@ -118,6 +121,10 @@ def create_app(
     eff_outbox = Path(outbox_path) if outbox_path else data_root / "outbox.jsonl"
     eff_dist = Path(frontend_dist_dir)
     eff_mode = initial_mode or os.environ.get("CLEANBOT_MODE", "mock")
+    if auto_isaac is None:
+        eff_auto_isaac = os.environ.get("CLEANBOT_AUTO_ISAAC", "").strip().lower() in ("1", "true", "yes", "on")
+    else:
+        eff_auto_isaac = bool(auto_isaac)
 
     state_holder: dict[str, Any] = {}
     event_hub = EventBroadcastHub()
@@ -152,6 +159,9 @@ def create_app(
             mock_adapter=mock_ad,
             sim_adapter=sim_ad,
             real_adapter=real_ad,
+            auto_isaac=eff_auto_isaac,
+            auto_monitor_interval_s=auto_monitor_interval_s,
+            probe_timeout_s=probe_timeout_s,
         )
 
         state_holder.update({
@@ -186,6 +196,9 @@ def create_app(
             yield
         finally:
             if state_holder.get("initialized"):
+                sys_mgr: SystemManager | None = state_holder.get("system_manager")
+                if sys_mgr is not None:
+                    sys_mgr.shutdown()
                 mm: MissionManager = state_holder["mission_manager"]
                 active_mid = mm.get_active_mission_id()
                 if active_mid is not None and mm.is_running():
@@ -217,7 +230,7 @@ def create_app(
     @app.post("/api/v1/system/mode")
     def post_system_mode(req: SystemModeRequest) -> dict[str, Any]:
         try:
-            return svc()["system_manager"].set_mode(req.mode)
+            return svc()["system_manager"].set_mode(req.mode, manual=True)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
