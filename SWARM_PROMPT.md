@@ -10,7 +10,8 @@
 Обязательно перед спавном воркеров прочитай:
 - PLAN.md
 - AGENTS.md
-- docs/concept_render.jpg (через read_file — ГЛАВНЫЙ фотореалистичный визуальный эталон 3-модульного робота!)
+- docs/concept_render_proto.jpg (через read_file — ОСНОВНОЙ эталон полевого прототипа V1: рама из алюминиевого профиля + E-STOP + красный бокс + фиолетовый шнекоротор!)
+- docs/concept_render.jpg (через read_file — целевая коммерческая эстетика V2)
 - docs/concept_sketch.jpg (через read_file — принципиальная схема модульности)
 - robots/cleanbot_s1.json
 - adapters/base.py
@@ -38,7 +39,10 @@
 Нарежь 4 параллельных воркера с workspace="share" строго по матрице владения из docs/contracts/CLEANER_HAL_AND_RESOURCES.md (раздел 4):
 
 1) assets-scene-robot:
-   - Сначала открой docs/concept_render.jpg и docs/concept_sketch.jpg через read_file! Максимально точно воспроизведи пропорции, скошенные фаски, цвета и детали с docs/concept_render.jpg (чёрная 4WD база с цепями/протектором и передней сцепкой; красный блок 'ANALYTICS & PERCEPTION SYSTEM' с чёрной сенсорной маской, 2 LiDAR, RTK-GNSS шайбами и LED; фиолетовый шнекороторный ковш 'SNOW CLEARING MODULE' со стальным зубчатым шнеком, 2 LED-фарами, полосой безопасности и поворотным желобом; плюс сменный фиолетовый модуль пылесоса в том же фирменном стиле).
+   - Сначала открой docs/concept_render_proto.jpg, docs/concept_render.jpg и docs/concept_sketch.jpg через read_file!
+   - ВАЖНО по масштабу: на фото робот слишком маленький — в 3D и физике строим ПОЛНОРАЗМЕРНЫЙ кампусный снегоуборщик строго по robots/cleanbot_s1.json (1.42 м длина, 0.92 м ширина ковша, 1.04 м высота, колёса d=38 см с цепями!).
+   - Эстетика V1->V2: за основу берём полевой прототип V1 (4WD база на алюминиевом конструкционном профиле 40x40, видимый жёлто-красный грибок E-STOP, батареи, передняя сцепка, красный верхний защитный бокс с LiDAR/камерами/антенной, фиолетовый шнекороторный ковш со стальным зубчатым шнеком, 2 LED-фарами и поворотным желобом), с аккуратными скошенными фасками в духе V2; плюс сменный фиолетовый модуль пылесоса в том же стиле.
+   - Blender MCP НЕ нужен: используй headless Blender 5.0 ("C:\Program Files\Blender Foundation\Blender 5.0\blender.exe" --background --python ...), ОБЯЗАТЕЛЬНО рендерь 4 ракурса обеих сборок в reports/scene_preview/ и проверяй глазами через read_file!
    - Скрипт Blender 5.0 headless (tools/blender/build_cleanbot_assets.py) для генерации детализированных промышленных 3D-мешей: drive_base_shell.usdc (4WD внедорожное шасси со сцепкой), perception_deck_shell.usdc (красный сенсорный блок с LiDAR/камерами), snow_plow_auger_shell.usdc (фиолетовый отвал + шнек + поворотный желоб выброса), indoor_vacuum_shell.usdc (фиолетовый пылесос с бункером), service_dock.usdc, мебель, фонари, дорожный конус, рюкзак и сугробы/мусор. Обязательный рендер 4 ракурсов обеих сборок + проверка глазами через read_file!
    - PBR-текстуры через image-generator + генерация normal/roughness карт: зимняя мокрая/тёмная брусчатка, свежий/мокрый снег, глянцевый лёд, керамогранит кампуса, вывески станций.
    - tools/isaac/build_cleanbot.py -> scenes/cleanbot_s1.usd (3 раздельных прима /World/Robot/DriveBase, /World/Robot/PerceptionDeck, /World/Robot/CleaningAttachment с поддержкой Clearpath Husky/Jackal CAD и custom_*.glb, PhysX 4WD колёсами, вращающимся шнеком, поворотным желобом, щётками, LED, LiDAR и 2 камерами).
@@ -47,7 +51,7 @@
    - Тесты tests/test_scenes_usd.py (валидация 3 модулей, обеих сцен, координат из site.json).
 
 2) cv-planner:
-   - planner/coverage_planner.py (сетка 0.60 м для снега / 0.50 м для кампуса, змейка + кромки, расчёт угла выброса желоба chute_angle_deg в сторону обочины/зоны отвала, сохранение индекса для возобновления, подсчёт м², м³ снега и %).
+   - planner/coverage_planner.py (сетка 0.75 м для снега / 0.60 м для кампуса — по robots/cleanbot_s1.json, змейка + кромки, расчёт угла выброса желоба chute_angle_deg в сторону обочины/зоны отвала, сохранение индекса для возобновления, подсчёт м², м³ снега и %).
    - planner/obstacle_avoidance.py (A* обход препятствий и луж, возврат на базу) и planner/safety_supervisor.py (стоп <1.2 м перед пешеходом, ожидание 8 с, реакция на sensor_occlusion_pct >= 45%, E-STOP).
    - sim/debris_simulator.py (генерация реалистичных 1280x720 кадров: зимняя брусчатка с сухим/мокрым снегом, наледью, конусом и эффектом налипшего мокрого снега на линзе камеры; плюс кампус с сухим мусором, талой лужей и рюкзаком; чистые кадры «после»).
    - cv/ (pixel-only OpenCV: pipeline.py, debris_detector.py, cleanliness_eval.py, annotator.py, backends.py с заготовкой ONNX/YOLO). Классифицирует dry_snow, wet_snow, ice_patch, dry_trash, wet_hazard, large_obstacle + оценивает sensor_occlusion_pct по пикселям! Строго без импортов omni/pxr/sim/backend/mission!

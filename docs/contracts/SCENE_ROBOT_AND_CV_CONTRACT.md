@@ -1,7 +1,7 @@
 # Контракт 2: 3D-робот (CAD + сменные модули), 2 сцены, Live-мост и независимое CV
 
-## 1. Модульный робот `CleanBot S1` (Sim-to-Real, эскиз `docs/concept_sketch.jpg`)
-- Габариты, сцепка, interlock и ROS 2/CAN топики берутся из `robots/cleanbot_s1.json` (`1.24 × 0.72 × 0.84 м`).
+## 1. Модульный робот `CleanBot S1` (Sim-to-Real, эталон V1 `docs/concept_render_proto.jpg` → ориентир V2 `docs/concept_render.jpg`)
+- Габариты, сцепка, interlock и ROS 2/CAN топики берутся из `robots/cleanbot_s1.json` (**полноразмерный кампусный масштаб `1.42 × 0.92 × 1.04 м`**, колёса `d = 38 см`, ширина ковша `0.92 м` — крупнее, чем на концепт-фото!).
 - **3 аппаратно-программных модуля + слот под кастомные `.glb`:**
   1. **`/World/Robot/DriveBase` (Чёрный модуль — «ехать»):**
      - Приоритетно подключает **заводской 4WD CAD-ровер** из библиотеки NVIDIA Isaac Sim (`Clearpath Husky` / `Jackal` по `preferred_isaac_cad_assets`), а для офлайн-сборки/валидации без сети использует детализированное 4WD-шасси из Blender 5.0 (`assets/meshes/drive_base_shell.usdc`) с протектором, подвеской, рамой и передней сцепкой. Если существует `assets/meshes/custom_drive_base.glb` — автоматически подхватывает его.

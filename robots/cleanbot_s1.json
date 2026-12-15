@@ -3,11 +3,13 @@
   "display_name": "CleanBot S1 Modular (Snow & Campus)",
   "category": "modular_autonomous_snow_and_campus_robot",
   "concept_sketch": "docs/concept_sketch.jpg",
-  "concept_render": "docs/concept_render.jpg",
+  "concept_render_primary_v1": "docs/concept_render_proto.jpg",
+  "concept_render_target_v2": "docs/concept_render.jpg",
   "visual_design_notes": {
-    "drive_base": "Матовое чёрное 4WD шасси с внедорожными колёсами (+ зимние цепи противоскольжения), жёлтыми значками безопасности и передней параллелограммной сцепкой.",
-    "perception_deck": "Красный фрезерованный корпус со скошенными фасками ('ANALYTICS & PERCEPTION SYSTEM'), чёрная передняя сенсорная маска с камерами и решёткой, 2 компактных 360 LiDAR сверху (спереди и сзади), белые RTK-GNSS шайбы, антенны и RGB LED-индикатор статуса.",
-    "snow_plow_auger": "Насыщенный фиолетовый металлический ковш ('SNOW CLEARING MODULE') с чёрно-жёлтой полосой безопасности, стальным зубчатым спиральным шнеком, 2 LED-фарами на ковше и поворотным желобом выброса снега."
+    "scale_note": "ВАЖНО: на рендерах робот выглядит слишком маленьким. В 3D-модели и симуляции строим ПОЛНОРАЗМЕРНЫЙ кампусный робот (~1.42 м длина, 0.92 м ширина ковша, ~0.92-1.08 м высота, колёса d=38 см), чтобы уверенно чистить тротуары и сугробы!",
+    "drive_base": "Полевой прототип V1 (docs/concept_render_proto.jpg): 4WD база на раме из конструкционного алюминиевого профиля 40x40, видимый жёлто-красный аппаратный грибок E-STOP на борту, силовые батареи, внедорожные колёса d=38 см с зимними цепями, наклейка 'БАЗА (ПРИВОД)', передняя силовая сцепка. Стремимся к чистым кожухам V2 (docs/concept_render.jpg).",
+    "perception_deck": "Верхний красный защитный бокс поверх алюминиевой рамы ('АНАЛИЗАТОР / SENSORS', 'НЕ ТРОГАТЬ!'), скошенные фаски, камеры, 360 LiDAR, RTK-антенна, вычислитель сверху и RGB LED-индикатор.",
+    "snow_plow_auger": "Насыщенный фиолетовый металлический шнекороторный ковш ('СНЕГООЧИСТИТЕЛЬ', ширина 0.92 м) со стальным зубчатым спиральным шнеком, 2 LED-фарами сверху и поворотным желобом выброса снега."
   },
   "default_site_id": "street_plaza",
   "default_attachment_type": "snow_plow_auger",
@@ -17,11 +19,11 @@
     "cleaning_attachment": "Фиолетовый сменный передний Г-образный модуль на быстросъёмной сцепке: задача — чистить, ТОЛЬКО когда чёрный модуль едет (interlock). Два сменных модуля: (1) Снегоуборочный отвал + шнекоротор (улица/зима, приоритет №1), (2) Модуль пылесоса с бункером (внутрянка кампуса)."
   },
   "overall_dimensions_m": {
-    "total_length": 1.24,
-    "width": 0.72,
-    "height": 0.84,
-    "footprint_radius_m": 0.65,
-    "ground_clearance_m": 0.08
+    "total_length": 1.42,
+    "width": 0.92,
+    "height": 1.04,
+    "footprint_radius_m": 0.78,
+    "ground_clearance_m": 0.11
   },
   "custom_glb_overrides": {
     "drive_base": "assets/meshes/custom_drive_base.glb",
@@ -41,18 +43,18 @@
       "fallback_blender_mesh": "assets/meshes/drive_base_shell.usdc",
       "usd_prim": "/World/Robot/DriveBase",
       "dimensions_m": {
-        "length": 0.86,
-        "width": 0.67,
-        "height": 0.34,
-        "z_bottom": 0.10,
-        "wheel_track_m": 0.57,
-        "wheelbase_m": 0.51,
-        "wheel_radius_m": 0.165,
-        "wheel_width_m": 0.095
+        "length": 0.98,
+        "width": 0.78,
+        "height": 0.40,
+        "z_bottom": 0.12,
+        "wheel_track_m": 0.68,
+        "wheelbase_m": 0.60,
+        "wheel_radius_m": 0.19,
+        "wheel_width_m": 0.11
       },
       "drive_type": "4wd_skid_differential",
       "wheels": ["FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel"],
-      "front_hitch_xyz_m": [0.44, 0.0, 0.24],
+      "front_hitch_xyz_m": [0.50, 0.0, 0.28],
       "kinematics": {
         "max_vx_mps": 0.95,
         "snow_plow_vx_mps": 0.45,
@@ -76,10 +78,10 @@
       "fallback_blender_mesh": "assets/meshes/perception_deck_shell.usdc",
       "usd_prim": "/World/Robot/PerceptionDeck",
       "dimensions_m": {
-        "length": 0.78,
-        "width": 0.58,
-        "height": 0.28,
-        "z_bottom": 0.44
+        "length": 0.88,
+        "width": 0.66,
+        "height": 0.34,
+        "z_bottom": 0.52
       },
       "interlock_rule": "perception_active_when_driving_or_scanning",
       "sensor_occlusion_threshold_pct": 45.0,
@@ -88,7 +90,7 @@
         "lidar_360": {
           "preferred_cad": "Ouster_OS1_or_Velodyne_VLP16",
           "prim_rel_path": "Sensors/Lidar360",
-          "mount_xyz_m": [0.20, 0.0, 0.78],
+          "mount_xyz_m": [0.24, 0.0, 0.92],
           "range_min_m": 0.25,
           "range_max_m": 20.0,
           "num_rays_telemetry": 90
@@ -96,20 +98,20 @@
         "front_camera": {
           "preferred_cad": "Intel_RealSense_D455",
           "prim_rel_path": "Sensors/FrontCamera",
-          "mount_xyz_m": [0.42, 0.0, 0.62],
+          "mount_xyz_m": [0.48, 0.0, 0.74],
           "pitch_deg": -22.0,
           "resolution": [1280, 720],
           "hfov_deg": 78.0
         },
         "floor_camera": {
           "prim_rel_path": "Sensors/FloorCamera",
-          "mount_xyz_m": [0.78, 0.0, 0.48],
+          "mount_xyz_m": [0.90, 0.0, 0.56],
           "pitch_deg": -50.0,
           "resolution": [1280, 720],
           "hfov_deg": 74.0
         },
         "imu": {
-          "mount_xyz_m": [0.0, 0.0, 0.52]
+          "mount_xyz_m": [0.0, 0.0, 0.60]
         }
       },
       "sim2real_interface": {
@@ -132,8 +134,8 @@
         "mount_type": "front_quick_hitch_L_frame",
         "interlock_rule": "auger_and_plow_active_only_when_drive_base_moving_and_enabled",
         "supported_modes": ["idle", "snow_plow", "snow_blower", "turbo"],
-        "clearing_width_m": 0.76,
-        "coverage_cell_m": 0.60,
+        "clearing_width_m": 0.92,
+        "coverage_cell_m": 0.75,
         "overlap_ratio": 0.15,
         "auger_rpm_normal": 180,
         "auger_rpm_turbo": 260,
@@ -156,8 +158,8 @@
         "mount_type": "front_quick_hitch_L_frame",
         "interlock_rule": "brushes_and_vacuum_active_only_when_drive_base_moving_and_enabled",
         "supported_modes": ["idle", "vacuum_eco", "vacuum_turbo"],
-        "clearing_width_m": 0.64,
-        "coverage_cell_m": 0.50,
+        "clearing_width_m": 0.76,
+        "coverage_cell_m": 0.60,
         "overlap_ratio": 0.15,
         "side_brush_rpm_normal": 95,
         "side_brush_rpm_turbo": 145,
