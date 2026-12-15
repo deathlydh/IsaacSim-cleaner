@@ -1,15 +1,25 @@
 """Comprehensive FastAPI TestClient & WebSocket tests for CleanBot S1 backend."""
 from __future__ import annotations
 
+import ast
+import asyncio
+import json
 from pathlib import Path
+import socket
+import socketserver
 import tempfile
+import threading
+import time
+import types
 import unittest
 
 from fastapi.testclient import TestClient
 
 from adapters.mock_cleaner import MockCleanerAdapter
+from adapters.sim_cleaner import SimCleanerAdapter, SimCleanerConfig
 from backend.main import create_app
 import launcher
+from tools.isaac import run_in_kit
 
 
 EXPECTED_TABLES = {
@@ -296,6 +306,283 @@ class TestBackendAPI(unittest.TestCase):
 
         # Verify launcher check-only
         self.assertEqual(launcher.main(["--check-only", "--mode", "mock"]), 0)
+
+
+class _ReuseMockKitTcpServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _pick_unused_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class TestOneClick3DLauncherAndAutoIsaac(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+
+    def test_run_in_kit_syntax_parse_args_and_start_cleaner_compat(self) -> None:
+        run_in_kit_path = self.REPO_ROOT / "tools" / "isaac" / "run_in_kit.py"
+        start_cleaner_path = self.REPO_ROOT / "tools" / "isaac" / "start_cleaner.py"
+        self.assertTrue(run_in_kit_path.is_file())
+        self.assertTrue(start_cleaner_path.is_file())
+
+        raw_bytes = run_in_kit_path.read_bytes()
+        self.assertFalse(raw_bytes.startswith(b"\xef\xbb\xbf"), "run_in_kit.py must be UTF-8 without BOM")
+        src = raw_bytes.decode("utf-8")
+        ast.parse(src)
+        self.assertIn("PyCF_ALLOW_TOP_LEVEL_AWAIT", src)
+        self.assertIn("carb.log_warn", src)
+        self.assertIn("carb.log_error", src)
+
+        self.assertEqual(run_in_kit.WARMUP_FRAMES, 60)
+        self.assertTrue(run_in_kit.DEFAULT_TARGET.endswith("tools/isaac/start_cleaner.py"))
+
+        parsed = run_in_kit._parse_args(
+            [
+                "site_id=campus_hall",
+                "tcp_port=8227",
+                "autoplay=True",
+                "speed=0.5",
+                "label='cleanbot'",
+                "ignored_positional",
+                "=no_key",
+            ]
+        )
+        self.assertEqual(
+            parsed,
+            {
+                "site_id": "campus_hall",
+                "tcp_port": 8227,
+                "autoplay": True,
+                "speed": 0.5,
+                "label": "cleanbot",
+            },
+        )
+
+        # start_cleaner.py must compile both with standard ast.parse and PyCF_ALLOW_TOP_LEVEL_AWAIT
+        sc_src = start_cleaner_path.read_text(encoding="utf-8")
+        ast.parse(sc_src)
+        compile(sc_src, str(start_cleaner_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+        # Verify run_in_kit._run awaits top-level await & injects args using mocked carb + omni.kit.app
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_script = Path(tmp) / "probe_top_level_await.py"
+            out_file = Path(tmp) / "out.json"
+            probe_script.write_text(
+                "import asyncio, json\n"
+                "await asyncio.sleep(0)\n"
+                "with open(out_path, 'w', encoding='utf-8') as f:\n"
+                "    json.dump({'site_id': site_id, 'port': port}, f)\n",
+                encoding="utf-8",
+            )
+            frames = {"count": 0}
+            logs: list[str] = []
+
+            class _FakeApp:
+                async def next_update_async(self) -> None:
+                    frames["count"] += 1
+
+            fake_carb = types.SimpleNamespace(
+                log_warn=lambda m: logs.append(f"WARN:{m}"),
+                log_error=lambda m: logs.append(f"ERR:{m}"),
+            )
+            fake_omni = types.SimpleNamespace(
+                kit=types.SimpleNamespace(app=types.SimpleNamespace(get_app=lambda: _FakeApp()))
+            )
+            old_carb, old_omni = run_in_kit.carb, run_in_kit.omni
+            try:
+                run_in_kit.carb = fake_carb
+                run_in_kit.omni = fake_omni
+                asyncio.run(
+                    run_in_kit._run(
+                        str(probe_script),
+                        {"site_id": "street_plaza", "port": 8227, "out_path": str(out_file)},
+                    )
+                )
+            finally:
+                run_in_kit.carb = old_carb
+                run_in_kit.omni = old_omni
+
+            self.assertEqual(frames["count"], 60)
+            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), {"site_id": "street_plaza", "port": 8227})
+            self.assertTrue(any("finished" in line for line in logs))
+
+    def test_oneclick_bat_launchers_and_no_port_collision(self) -> None:
+        start_3d = self.REPO_ROOT / "start_cleaner_3d.bat"
+        full_3d = self.REPO_ROOT / "Cleaner_Full_3D_Start.bat"
+        self.assertTrue(start_3d.is_file(), "start_cleaner_3d.bat must exist")
+        self.assertTrue(full_3d.is_file(), "Cleaner_Full_3D_Start.bat must exist")
+
+        raw_start = start_3d.read_bytes()
+        raw_full = full_3d.read_bytes()
+        self.assertFalse(raw_start.startswith(b"\xef\xbb\xbf"), "start_cleaner_3d.bat must be UTF-8 without BOM")
+        self.assertFalse(raw_full.startswith(b"\xef\xbb\xbf"), "Cleaner_Full_3D_Start.bat must be UTF-8 without BOM")
+
+        start_txt = raw_start.decode("utf-8")
+        full_txt = raw_full.decode("utf-8")
+
+        # start_cleaner_3d.bat checks Isaac dir, no-space path, scene file, and separates :8226 vs :8227
+        self.assertIn("cleaner.local.bat", start_txt)
+        self.assertIn("CLEANER_ISAAC_DIR", start_txt)
+        self.assertIn("isaac-sim.bat", start_txt)
+        self.assertIn("%CD: =%", start_txt)
+        self.assertIn("street_plaza", start_txt)
+        self.assertIn("campus_hall", start_txt)
+        self.assertIn(r"scenes\%CLEANER_SITE%.usda", start_txt)
+        self.assertIn("isaacsim.code_editor.python_server/port=8226", start_txt)
+        self.assertNotIn("isaacsim.code_editor.python_server/port=8227", start_txt)
+        self.assertIn("run_in_kit.py", start_txt)
+        self.assertIn("start_cleaner.py", start_txt)
+        self.assertIn("site_id=%CLEANER_SITE%", start_txt)
+
+        # Cleaner_Full_3D_Start.bat probes :8227, spawns start_cleaner_3d.bat, and runs launcher.py --auto-isaac
+        self.assertIn("8227", full_txt)
+        self.assertIn("start_cleaner_3d.bat", full_txt)
+        self.assertIn("launcher.py --auto-isaac", full_txt)
+
+        # Verify launcher CLI accepts --auto-isaac cleanly
+        self.assertEqual(launcher.main(["--check-only", "--auto-isaac"]), 0)
+
+    def test_auto_isaac_watcher_switches_mock_to_isaac_and_emits_ws_event(self) -> None:
+        mock_kit_port = _pick_unused_local_port()
+        mock_cam_port = _pick_unused_local_port()
+        received_cmds: list[dict[str, object]] = []
+        cmd_lock = threading.Lock()
+
+        class _MockKitHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                while True:
+                    raw = self.rfile.readline(65536)
+                    if not raw:
+                        break
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    req = json.loads(line)
+                    with cmd_lock:
+                        received_cmds.append(req)
+                    cmd = req.get("cmd")
+                    if cmd == "ping":
+                        resp = {"ok": True, "cmd": "ping", "pong": True, "site_id": "street_plaza"}
+                    elif cmd == "get_state":
+                        resp = {
+                            "ok": True,
+                            "cmd": "get_state",
+                            "site_id": "street_plaza",
+                            "attachment_type": "snow_plow_auger",
+                            "pose": {"x": -17.2, "y": -10.8, "yaw_deg": 0.0},
+                            "vx": 0.0,
+                            "wz": 0.0,
+                            "estop_active": False,
+                        }
+                    else:
+                        resp = {"ok": True, "cmd": cmd}
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+        tcp_server: _ReuseMockKitTcpServer | None = None
+        tcp_thread: threading.Thread | None = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mock_ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+            sim_ad = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=mock_kit_port,
+                    camera_port=mock_cam_port,
+                    timeout_s=0.35,
+                    camera_timeout_s=0.15,
+                ),
+                site_id="street_plaza",
+            )
+            app = create_app(
+                db_path=root / "cleaner.db",
+                media_dir=root / "media",
+                outbox_path=root / "outbox.jsonl",
+                adapter=mock_ad,
+                sim_adapter=sim_ad,
+                seed_historical=False,
+                auto_isaac=True,
+                auto_monitor_interval_s=0.1,
+                probe_timeout_s=0.2,
+            )
+
+            try:
+                with TestClient(app) as client:
+                    # 1. Before :8227 is online, SCADA is immediately live in Mock mode & watching
+                    st0 = client.get("/api/v1/system/status").json()
+                    self.assertEqual(st0["active_mode"], "mock")
+                    self.assertFalse(st0["isaac_connected"])
+                    self.assertTrue(st0["auto_isaac_watching"])
+                    self.assertTrue(st0["isaac_starting"])
+
+                    # 2. Subscribe to /ws/events, then bring up mock :8227 TCP server
+                    with client.websocket_connect("/ws/events") as ws_ev:
+                        tcp_server = _ReuseMockKitTcpServer(("127.0.0.1", mock_kit_port), _MockKitHandler)
+                        tcp_thread = threading.Thread(
+                            target=tcp_server.serve_forever,
+                            kwargs={"poll_interval": 0.05},
+                            daemon=True,
+                        )
+                        tcp_thread.start()
+
+                        # Wait until watcher auto-switches mock -> isaac and persists ISAAC_AUTO_CONNECTED
+                        deadline = time.monotonic() + 4.0
+                        auto_event_recorded = False
+                        st1 = st0
+                        while time.monotonic() < deadline:
+                            st1 = client.get("/api/v1/system/status").json()
+                            events = client.get("/api/v1/events?limit=20").json()["items"]
+                            if st1["active_mode"] == "isaac" and any(e["code"] == "ISAAC_AUTO_CONNECTED" for e in events):
+                                auto_event_recorded = True
+                                break
+                            time.sleep(0.05)
+
+                        self.assertTrue(auto_event_recorded, f"Auto-switch did not complete in time: {st1}")
+                        self.assertEqual(st1["active_mode"], "isaac")
+                        self.assertTrue(st1["isaac_connected"])
+                        self.assertFalse(st1["isaac_starting"])
+                        self.assertTrue(st1["isaac_auto_switched"])
+
+                        # Confirm WS /ws/events delivered ISAAC_AUTO_CONNECTED
+                        ws_evt = ws_ev.receive_json()
+                        self.assertEqual(ws_evt["code"], "ISAAC_AUTO_CONNECTED")
+                        self.assertEqual(ws_evt["payload"]["mode"], "isaac")
+                        self.assertTrue(ws_evt["payload"]["auto_switched"])
+
+                    # Confirm SimCleanerAdapter synced active site & attachment to mock :8227
+                    with cmd_lock:
+                        cmd_names = [c.get("cmd") for c in received_cmds]
+                        set_sites = [c for c in received_cmds if c.get("cmd") == "set_site"]
+                        set_atts = [c for c in received_cmds if c.get("cmd") == "set_attachment"]
+                    self.assertIn("ping", cmd_names)
+                    self.assertTrue(any(c.get("site_id") == "street_plaza" for c in set_sites))
+                    self.assertTrue(any(c.get("attachment_type") == "snow_plow_auger" for c in set_atts))
+
+                    # 3. Manual switch back to Mock pins user override (watcher must NOT fight operator)
+                    r_mock = client.post("/api/v1/system/mode", json={"mode": "mock"})
+                    self.assertEqual(r_mock.status_code, 200)
+                    self.assertEqual(r_mock.json()["active_mode"], "mock")
+                    self.assertTrue(r_mock.json()["user_pinned_mock"])
+                    time.sleep(0.35)
+                    st_pinned = client.get("/api/v1/system/status").json()
+                    self.assertEqual(st_pinned["active_mode"], "mock")
+                    self.assertTrue(st_pinned["user_pinned_mock"])
+                    self.assertFalse(st_pinned["isaac_starting"])
+
+                # 4. After lifespan exit, background monitor thread must be cleanly stopped
+                sys_mgr = app.state.services()["system_manager"]
+                self.assertIsNone(sys_mgr._monitor_thread)
+                self.assertTrue(sys_mgr._monitor_stop_event.is_set())
+            finally:
+                if tcp_server is not None:
+                    tcp_server.shutdown()
+                    tcp_server.server_close()
+                if tcp_thread is not None and tcp_thread.is_alive():
+                    tcp_thread.join(timeout=1.5)
 
 
 if __name__ == "__main__":

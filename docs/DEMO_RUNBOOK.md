@@ -21,43 +21,42 @@
 
 ---
 
-## 2. Подключение живого NVIDIA Isaac Sim 6.1 (Full 3D режим)
+## 2. Полный 3D-режим NVIDIA Isaac Sim 6.1 — честный запуск в 1 клик
 
-> **Железные правила Isaac Sim 6.1:**
-> - **Запускайте Isaac Sim 6.1 вручную двойным кликом в Проводнике Windows** (не запускайте Kit из фонового CLI/агента).
-> - Не ставьте вьюпорт/рендер на паузу и не закрывайте RenderProduct вручную во время активной стриминговой сессии камеры `:8765` (сцена корректно освобождает аннотаторы при событии `StageEventType.CLOSING`).
+> **Никаких ручных терминалов и `isaacsim_send.py`!** Запуск 3D Isaac Sim 6.1, загрузка PBR-сцены и подключение SCADA выполняются **одним двойным кликом** по `Cleaner_Full_3D_Start.bat`.
+> - Сцена корректно соблюдает правила Isaac Sim 6.1: не ставьте вьюпорт/рендер на паузу и не закрывайте RenderProduct вручную во время активного стриминга камеры `:8765` (очистка привязана к `StageEventType.CLOSING`).
 > - Перед загрузкой другой сцены `start_cleaner.py` сам останавливает таймлайн (`timeline.stop()`) и выдерживает 10 кадров.
 
-### Пошаговый запуск 3D-прогона
+### Запуск в 1 клик (`Cleaner_Full_3D_Start.bat`)
 
-1. **Запустите NVIDIA Isaac Sim 6.1 с сервером `python_server` (`:8226`):**
-   - Откройте папку **`D:\isaacsim`** в Проводнике Windows.
-   - Сделайте двойной клик по **`isaac-sim.claude.bat`** (он вызывает `isaac-sim.bat --enable isaacsim.code_editor.python_server`).
-   - Дождитесь полной загрузки окна Isaac Sim 6.1 (появится вьюпорт и исчезнут индикаторы компиляции шейдеров).
+1. В корне репозитория `D:\IsaacSim-cleaner` сделайте **двойной клик по `Cleaner_Full_3D_Start.bat`**.
+2. Что произойдёт автоматически:
+   - Скрипт проверяет порт `127.0.0.1:8227`. Если Isaac Sim 6.1 ещё не запущен, в отдельном окне автоматически открывается **`start_cleaner_3d.bat`**, который запускает `D:\isaacsim\isaac-sim.bat` с `python_server` на **`:8226`** (без конфликта с `:8227`!) и через `--exec tools/isaac/run_in_kit.py` автоматически выполняет `tools/isaac/start_cleaner.py site_id=street_plaza`.
+   - В окне Isaac Sim 6.1 безопасно открывается зимняя 3D PBR-сцена **`scenes/street_plaza.usda`** (брусчатка, 3D-сугробы, отвалы снега `DUMP_NORTH`/`DUMP_SOUTH`, фонари, тёплая станция, 101-суставный пешеход и 3-модульный CleanBot S1), подключаются RTX-камеры `FrontCamera` / `FloorCamera` (`1280×720`), включается таймлайн и поднимаются `LiveCleanerController` (**`127.0.0.1:8227`**) и HTTP-камера (**`127.0.0.1:8765`**).
+   - Одновременно (без ожидания загрузки Isaac Sim!) запускается **`python launcher.py --auto-isaac`** и сразу открывает отзывчивый SCADA-пульт на **`http://localhost:8000`**. Пока 3D-сцена прогружается, пульт работает в живом Mock-режиме (`/api/v1/system/status` показывает `isaac_starting: true`, `auto_isaac_watching: true`).
+3. **Автопереключение в 3D без единого клика:**
+   - Как только порт `127.0.0.1:8227` начинает отвечать на `ping`, фоновый наблюдатель `SystemManager` **автоматически переключает `active_mode` с `mock` на `isaac`**, подключает `SimCleanerAdapter`, синхронизирует текущую локацию/модуль/свет и публикует событие **`ISAAC_AUTO_CONNECTED`** в WebSocket `/ws/events`.
+   - Верхний бар SCADA сам обновится на **`Isaac Sim 3D`**, бейдж камеры перейдёт в **`ISAAC 3D · LIVE`**, и любые действия в пульте (старт миссии, 7 демо-сценариев, свет `День / Сумерки / Ночь`, смена `Отвал ↔ Пылесос`, вращение шнека, поворот желоба, расчистка 3D-сугробов, Teleop и E-STOP) мгновенно отражаются на session layer в 3D-окне Isaac Sim!
+   - Если вы вручную переключитесь обратно на **`Mock-стенд`** через выпадающее меню в TopBar, фоновый наблюдатель уважает выбор оператора (`user_pinned_mock: true`) и не переключает режим обратно.
 
-2. **Проверьте готовность порта `:8226` (опционально в PowerShell):**
+<details>
+<summary><b>Для разработчиков:</b> отдельный запуск Isaac Sim, <code>campus_hall</code>, кастомный путь <code>CLEANER_ISAAC_DIR</code> и ручная отладка через <code>:8226</code></summary>
+
+1. **Запуск только окна Isaac Sim 6.1 без SCADA:** двойной клик по **`start_cleaner_3d.bat`** (по умолчанию `street_plaza`) или в PowerShell:
    ```powershell
-   python D:\isaacsim\skills\isaac-sim-remote\scripts\health_check.py
+   .\start_cleaner_3d.bat campus_hall
    ```
-
-3. **Откройте зимнюю сцену `street_plaza.usda` и запустите Live-мост (`:8227` + камера `:8765`):**
+2. **Если Isaac Sim установлен не в `D:\isaacsim`:** создайте в корне репозитория локальный файл `cleaner.local.bat` со строкой:
+   ```bat
+   set "CLEANER_ISAAC_DIR=E:\NVIDIA\isaacsim"
+   ```
+3. **Отладка уже запущенного Kit через `python_server` (`:8226`):**
    ```powershell
-   python D:\isaacsim\skills\isaac-sim-remote\scripts\isaacsim_send.py --file D:\IsaacSim-cleaner\tools\isaac\start_cleaner.py
+   python D:\isaacsim\skills\isaac-sim-remote\scripts\isaacsim_send.py --port 8226 --file D:\IsaacSim-cleaner\tools\isaac\start_cleaner.py
    ```
-   Что произойдёт в Isaac Sim 6.1:
-   - Безопасно откроется 3D PBR-сцена **`scenes/street_plaza.usda`** (брусчатка, 3D-сугробы, отвалы снега `DUMP_NORTH`/`DUMP_SOUTH`, фонари, тёплая станция, 101-суставный пешеход и 3-модульный CleanBot S1).
-   - Подключатся RTX-камеры `FrontCamera` и `FloorCamera` (`1280×720`), вьюпорт переключится на `/World/Review/Overview`, запустится таймлайн.
-   - Поднимутся сервисы `LiveCleanerController` на TCP **`127.0.0.1:8227`** и HTTP-камера на **`127.0.0.1:8765`**.
-   - *(Чтобы сразу загрузить кампус `campus_hall.usda`, перед отправкой выполните `$env:CLEANBOT_SITE_ID='campus_hall'` или переключите локацию позже прямо из SCADA.)*
+   *(Не используйте `--port 8227` для `python_server`: порт `8227` зарезервирован за `LiveCleanerController`!)*
 
-4. **Запустите SCADA в режиме Full 3D:**
-   - Сделайте двойной клик по **`Cleaner_Full_3D_Start.bat`** в `D:\IsaacSim-cleaner` (или `python launcher.py --mode isaac`).
-   - Скрипт автоматически проверит TCP-порт `127.0.0.1:8227`, выведет `[OK] NVIDIA Isaac Sim 6.1 controller detected` и откроет `http://localhost:8000`.
-
-5. **Подтвердите подключение в интерфейсе SCADA:**
-   - В верхнем баре откройте выпадающее меню режима (`Mock / Isaac 3D`) и нажмите **«Проверить мост Isaac Sim (:8227)»**.
-   - При активном контроллере появится зелёное уведомление **«Isaac Sim 6.1 (3D) онлайн»**, а бейдж на окне камеры переключится в **`ISAAC 3D · LIVE`**.
-   - Любые команды из SCADA (старт миссии, 7 демо-сценариев, смена света `День / Сумерки / Ночь`, переключение `Отвал ↔ Пылесос`, вращение шнека, поворот желоба выброса, расчистка 3D-сугробов до брусчатки, Teleop и E-STOP) мгновенно отражаются на session layer в 3D-окне Isaac Sim!
+</details>
 
 ---
 
@@ -149,5 +148,5 @@
 | :--- | :--- |
 | Нужно вернуть стенд к исходной зимней площади перед новым показом | Откройте **«Демо в 1 клик»** → нажмите **«Сбросить стенд»** (активирует `street_plaza`, очищает сбои и снимает E-STOP). |
 | Порт `8000` занят предыдущим экземпляром | Закройте предыдущее окно консоли `CleanBot S1` или запустите с другим портом: `python launcher.py --mode mock --port 8010`. |
-| Кнопка «Проверить мост Isaac Sim (:8227)» показывает «Офлайн» | Убедитесь, что Isaac Sim 6.1 запущен через `D:\isaacsim\isaac-sim.claude.bat` и выполнен `isaacsim_send.py --file tools/isaac/start_cleaner.py`. При этом SCADA всегда может мгновенно работать в `Mock`-режиме без перезапуска. |
+| Мост Isaac Sim (`:8227`) показывает «Офлайн» или долго не переключается | Дождитесь завершения загрузки окна `NVIDIA Isaac Sim 6.1 - CleanBot S1` (первая компиляция шейдеров может занять 1–2 минуты). Если Isaac Sim установлен не в `D:\isaacsim`, укажите путь в `cleaner.local.bat` (`set "CLEANER_ISAAC_DIR=..."`). Пока 3D-сцена загружается, SCADA полностью работоспособна в `Mock`-режиме и переключится сама при готовности `:8227`. |
 | Нужно пересоздать чистую БД с историческими сменами | Остановите сервер, удалите `data/cleaner.db*` и `data/media/`, затем снова запустите `Cleaner_Mock_Start.bat` — сидер автоматически создаст свежую БД и CV-снимки. |

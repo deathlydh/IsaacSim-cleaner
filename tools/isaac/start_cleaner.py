@@ -118,9 +118,14 @@ async def safe_open_cleaner_scene(
 
 
 def _run_from_kit_exec() -> Any:
-    """Entrypoint when executed via `isaacsim_send.py --file tools/isaac/start_cleaner.py`."""
-    target_site = str(globals().get("site_id", os.environ.get("CLEANBOT_SITE_ID", DEFAULT_SITE_ID)))
-    return asyncio.ensure_future(safe_open_cleaner_scene(site_id=target_site))
+    """Entrypoint when executed via `run_in_kit.py` (--exec) or `isaacsim_send.py --file`."""
+    raw_site = globals().get("site_id") or os.environ.get("CLEANBOT_SITE_ID") or DEFAULT_SITE_ID
+    target_site = str(raw_site).strip() or DEFAULT_SITE_ID
+    tcp_port = int(globals().get("tcp_port", 8227))
+    http_port = int(globals().get("http_port", 8765))
+    return asyncio.ensure_future(
+        safe_open_cleaner_scene(site_id=target_site, tcp_port=tcp_port, http_port=http_port)
+    )
 
 
 if __name__ == "__main__":
@@ -128,6 +133,6 @@ if __name__ == "__main__":
     try:
         import omni.kit.app  # noqa: F401
 
-        _run_from_kit_exec()
+        _kit_task = _run_from_kit_exec()
     except ImportError:
-        print("start_cleaner.py is an Isaac Sim 6.1 Kit entrypoint (run via python_server :8226).")
+        print("start_cleaner.py is an Isaac Sim 6.1 Kit entrypoint (run via run_in_kit.py or python_server :8226).")
