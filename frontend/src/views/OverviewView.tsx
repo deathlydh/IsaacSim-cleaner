@@ -384,6 +384,11 @@ export const OverviewView: React.FC = () => {
               lighting={activeLighting}
               layers={DEFAULT_MAP_LAYERS}
               onSelectIncident={openIncidentLightbox}
+              onSelectTarget={(_target, linked) => {
+                if (linked) openIncidentLightbox(linked);
+                else setActiveView('map');
+              }}
+              onSelectZone={() => setActiveView('map')}
               compact
             />
           </div>
