@@ -1,7 +1,9 @@
 """Shared CleanerHAL protocol for Sim-to-Real parity across Mock, Isaac Sim, and Real CleanBot S1.
 
-All mission, planner, CV, backend, and UI layers interact with the robot exclusively
-through this interface and its typed dataclasses.
+Implements the 3-module hardware architecture (docs/concept_sketch.jpg):
+  1. DriveBase (black wheeled chassis)        -> locomotion only (cmd_vel, odom, battery, E-STOP)
+  2. PerceptionDeck (top red sensor/ECU rack) -> analyzes environment while base moves (LiDAR, cameras, CV)
+  3. CleaningAttachment (front violet L-unit) -> cleans ONLY when base is moving + enabled (interlock)
 """
 from __future__ import annotations
 
@@ -61,9 +63,34 @@ class ResourceState:
 
 
 @dataclass
+class ModuleStatus:
+    """Explicit Sim-to-Real status of the 3 decoupled hardware modules."""
+
+    drive_base_moving: bool = False        # Black module: wheels moving (|vx| > 0.03 or |wz| > 0.05)
+    drive_base_ok: bool = True
+    perception_analyzing: bool = False     # Red module: active analysis gated on drive_base_moving / scan
+    perception_ok: bool = True
+    attachment_coupled: bool = True        # Violet module: front hitch locked
+    attachment_interlock_ok: bool = False  # True only when drive_base_moving and mode != idle and not estop
+    attachment_cleaning: bool = False      # Physical brushes/suction actually spinning
+
+    def to_dict(self) -> dict[str, bool]:
+        return {
+            "drive_base_moving": bool(self.drive_base_moving),
+            "drive_base_ok": bool(self.drive_base_ok),
+            "perception_analyzing": bool(self.perception_analyzing),
+            "perception_ok": bool(self.perception_ok),
+            "attachment_coupled": bool(self.attachment_coupled),
+            "attachment_interlock_ok": bool(self.attachment_interlock_ok),
+            "attachment_cleaning": bool(self.attachment_cleaning),
+        }
+
+
+@dataclass
 class CleanerTelemetry:
     pose: RobotPose
     resources: ResourceState = field(default_factory=ResourceState)
+    modules: ModuleStatus = field(default_factory=ModuleStatus)
     site_id: str = "campus_hall"
     vx: float = 0.0
     vy: float = 0.0
@@ -74,7 +101,7 @@ class CleanerTelemetry:
     docked: bool = True
     servicing: bool = False
     service_stage: str | None = None  # None|docking|emptying_hopper|refilling_water|charging
-    dock_xy: tuple[float, float] = (-13.5, -9.5)
+    dock_xy: tuple[float, float] = (-13.8, -9.6)
     cleaning_mode: str = CleaningMode.IDLE.value
     brushes_active: bool = False
     squeegee_down: bool = False
@@ -149,11 +176,11 @@ class CleanerHAL(ABC):
 
     @abstractmethod
     def get_telemetry(self) -> CleanerTelemetry:
-        """Return latest snapshot of robot pose, resources, deck state, safety, and LiDAR."""
+        """Return latest snapshot of robot pose, 3-module states, resources, safety, and LiDAR."""
 
     @abstractmethod
     def set_cleaning_mode(self, mode: CleaningMode | str) -> bool:
-        """Engage/disengage brushes, vacuum, water spray, and squeegee according to mode."""
+        """Request cleaning mode on CleaningAttachment (actual brushes respect motion interlock)."""
 
     @abstractmethod
     def navigate_to(
@@ -166,15 +193,15 @@ class CleanerHAL(ABC):
         timeout_s: float = 60.0,
         cancel_check: Any = None,
     ) -> NavigationResult:
-        """Drive robot to target pose; honor obstacle supervisor, stop, pause, and resource rules."""
+        """Drive base to target pose; honor motion interlocks, safety supervisor, stop, and resource rules."""
 
     @abstractmethod
     def stop(self) -> None:
-        """Normal soft stop (zero velocity, brushes pause, resumable)."""
+        """Normal soft stop (zero velocity, attachment brushes auto-disengage via interlock)."""
 
     @abstractmethod
     def safe_stop(self) -> None:
-        """Latched E-STOP (immediate zero velocity + brushes off until clear_safe_stop)."""
+        """Latched E-STOP (immediate zero velocity + attachment disabled until clear_safe_stop)."""
 
     @abstractmethod
     def clear_safe_stop(self) -> None:
@@ -182,7 +209,7 @@ class CleanerHAL(ABC):
 
     @abstractmethod
     def set_velocity(self, vx: float, vy: float, wz: float, duration_s: float = 0.3) -> bool:
-        """Manual teleoperation velocity command (m/s, rad/s); rejected if E-STOP is latched."""
+        """Manual teleoperation velocity command on DriveBase; rejected if E-STOP is latched."""
 
     @abstractmethod
     def capture_frame(
@@ -191,7 +218,7 @@ class CleanerHAL(ABC):
         zone_id: str | None = None,
         lighting: str = "day",
     ) -> CapturedFrame:
-        """Capture a fresh RGB uint8 frame from front or floor camera."""
+        """Capture a fresh RGB uint8 frame from PerceptionDeck front or floor camera."""
 
     @abstractmethod
     def dock_and_service(

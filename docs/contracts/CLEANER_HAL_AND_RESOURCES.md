@@ -1,11 +1,15 @@
 # Контракт 1: CleanerHAL, симулятор ресурсов и границы владения Swarm
 
-## 1. Общий интерфейс `adapters/base.py`
-Файл `adapters/base.py` уже зафиксирован в начальном коммите и является единым контрактом для всех слоёв.
+## 1. Общий интерфейс `adapters/base.py` (3-модульный Sim-to-Real)
+Файл `adapters/base.py` уже зафиксирован в начальном коммите и отражает 3 независимых аппаратных модуля из `docs/concept_sketch.jpg` и `robots/cleanbot_s1.json`:
 - `CleaningMode`: `idle` | `dry` | `wet` | `turbo`
 - `RobotPose(x, y, yaw_deg)`
 - `ResourceState(battery_pct, voltage_v, remaining_min, charging, hopper_fill_pct, hopper_collected_kg, clean_water_pct, dirty_water_pct, water_enabled)`
-- `CleanerTelemetry(...)` — включает `site_id`, `resources`, `cleaning_mode`, `brushes_active`, `squeegee_down`, `led_color`, `servicing`, `service_stage`, `lidar_points`, `active_path`, `cleaned_area_m2`, `coverage_pct`.
+- `ModuleStatus(drive_base_moving, drive_base_ok, perception_analyzing, perception_ok, attachment_coupled, attachment_interlock_ok, attachment_cleaning)` — реализует аппаратный interlock:
+  - **Чёрный (`DriveBase`)** едет (`|vx| > 0.03` или `|wz| > 0.05`);
+  - **Фиолетовый (`CleaningAttachment`)** чистит только при `drive_base_moving=True`, `attachment_coupled=True`, `mode != idle` и `not estop_active`;
+  - **Красный (`PerceptionDeck`)** ведёт анализ при движении/сканировании.
+- `CleanerTelemetry(...)` — включает `site_id`, `resources`, `modules`, `cleaning_mode`, `brushes_active`, `squeegee_down`, `led_color`, `servicing`, `service_stage`, `lidar_points`, `active_path`, `cleaned_area_m2`, `coverage_pct`.
 - `NavigationResult(status, final_pose, duration_s, rerouted, collected_debris_ids, error_code, error_message)`
 - `ServiceActionResult(ok, battery_pct, hopper_fill_pct, clean_water_pct, dirty_water_pct, duration_s, message)`
 - `CapturedFrame(image_rgb, width, height, timestamp_utc, source, camera_role, site_id, lighting, pose, zone_id)`

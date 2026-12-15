@@ -97,6 +97,15 @@
     "brushes_active": true,
     "squeegee_down": true,
     "led_color": "cyan",
+    "modules": {
+      "drive_base_moving": true,
+      "drive_base_ok": true,
+      "perception_analyzing": true,
+      "perception_ok": true,
+      "attachment_coupled": true,
+      "attachment_interlock_ok": true,
+      "attachment_cleaning": true
+    },
     "docked": false,
     "servicing": false,
     "service_stage": null,

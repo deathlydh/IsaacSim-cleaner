@@ -10,6 +10,7 @@
 Обязательно перед спавном воркеров прочитай:
 - PLAN.md
 - AGENTS.md
+- docs/concept_sketch.jpg (через read_file — обязательный референс 3-модульного робота!)
 - robots/cleanbot_s1.json
 - adapters/base.py
 - docs/contracts/CLEANER_HAL_AND_RESOURCES.md
@@ -19,20 +20,23 @@
 
 Жёсткие правила для всех воркеров:
 1. D:\go2-inspection — строго READ-ONLY донор (читать и адаптировать паттерны можно, менять там ничего нельзя).
-2. Никто из параллельных воркеров НЕ запускает Isaac Sim и НЕ подключается к живому Kit (:8226/:8227). Все 3D-ассеты и USD-сцены собираются и валидируются офлайн (Blender 5.0 headless + Python pxr + unittest).
-3. Платные 3D API (Meshy/Tripo) НЕ использовать. Для красивого промышленного корпуса CleanBot S1, док-станции, мебели и мусора использовать локальный Blender 5.0 ("C:\Program Files\Blender Foundation\Blender 5.0\blender.exe" --background --python ...), встроенную генерацию PBR-текстур (image-generator + normal/roughness карты на Python) и бесплатные CC0 ассеты (PolyHaven / локальные текстуры).
-4. Не менять зафиксированные общие контракты (adapters/base.py, robots/cleanbot_s1.json, sites/*/site.json) без согласования с координатором.
-5. Среда: Windows PowerShell 5.1 (без &&/||, файлы строго UTF-8 без BOM).
+2. Никто из параллельных воркеров НЕ запускает Isaac Sim и НЕ подключается к живому Kit (:8226/:8227). Все 3D-ассеты и USD-сцены собираются и валидируются офлайн (Blender 5.0 + Python pxr + unittest).
+3. Платные 3D API (Meshy/Tripo) НЕ использовать. Для красивого 3-модульного промышленного робота CleanBot S1 (Чёрный DriveBase + Красный PerceptionDeck + Фиолетовый передний Г-образный CleaningAttachment), док-станции, мебели и мусора использовать Blender 5.0 (через подключённый Blender MCP ИЛИ headless "C:\Program Files\Blender Foundation\Blender 5.0\blender.exe" --background --python ...), ОБЯЗАТЕЛЬНО рендерить 4 ракурса в reports/scene_preview/ и проверять глазами через read_file!
+4. Жёсткий Sim-to-Real interlock в HAL и миссии: CleaningAttachment чистит ТОЛЬКО если DriveBase едет и режим != idle (без E-STOP); PerceptionDeck анализирует при движении/сканировании. Отобразить статус всех 3 модулей в телеметрии и SCADA-пульте.
+5. Не менять зафиксированные общие контракты (adapters/base.py, robots/cleanbot_s1.json, sites/*/site.json) без согласования с координатором.
+6. Среда: Windows PowerShell 5.1 (без &&/||, файлы строго UTF-8 без BOM).
 
 Нарежь 4 параллельных воркера с workspace="share" строго по матрице владения из docs/contracts/CLEANER_HAL_AND_RESOURCES.md (раздел 4):
 
 1) assets-scene-robot:
-   - Скрипт Blender 5.0 headless (tools/blender/build_cleanbot_assets.py) для генерации реалистичного промышленного корпуса cleanbot_body_shell.usdc, сервисной станции service_dock.usdc, мебели и 3D-мусора (стаканчики, бутылки, листья, разливы, рюкзак, конус).
+   - Сначала открой docs/concept_sketch.jpg через read_file!
+   - Скрипт Blender 5.0 (tools/blender/build_cleanbot_assets.py, либо интерактивно через Blender MCP если подключён) для генерации реалистичных промышленных 3D-мешей трёх модулей: drive_base_shell.usdc (4-колёсное чёрное шасси со сцепкой), perception_deck_shell.usdc (верхний сенсорно-вычислительный модуль с красными акцентами), cleaning_attachment_shell.usdc (передний Г-образный навесной модуль уборки с фиолетовыми акцентами, нижней декой и вертикальным бункером/баками), плюс service_dock.usdc, мебель и 3D-мусор.
+   - ОБЯЗАТЕЛЬНО отрендерить сборку CleanBot S1 с 4 ракурсов (front, side, iso_34, top) в reports/scene_preview/cleanbot_views.png и проверить глазами через read_file, итеративно доводя форму и пропорции до уровня реального промышленного робота!
    - PBR-текстуры (керамогранит кампуса, брусчатка, тактильная плитка, указатели, пятна) через image-generator + генерация normal/roughness карт.
-   - OpenUSD-сборка робота (tools/isaac/build_cleanbot.py -> scenes/cleanbot_s1.usd) с PhysX diff-drive колёсами, вращающимися боковыми щётками, скребком, LED-полосой, LiDAR и 2 камерами.
+   - OpenUSD-сборка робота (tools/isaac/build_cleanbot.py -> scenes/cleanbot_s1.usd) с 3 раздельными примами (/World/Robot/DriveBase, /World/Robot/PerceptionDeck, /World/Robot/CleaningAttachment), PhysX 4WD колёсами, вращающимися боковыми щётками, скребком, LED-полосой, LiDAR и 2 камерами.
    - Генераторы двух PBR-сцен (tools/isaac/build_campus_hall.py -> scenes/campus_hall.usda и tools/isaac/build_street_plaza.py -> scenes/street_plaza.usda) с 101-суставным пешеходом (по образцу D:\go2-inspection\tools\isaac\humanoid_actor.py), док-станцией, живым 3D-мусором и 3 вариантами света (day/dusk/night).
    - tools/isaac/live_scene_controller.py (:8227 + камера :8765) и tools/isaac/start_cleaner.py.
-   - Офлайн-валидатор и тесты tests/test_scenes_usd.py (проверка prim tree, коллизий, координат из site.json).
+   - Офлайн-валидатор и тесты tests/test_scenes_usd.py (проверка prim tree 3 модулей, коллизий, координат из site.json).
 
 2) cv-planner:
    - planner/coverage_planner.py (сетка 0.5 м, змейка + периметр, учёт препятствий + буфер 0.48 м, сохранение индекса для возобновления, подсчёт м² и %).

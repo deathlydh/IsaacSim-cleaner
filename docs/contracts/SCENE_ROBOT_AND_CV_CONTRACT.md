@@ -1,17 +1,22 @@
 # Контракт 2: 3D-сцены, робот CleanBot S1, Live-мост и независимое CV
 
-## 1. Робот `CleanBot S1` (Blender 5.0 + OpenUSD + PhysX)
-- Габариты и параметры берутся строго из `robots/cleanbot_s1.json` (`0.85 × 0.65 × 0.78 м`).
-- **Сборка 3D-корпуса (бесплатно, 0 ₽):** скрипт `tools/blender/build_cleanbot_assets.py`, запускаемый через `"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe" --background --python ...`, моделирует:
-  - `assets/meshes/cleanbot_body_shell.usdc` (сглаженный промышленный корпус с фасками, нишами под щётки, решёткой радиатора, полупрозрачными индикаторами баков воды и съёмной крышкой бункера — выглядит как реальный промышленный робот-уборщик уровня Gaussian / Avidbots / LionsBot).
-  - `assets/meshes/service_dock.usdc` (док-станция обслуживания с навесом, контактной площадкой зарядки, вакуумным портом сброса мусора и патрубками воды).
-  - `assets/meshes/street_bench.usdc`, `assets/meshes/trash_bin.usdc`, `assets/meshes/coffee_kiosk.usdc`, `assets/meshes/street_lamp.usdc`, `assets/meshes/debris_cup.usdc`, `assets/meshes/debris_bottle.usdc`, `assets/meshes/debris_cone.usdc`, `assets/meshes/debris_backpack.usdc`.
-- **PhysX-сборка `tools/isaac/build_cleanbot.py` → `scenes/cleanbot_s1.usd`:**
-  - Root prim: `/World/Robot` (`ArticulationRootAPI`).
-  - Визуальный корпус: `/World/Robot/BodyShell` (ссылка на `assets/meshes/cleanbot_body_shell.usdc`, легко подменяется на любой CAD/GLB).
-  - Привод: 2 ведущих колеса (`LeftWheel`, `RightWheel` с `PhysicsRevoluteJoint` и velocity drive) + 2 опорных ролика.
-  - Рабочие органы: `LeftSideBrush`, `RightSideBrush` (вращаются при активной уборке), `RearSqueegee` (опускается в `wet`/`turbo`), `LedStatusBar` (emissive-цвет по FSM: `green`/`cyan`/`blue`/`amber`/`red`), `SafetyBeacon`.
-  - Сенсоры: 360° LiDAR на крыше, `FrontCamera` (`1280×720`, pitch `-24°`) и `FloorCamera` (`1280×720`, pitch `-48°`).
+## 1. Модульный робот `CleanBot S1` (Sim-to-Real, эскиз `docs/concept_sketch.jpg`)
+- Габариты, сцепка, interlock-логика и ROS 2/CAN топики берутся строго из `robots/cleanbot_s1.json` (`1.18 × 0.68 × 0.82 м` в сборе).
+- **3 аппаратно-программных модуля (1-в-1 под перенос на реальное железо):**
+  1. **`/World/Robot/DriveBase` (Чёрный модуль — «ехать»):** 4-колёсное шасси (`FrontLeft/Right`, `RearLeft/Right` с `PhysicsRevoluteJoint` и velocity drive, матовый графит/чёрный металл, бампер, передний сцепной узел). Принимает только `cmd_vel`, отдаёт одометрию, батарею и E-STOP.
+  2. **`/World/Robot/PerceptionDeck` (Красный модуль — «анализировать, если база едет»):** верхняя съёмная сенсорно-вычислительная надстройка поверх шасси (тёмный алюминий + фирменные красные промышленные акценты, 360° LiDAR на крыше, `FrontCamera` `1280×720`, `FloorCamera` `1280×720`, IMU, бокс вычислителя Jetson, `LedStatusBar` и `SafetyBeacon`).
+  3. **`/World/Robot/CleaningAttachment` (Фиолетовый модуль — «чистить, если база едет»):** передний Г-образный навесной агрегат на сцепном кронштейне (индустриальный тёмно-серый корпус + фиолетовые защитные кожухи/акценты): внизу дека уборки (`LeftSideBrush`, `RightSideBrush`, роликовая щётка, `RearSqueegee`), спереди вертикальная башня мусорного бункера и полупрозрачных баков чистой/грязной воды.
+- **Правило Interlock (Sim-to-Real):**
+  - Щётки, всасывание и подача воды на `CleaningAttachment` физически включаются **только при выполнении 3 условий**: `attachment_coupled == True`, `drive_base_moving == True` (или активный `spot_cleaning`), `cleaning_mode != "idle"` и `not estop_active`.
+  - Анализ сцены на `PerceptionDeck` активен при движении базы / обходе (`perception_analyzing`).
+- **Сборка 3D-мешей в Blender 5.0 + обязательный визуальный контроль (0 ₽):**
+  - Скрипт `tools/blender/build_cleanbot_assets.py` (или Blender MCP) моделирует три раздельных сменных меша:
+    - `assets/meshes/drive_base_shell.usdc`
+    - `assets/meshes/perception_deck_shell.usdc`
+    - `assets/meshes/cleaning_attachment_shell.usdc`
+    - плюс `service_dock.usdc`, `street_bench.usdc`, `trash_bin.usdc`, `coffee_kiosk.usdc`, `street_lamp.usdc`, `debris_cup.usdc`, `debris_bottle.usdc`, `debris_cone.usdc`, `debris_backpack.usdc`.
+  - **Обязательная проверка глазами:** скрипт рендерит сборку робота с 4 ракурсов (`front`, `side`, `iso_34`, `top`) в `reports/scene_preview/cleanbot_views.png`, и агент проверяет PNG через `read_file`, добиваясь реалистичного индустриального вида (фаски, пропорции, читаемость 3 модулей по `docs/concept_sketch.jpg`).
+- **PhysX-сборка `tools/isaac/build_cleanbot.py` → `scenes/cleanbot_s1.usd`:** объединяет все 3 модуля в `/World/Robot` (`ArticulationRootAPI`) с честными колёсами, вращающимися щётками, скребком, сенсорами и LED-полосой.
 
 ## 2. Две PBR-сцены OpenUSD
 Обе сцены строятся строго по координатам из `sites/<site_id>/site.json` и сохраняются в:

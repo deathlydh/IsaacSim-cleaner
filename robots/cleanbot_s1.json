@@ -1,40 +1,139 @@
 {
   "robot_id": "cleanbot_s1",
-  "display_name": "CleanBot S1 Pro",
-  "category": "autonomous_sweeper_scrubber",
-  "dimensions_m": {
-    "length": 0.85,
-    "width": 0.65,
-    "height": 0.78,
-    "wheelbase_track_m": 0.50,
-    "wheel_radius_m": 0.11,
-    "wheel_width_m": 0.055,
-    "ground_clearance_m": 0.05,
-    "footprint_radius_m": 0.48
+  "display_name": "CleanBot S1 Modular",
+  "category": "modular_autonomous_sweeper_scrubber",
+  "concept_sketch": "docs/concept_sketch.jpg",
+  "architecture_summary": {
+    "drive_base": "Нижний чёрный модуль (4-колёсное шасси): задача — ехать (cmd_vel -> колёса, одометрия, тяговая батарея, аппаратный E-STOP).",
+    "perception_deck": "Верхний красный модуль (сенсоры + вычислитель): задача — анализировать обстановку и управлять маршрутом при движении базы (360 LiDAR, камеры, CV, Jetson/ECU, LED-индикация).",
+    "cleaning_attachment": "Передний фиолетовый Г-образный навесной модуль на сцепке: задача — чистить, когда чёрный модуль едет (interlock по движению; нижняя дека со щётками/скребком + вертикальный бункер и баки воды)."
   },
-  "cleaning_deck": {
-    "sweep_width_m": 0.62,
-    "coverage_cell_m": 0.50,
-    "overlap_ratio": 0.15,
-    "side_brushes": {
-      "count": 2,
-      "radius_m": 0.16,
-      "mount_x_m": 0.34,
-      "mount_y_offset_m": 0.24,
-      "rpm_normal": 95,
-      "rpm_turbo": 145
+  "overall_dimensions_m": {
+    "total_length": 1.18,
+    "width": 0.68,
+    "height": 0.82,
+    "footprint_radius_m": 0.62,
+    "ground_clearance_m": 0.055
+  },
+  "modules": {
+    "drive_base": {
+      "role": "locomotion",
+      "color_accent": "matte_graphite_black",
+      "usd_prim": "/World/Robot/DriveBase",
+      "body_shell_prim": "/World/Robot/DriveBase/ChassisShell",
+      "dimensions_m": {
+        "length": 0.78,
+        "width": 0.64,
+        "height": 0.30,
+        "z_bottom": 0.08,
+        "wheel_track_m": 0.56,
+        "wheelbase_m": 0.48,
+        "wheel_radius_m": 0.125,
+        "wheel_width_m": 0.065
+      },
+      "drive_type": "4wd_skid_differential",
+      "wheels": ["FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel"],
+      "front_hitch_xyz_m": [0.40, 0.0, 0.22],
+      "kinematics": {
+        "max_vx_mps": 0.90,
+        "cleaning_vx_mps": 0.55,
+        "turbo_vx_mps": 0.35,
+        "transit_vx_mps": 0.85,
+        "max_wz_rps": 1.20,
+        "motion_active_threshold_mps": 0.03
+      },
+      "sim2real_interface": {
+        "transport": "ros2_or_can",
+        "cmd_vel_topic": "/base/cmd_vel",
+        "odom_topic": "/base/odom",
+        "battery_topic": "/base/battery_state",
+        "estop_service": "/base/estop"
+      }
     },
-    "main_roller_width_m": 0.44,
-    "squeegee_width_m": 0.58,
-    "suction_capture_radius_m": 0.42
-  },
-  "kinematics": {
-    "drive_type": "differential",
-    "max_vx_mps": 0.90,
-    "cleaning_vx_mps": 0.55,
-    "turbo_vx_mps": 0.35,
-    "transit_vx_mps": 0.85,
-    "max_wz_rps": 1.20
+    "perception_deck": {
+      "role": "analyze_while_moving",
+      "color_accent": "industrial_crimson_and_dark_alu",
+      "usd_prim": "/World/Robot/PerceptionDeck",
+      "body_shell_prim": "/World/Robot/PerceptionDeck/DeckShell",
+      "dimensions_m": {
+        "length": 0.76,
+        "width": 0.58,
+        "height": 0.28,
+        "z_bottom": 0.38
+      },
+      "interlock_rule": "perception_active_when_driving_or_scanning",
+      "sensors": {
+        "lidar_360": {
+          "prim_rel_path": "Sensors/Lidar360",
+          "mount_xyz_m": [0.18, 0.0, 0.72],
+          "range_min_m": 0.25,
+          "range_max_m": 18.0,
+          "num_rays_telemetry": 90
+        },
+        "front_camera": {
+          "prim_rel_path": "Sensors/FrontCamera",
+          "mount_xyz_m": [0.39, 0.0, 0.58],
+          "pitch_deg": -22.0,
+          "resolution": [1280, 720],
+          "hfov_deg": 78.0
+        },
+        "floor_camera": {
+          "prim_rel_path": "Sensors/FloorCamera",
+          "mount_xyz_m": [0.76, 0.0, 0.44],
+          "pitch_deg": -52.0,
+          "resolution": [1280, 720],
+          "hfov_deg": 74.0
+        },
+        "imu": {
+          "mount_xyz_m": [0.0, 0.0, 0.46]
+        }
+      },
+      "sim2real_interface": {
+        "scan_topic": "/perception/scan",
+        "front_image_topic": "/perception/camera/front/image_raw",
+        "floor_image_topic": "/perception/camera/floor/image_raw",
+        "imu_topic": "/perception/imu",
+        "detections_topic": "/perception/debris_detections"
+      }
+    },
+    "cleaning_attachment": {
+      "role": "clean_while_base_moves",
+      "color_accent": "violet_industrial_accent_and_slate",
+      "usd_prim": "/World/Robot/CleaningAttachment",
+      "body_shell_prim": "/World/Robot/CleaningAttachment/AttachmentShell",
+      "mount_type": "front_quick_hitch_L_frame",
+      "interlock_rule": "brushes_and_water_engage_only_when_drive_base_moving_and_enabled",
+      "dimensions_m": {
+        "hitch_arm_x_range_m": [0.36, 0.52],
+        "deck_x_range_m": [0.42, 0.80],
+        "tower_x_range_m": [0.56, 0.80],
+        "width": 0.66,
+        "tower_height_m": 0.78,
+        "deck_height_m": 0.14
+      },
+      "cleaning_deck": {
+        "sweep_width_m": 0.64,
+        "coverage_cell_m": 0.50,
+        "overlap_ratio": 0.15,
+        "side_brushes": {
+          "count": 2,
+          "radius_m": 0.16,
+          "mount_x_m": 0.68,
+          "mount_y_offset_m": 0.24,
+          "rpm_normal": 95,
+          "rpm_turbo": 145
+        },
+        "main_roller_width_m": 0.46,
+        "squeegee_width_m": 0.60,
+        "suction_capture_radius_m": 0.45
+      },
+      "sim2real_interface": {
+        "cmd_topic": "/attachment/cmd",
+        "status_topic": "/attachment/status",
+        "hopper_topic": "/attachment/hopper_level",
+        "water_topic": "/attachment/water_levels"
+      }
+    }
   },
   "resources": {
     "battery_capacity_wh": 1440.0,
@@ -48,38 +147,15 @@
     "dirty_water_capacity_liters": 30.0,
     "dirty_water_return_pct": 95.0
   },
-  "sensors": {
-    "lidar_360": {
-      "prim_rel_path": "LidarTurret/LidarSensor",
-      "mount_xyz_m": [0.12, 0.0, 0.74],
-      "range_min_m": 0.25,
-      "range_max_m": 18.0,
-      "num_rays_telemetry": 90
-    },
-    "front_camera": {
-      "prim_rel_path": "Sensors/FrontCamera",
-      "mount_xyz_m": [0.41, 0.0, 0.58],
-      "pitch_deg": -24.0,
-      "resolution": [1280, 720],
-      "hfov_deg": 78.0
-    },
-    "floor_camera": {
-      "prim_rel_path": "Sensors/FloorCamera",
-      "mount_xyz_m": [0.43, 0.0, 0.32],
-      "pitch_deg": -48.0,
-      "resolution": [1280, 720],
-      "hfov_deg": 72.0
-    }
-  },
   "usd_prims": {
     "root": "/World/Robot",
-    "body_shell": "/World/Robot/BodyShell",
-    "led_strip": "/World/Robot/BodyShell/LedStatusBar",
-    "beacon": "/World/Robot/BodyShell/SafetyBeacon",
-    "left_wheel": "/World/Robot/Wheels/LeftWheel",
-    "right_wheel": "/World/Robot/Wheels/RightWheel",
-    "left_brush": "/World/Robot/CleaningDeck/LeftSideBrush",
-    "right_brush": "/World/Robot/CleaningDeck/RightSideBrush",
-    "squeegee": "/World/Robot/CleaningDeck/RearSqueegee"
+    "drive_base": "/World/Robot/DriveBase",
+    "perception_deck": "/World/Robot/PerceptionDeck",
+    "cleaning_attachment": "/World/Robot/CleaningAttachment",
+    "led_strip": "/World/Robot/PerceptionDeck/LedStatusBar",
+    "beacon": "/World/Robot/PerceptionDeck/SafetyBeacon",
+    "left_brush": "/World/Robot/CleaningAttachment/LeftSideBrush",
+    "right_brush": "/World/Robot/CleaningAttachment/RightSideBrush",
+    "squeegee": "/World/Robot/CleaningAttachment/RearSqueegee"
   }
 }
