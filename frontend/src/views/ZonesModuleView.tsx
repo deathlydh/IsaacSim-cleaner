@@ -1,0 +1,437 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Cpu,
+  Layers,
+  Loader2,
+  Play,
+  Save,
+  ShieldCheck,
+  Snowflake,
+  Wind,
+} from 'lucide-react';
+import { api } from '../api/client';
+import {
+  ATTACHMENT_SPECS,
+  CAMPUS_MODES,
+  CLEANING_MODE_META,
+  ROBOT_ROS_TOPICS,
+  WINTER_MODES,
+} from '../constants/cleaner';
+import { useApp } from '../context/AppContext';
+import type { AttachmentType, CleaningMode, ZoneConfig } from '../types/api';
+
+export const ZonesModuleView: React.FC = () => {
+  const {
+    activeSiteId,
+    activeAttachment,
+    zones,
+    switchSite,
+    switchAttachment,
+    refreshZones,
+    refreshMap,
+    startQuickMission,
+    setActiveView,
+    pushToast,
+  } = useApp();
+
+  const [draftZones, setDraftZones] = useState<ZoneConfig[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [swapping, setSwapping] = useState<AttachmentType | null>(null);
+
+  useEffect(() => {
+    const sorted = [...zones].sort((a, b) => a.order_index - b.order_index || a.priority - b.priority);
+    setDraftZones(sorted);
+    setDirty(false);
+  }, [zones]);
+
+  const validModes: CleaningMode[] =
+    activeAttachment === 'snow_plow_auger' ? WINTER_MODES : CAMPUS_MODES;
+
+  const handleToggleZone = (id: string) => {
+    setDraftZones((prev) =>
+      prev.map((z) => (z.id === id ? { ...z, enabled: !z.enabled } : z))
+    );
+    setDirty(true);
+  };
+
+  const handleModeChange = (id: string, mode: CleaningMode) => {
+    setDraftZones((prev) =>
+      prev.map((z) => (z.id === id ? { ...z, default_mode: mode } : z))
+    );
+    setDirty(true);
+  };
+
+  const handleMove = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= draftZones.length) return;
+    const copy = [...draftZones];
+    const [moved] = copy.splice(index, 1);
+    copy.splice(target, 0, moved);
+    const reindexed = copy.map((z, idx) => ({
+      ...z,
+      order_index: idx,
+      priority: idx + 1,
+    }));
+    setDraftZones(reindexed);
+    setDirty(true);
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await api.saveZonesConfig({
+        site_id: activeSiteId,
+        zones: draftZones.map((z, idx) => ({
+          id: z.id,
+          enabled: z.enabled,
+          priority: idx + 1,
+          default_mode: z.default_mode,
+          order_index: idx,
+        })),
+      });
+      setDirty(false);
+      await Promise.allSettled([refreshZones(activeSiteId), refreshMap(activeSiteId)]);
+      pushToast({
+        type: 'success',
+        title: 'Конфигурация зон сохранена',
+        detail: `Активных зон: ${draftZones.filter((z) => z.enabled).length} из ${draftZones.length}`,
+      });
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Ошибка сохранения зон',
+        detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSelectAttachment = async (type: AttachmentType, alsoSwitchSite: boolean) => {
+    setSwapping(type);
+    try {
+      if (alsoSwitchSite) {
+        const targetSite = type === 'snow_plow_auger' ? 'street_plaza' : 'campus_hall';
+        await switchSite(targetSite);
+      } else {
+        await switchAttachment(type);
+      }
+    } finally {
+      setSwapping(null);
+    }
+  };
+
+  const enabledArea = draftZones
+    .filter((z) => z.enabled)
+    .reduce((acc, z) => acc + z.area_m2, 0);
+
+  return (
+    <div className="space-y-5">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <div>
+          <h1 className="text-lg font-bold text-white flex items-center gap-2">
+            <Layers className="w-5 h-5 text-violet-400" />
+            <span>Редактор зон и сменного фиолетового модуля</span>
+          </h1>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Выбор навесного агрегата на передней сцепке (1.42×0.92×1.04 м) и настройка очередности уборки зон.
+          </p>
+        </div>
+      </div>
+
+      {/* Swappable Attachment Selector Cards */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {(['snow_plow_auger', 'indoor_vacuum'] as AttachmentType[]).map((type) => {
+          const spec = ATTACHMENT_SPECS[type];
+          const isCurrent = activeAttachment === type;
+          const isWinter = type === 'snow_plow_auger';
+          const Icon = isWinter ? Snowflake : Wind;
+
+          return (
+            <div
+              key={type}
+              className={`rounded-2xl p-4 border transition-all flex flex-col justify-between gap-3.5 ${
+                isCurrent
+                  ? 'bg-gradient-to-br from-violet-950/65 via-[#13172C] to-[#0D1323] border-violet-400/60 shadow-glowViolet'
+                  : 'scada-card border-slate-800/90 hover:border-violet-500/40'
+              }`}
+            >
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                        isCurrent
+                          ? 'bg-violet-600/35 border-violet-300/60 text-violet-100'
+                          : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      <Icon className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h2 className="text-sm font-bold text-white">{spec.displayName}</h2>
+                        {isCurrent && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/45 text-[10px] font-bold text-emerald-200">
+                            <CheckCircle2 className="w-3 h-3" />
+                            УСТАНОВЛЕН
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400 mt-0.5">{spec.environmentRu}</p>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-xs text-slate-300 leading-relaxed">{spec.description}</p>
+
+                {/* Engineering Specs Grid (from robots/cleanbot_s1.json) */}
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2">
+                    <div className="text-[10px] text-slate-500">Ширина захвата</div>
+                    <div className="font-mono-num text-sm font-bold text-violet-200">
+                      {spec.clearingWidthM.toFixed(2)} м
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2">
+                    <div className="text-[10px] text-slate-500">Клетка сетки CPP</div>
+                    <div className="font-mono-num text-sm font-bold text-cyan-200">
+                      {spec.coverageCellM.toFixed(2)} м
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2">
+                    <div className="text-[10px] text-slate-500">Перекрытие</div>
+                    <div className="font-mono-num text-sm font-bold text-slate-100">
+                      {spec.overlapPct}%
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-slate-950/70 border border-slate-800/90 p-2.5 space-y-1.5 text-[11px]">
+                  <div className="flex items-start gap-1.5 text-slate-200">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>{spec.interlockRuleRu}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-slate-400 font-mono text-[10px] flex-wrap pt-1 border-t border-slate-800/70">
+                    <Cpu className="w-3 h-3 text-cyan-400 shrink-0" />
+                    <span>ROS 2:</span>
+                    {spec.rosTopics.map((topic) => (
+                      <span
+                        key={topic}
+                        className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-cyan-200"
+                      >
+                        {topic}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={swapping !== null || (isCurrent && activeSiteId === spec.siteId)}
+                  onClick={() => void handleSelectAttachment(type, true)}
+                  className={`flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${
+                    isCurrent && activeSiteId === spec.siteId
+                      ? 'bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 cursor-default'
+                      : 'bg-violet-600 hover:bg-violet-500 text-white shadow-glowViolet'
+                  }`}
+                >
+                  {swapping === type && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {isCurrent && activeSiteId === spec.siteId
+                      ? `Активен (${spec.siteLabel})`
+                      : `Установить и открыть «${spec.siteLabel}»`}
+                  </span>
+                </button>
+                {!isCurrent && (
+                  <button
+                    type="button"
+                    disabled={swapping !== null}
+                    onClick={() => void handleSelectAttachment(type, false)}
+                    className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-medium"
+                    title="Сменить только навесной модуль без смены локации"
+                  >
+                    Только модуль
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </section>
+
+      {/* Sim-to-Real Base & Perception ROS 2 Reference Strip */}
+      <div className="rounded-xl bg-[#0B1221] border border-slate-800/90 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap text-[11px]">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="font-semibold text-slate-300">DriveBase ROS 2:</span>
+          {ROBOT_ROS_TOPICS.driveBase.map((t) => (
+            <span key={t} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-800">
+              {t}
+            </span>
+          ))}
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="font-semibold text-red-200">PerceptionDeck ROS 2:</span>
+          {ROBOT_ROS_TOPICS.perceptionDeck.slice(0, 3).map((t) => (
+            <span key={t} className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-red-200/85 border border-red-900/50">
+              {t}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {/* Interactive Zone Table */}
+      <section className="scada-card rounded-2xl p-4 space-y-3.5">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <h2 className="text-sm font-bold text-white">
+              Зоны уборки · {activeSiteId === 'street_plaza' ? 'Улица · Зима (4 зоны)' : 'Кампус · Внутри (4 зоны)'}
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Выбрано к уборке:{' '}
+              <strong className="font-mono-num text-cyan-300">
+                {draftZones.filter((z) => z.enabled).length} / {draftZones.length}
+              </strong>{' '}
+              зон • Площадь:{' '}
+              <strong className="font-mono-num text-emerald-300">{enabledArea.toFixed(0)} м²</strong>
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={saving || !dirty}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-45 text-white text-xs font-semibold transition-all"
+            >
+              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+              <span>Сохранить конфигурацию зон</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const ids = draftZones.filter((z) => z.enabled).map((z) => z.id);
+                void startQuickMission({ zoneIds: ids }).then(() => setActiveView('map'));
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-glowEmerald"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Запустить уборку зон</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                <th className="py-2.5 px-3">Порядок</th>
+                <th className="py-2.5 px-3">Вкл</th>
+                <th className="py-2.5 px-3">Код и название зоны</th>
+                <th className="py-2.5 px-3">Площадь</th>
+                <th className="py-2.5 px-3">Координаты (м)</th>
+                <th className="py-2.5 px-3">Режим уборки по умолчанию</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/75 text-xs">
+              {draftZones.map((zone, idx) => (
+                <tr
+                  key={zone.id}
+                  className={`transition-colors ${
+                    zone.enabled ? 'hover:bg-slate-800/40' : 'opacity-55 bg-slate-950/40'
+                  }`}
+                >
+                  <td className="py-2.5 px-3 whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1">
+                      <span className="font-mono-num font-bold text-slate-200 w-5 text-center">
+                        #{idx + 1}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMove(idx, -1)}
+                        className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-slate-300"
+                        title="Выше по приоритету"
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === draftZones.length - 1}
+                        onClick={() => handleMove(idx, 1)}
+                        className="p-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-slate-300"
+                        title="Ниже по приоритету"
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </td>
+
+                  <td className="py-2.5 px-3">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleZone(zone.id)}
+                      className={`w-10 h-5 rounded-full transition-colors relative border ${
+                        zone.enabled
+                          ? 'bg-emerald-500/30 border-emerald-400/60'
+                          : 'bg-slate-800 border-slate-700'
+                      }`}
+                      aria-label={`Включить зону ${zone.code}`}
+                    >
+                      <span
+                        className={`absolute top-0.5 w-3.5 h-3.5 rounded-full transition-all ${
+                          zone.enabled ? 'left-5 bg-emerald-400' : 'left-0.5 bg-slate-500'
+                        }`}
+                      />
+                    </button>
+                  </td>
+
+                  <td className="py-2.5 px-3">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-2.5 h-2.5 rounded-sm shrink-0"
+                        style={{ backgroundColor: zone.color }}
+                      />
+                      <span className="font-mono font-bold text-cyan-200">{zone.code}</span>
+                      <span className="font-semibold text-slate-100">{zone.name}</span>
+                    </div>
+                  </td>
+
+                  <td className="py-2.5 px-3 font-mono-num text-slate-200 whitespace-nowrap">
+                    {zone.area_m2.toFixed(1)} м²
+                  </td>
+
+                  <td className="py-2.5 px-3 font-mono-num text-[11px] text-slate-400 whitespace-nowrap">
+                    [{zone.rect_m[0]}, {zone.rect_m[1]}] → [{zone.rect_m[2]}, {zone.rect_m[3]}]
+                  </td>
+
+                  <td className="py-2.5 px-3">
+                    <select
+                      value={validModes.includes(zone.default_mode) ? zone.default_mode : validModes[1] ?? 'idle'}
+                      onChange={(e) => handleModeChange(zone.id, e.target.value as CleaningMode)}
+                      className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 focus:border-cyan-400"
+                    >
+                      {validModes.map((m) => (
+                        <option key={m} value={m}>
+                          {CLEANING_MODE_META[m].ru}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+};
