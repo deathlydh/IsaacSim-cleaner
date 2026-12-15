@@ -1,0 +1,1072 @@
+"""Autonomous Mock CleanerHAL stand for CleanBot S1 (0-GPU, both street_plaza & campus_hall).
+
+Implements:
+  - Default winter snow clearing on street_plaza (snow_plow_auger) + 1-click swap to campus_hall (indoor_vacuum)
+  - HARD 3-module hardware interlock:
+      * DriveBase (Black): moving iff |vx| > 0.03 or |wz| > 0.05 (and not E-STOP)
+      * PerceptionDeck (Red): analyzes while moving/scanning; detects wet-snow lens fouling (>= 45%)
+      * CleaningAttachment (Violet): active STRICTLY iff drive_base_moving & coupled & mode != idle & not estop
+  - 90-ray 360-degree LiDAR raycast against bounds, static obstacles, large_obstacle targets, and pedestrian
+  - Realistic motion, target clearing, wet-snow occlusion, optical heater recovery, dock servicing, and fault injections
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import math
+import threading
+import time
+from typing import Any
+
+import numpy as np
+
+from adapters.base import (
+    AttachmentType,
+    CapturedFrame,
+    CleanerHAL,
+    CleanerTelemetry,
+    CleaningMode,
+    ModuleStatus,
+    NavigationResult,
+    RobotPose,
+    ServiceActionResult,
+)
+from adapters.resource_sim import ResourceSimulator
+from mission._fallbacks import (
+    DebrisSceneSimulator,
+    ObstacleAvoider,
+    SafetySupervisor,
+    load_robot_config,
+    load_site_config,
+)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _wrap_angle_deg(angle: float) -> float:
+    return (float(angle) + 180.0) % 360.0 - 180.0
+
+
+def _ray_aabb_distance(
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    min_x: float,
+    max_x: float,
+    min_y: float,
+    max_y: float,
+) -> float | None:
+    tmin = 0.0
+    tmax = 1e9
+    if abs(dx) < 1e-9:
+        if ox < min_x or ox > max_x:
+            return None
+    else:
+        inv_d = 1.0 / dx
+        t1 = (min_x - ox) * inv_d
+        t2 = (max_x - ox) * inv_d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    if abs(dy) < 1e-9:
+        if oy < min_y or oy > max_y:
+            return None
+    else:
+        inv_d = 1.0 / dy
+        t1 = (min_y - oy) * inv_d
+        t2 = (max_y - oy) * inv_d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    return tmin if tmin >= 0.0 else None
+
+
+def _ray_circle_distance(
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    cx: float,
+    cy: float,
+    radius: float,
+) -> float | None:
+    fx = ox - cx
+    fy = oy - cy
+    b = 2.0 * (fx * dx + fy * dy)
+    c = fx * fx + fy * fy - radius * radius
+    disc = b * b - 4.0 * c
+    if disc < 0.0:
+        return None
+    sqrt_d = math.sqrt(disc)
+    t1 = (-b - sqrt_d) * 0.5
+    if t1 >= 0.0:
+        return t1
+    t2 = (-b + sqrt_d) * 0.5
+    return t2 if t2 >= 0.0 else None
+
+
+class MockCleanerAdapter(CleanerHAL):
+    """Fully autonomous zero-GPU digital twin stand for CleanBot S1."""
+
+    mode_name: str = "mock"
+
+    def __init__(
+        self,
+        *,
+        site_id: str = "street_plaza",
+        seed: int = 42,
+        step_sleep_s: float = 0.008,
+        obstacle_wait_limit_s: float = 8.0,
+        fast_wait_scale: float = 0.05,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.seed = int(seed)
+        self.step_sleep_s = max(0.0, float(step_sleep_s))
+        self.obstacle_wait_limit_s = float(obstacle_wait_limit_s)
+        self.fast_wait_scale = max(0.005, min(1.0, float(fast_wait_scale)))
+
+        self.robot_cfg = load_robot_config()
+        self._site_id = site_id
+        self._site_cfg = load_site_config(site_id)
+        self._attachment_type = str(self._site_cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
+        self._lighting = "day"
+
+        self._connected = True
+        self._estop_active = False
+        self._attachment_coupled = True
+        self._scanning_active = False
+        self._cleaning_mode = CleaningMode.IDLE.value
+        self._chute_angle_deg = 45.0
+
+        self._vx = 0.0
+        self._vy = 0.0
+        self._wz = 0.0
+        self._vel_until_mono: float = 0.0
+        self._last_vel_tick: float = time.monotonic()
+        self._manual_mode = False
+
+        spawn = self._site_cfg.get("robot_spawn", {})
+        self._pose = RobotPose(
+            x=float(spawn.get("x", -17.2)),
+            y=float(spawn.get("y", -10.8)),
+            yaw_deg=float(spawn.get("yaw_deg", 0.0)),
+        )
+        dock = self._site_cfg.get("dock_station", {})
+        self._dock_xy = (float(dock.get("x", self._pose.x)), float(dock.get("y", self._pose.y)))
+        self._docked = True
+        self._servicing = False
+        self._service_stage: str | None = None
+
+        self._res = ResourceSimulator(
+            attachment_type=self._attachment_type,
+            environment=str(self._site_cfg.get("environment", "outdoor_winter")),
+        )
+        self._scene_sim = DebrisSceneSimulator(site_id=site_id, seed=self.seed)
+        self._avoider = ObstacleAvoider(self._site_cfg)
+        self._safety = SafetySupervisor(
+            stop_distance_m=1.2,
+            wait_limit_s=self.obstacle_wait_limit_s,
+            occlusion_threshold_pct=45.0,
+        )
+
+        self._targets: list[dict[str, Any]] = []
+        self._active_path: list[list[float]] = []
+        self._cleaned_area_m2: float = 0.0
+        self._coverage_pct: float = 0.0
+
+        # Pedestrian & obstacle fault state
+        self._pedestrian_active: bool = False
+        self._pedestrian_xy: tuple[float, float] | None = None
+        self._pedestrian_until_sim_s: float = 0.0
+        self._pedestrian_persistent: bool = False
+        self._obstacle_detected: bool = False
+        self._obstacle_distance_m: float | None = None
+        self._obstacle_xy: tuple[float, float] | None = None
+        self._obstacle_wait_elapsed_s: float = 0.0
+        self._rerouting: bool = False
+
+        self._last_lidar_points: list[list[float]] = []
+        self._reset_targets_from_site()
+        self._update_lidar_unlocked()
+
+    # ------------------------------------------------------------------
+    # Internal helpers & HARD 3-module interlock
+    # ------------------------------------------------------------------
+    def _reset_targets_from_site(self) -> None:
+        self._targets = []
+        for t in self._site_cfg.get("default_targets", []):
+            item = dict(t)
+            item.setdefault("radius_m", 0.9)
+            item.setdefault("depth_cm", 10.0)
+            item["cleared"] = False
+            item["flagged"] = False
+            item["bypassed"] = False
+            self._targets.append(item)
+
+    def _compute_modules_unlocked(self) -> tuple[ModuleStatus, bool, bool, bool]:
+        """Compute exact 3-module hardware status & enforce HARD motion interlock."""
+        moving = (not self._estop_active) and (abs(self._vx) > 0.03 or abs(self._wz) > 0.05)
+        interlock_ok = bool(
+            moving
+            and self._attachment_coupled
+            and (self._cleaning_mode != CleaningMode.IDLE.value)
+            and (not self._estop_active)
+        )
+        attachment_active = interlock_ok
+        auger_active = bool(
+            attachment_active
+            and self._attachment_type == AttachmentType.SNOW_PLOW_AUGER.value
+            and self._cleaning_mode in (CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value)
+        )
+        plow_down = bool(
+            attachment_active
+            and self._attachment_type == AttachmentType.SNOW_PLOW_AUGER.value
+            and self._cleaning_mode in (CleaningMode.SNOW_PLOW.value, CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value)
+        )
+        brushes_active = bool(
+            attachment_active
+            and self._attachment_type == AttachmentType.INDOOR_VACUUM.value
+            and self._cleaning_mode in (CleaningMode.VACUUM_ECO.value, CleaningMode.VACUUM_TURBO.value, CleaningMode.TURBO.value)
+        )
+        fouled = self._res.is_sensor_fouled()
+        mods = ModuleStatus(
+            drive_base_moving=moving,
+            drive_base_ok=not self._estop_active,
+            perception_analyzing=bool((moving or self._scanning_active) and not self._estop_active),
+            perception_ok=not fouled,
+            perception_snow_fouled=fouled,
+            attachment_type=self._attachment_type,
+            attachment_coupled=self._attachment_coupled,
+            attachment_interlock_ok=interlock_ok,
+            attachment_active=attachment_active,
+        )
+        return mods, auger_active, plow_down, brushes_active
+
+    def _compute_led_color_unlocked(self, mods: ModuleStatus) -> str:
+        if self._estop_active:
+            return "red"
+        if mods.perception_snow_fouled or self._obstacle_detected:
+            return "amber"
+        if self._servicing or self._res.snapshot().sensor_heater_active:
+            return "cyan"
+        if mods.attachment_active:
+            return "violet"
+        if mods.drive_base_moving:
+            return "green"
+        return "blue"
+
+    def _tick_manual_velocity_unlocked(self) -> None:
+        if self._vel_until_mono <= 0.0:
+            return
+        now = time.monotonic()
+        if self._estop_active:
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+            return
+        effective_now = min(now, self._vel_until_mono)
+        dt = max(0.0, effective_now - self._last_vel_tick)
+        if dt > 0.0:
+            self._advance_kinematics_unlocked(dt)
+            self._last_vel_tick = effective_now
+        if now >= self._vel_until_mono:
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+
+    def _advance_kinematics_unlocked(self, dt: float) -> None:
+        bounds = self._site_cfg.get("bounds_m", {})
+        x_min = float(bounds.get("x_min", -20.0)) + 0.6
+        x_max = float(bounds.get("x_max", 20.0)) - 0.6
+        y_min = float(bounds.get("y_min", -14.0)) + 0.6
+        y_max = float(bounds.get("y_max", 14.0)) - 0.6
+
+        rad = math.radians(self._pose.yaw_deg)
+        nx = self._pose.x + (self._vx * math.cos(rad) - self._vy * math.sin(rad)) * dt
+        ny = self._pose.y + (self._vx * math.sin(rad) + self._vy * math.cos(rad)) * dt
+        nx = max(x_min, min(x_max, nx))
+        ny = max(y_min, min(y_max, ny))
+        self._pose.x = nx
+        self._pose.y = ny
+        self._pose.yaw_deg = _wrap_angle_deg(self._pose.yaw_deg + math.degrees(self._wz * dt))
+        self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
+
+        mods, _, _, _ = self._compute_modules_unlocked()
+        in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.65)
+        self._res.step(
+            dt,
+            vx=self._vx,
+            wz=self._wz,
+            cleaning_mode=self._cleaning_mode,
+            attachment_active=mods.attachment_active,
+            in_wet_snow=in_wet,
+            environment=str(self._site_cfg.get("environment", "outdoor_winter")),
+        )
+        # Auto-unload plow blade if close to any snow_dump_zone
+        for dz in self._site_cfg.get("snow_dump_zones", []):
+            rx0, ry0, rx1, ry1 = [float(v) for v in dz["rect_m"]]
+            cx = max(rx0, min(self._pose.x, rx1))
+            cy = max(ry0, min(self._pose.y, ry1))
+            if math.hypot(self._pose.x - cx, self._pose.y - cy) <= 1.8:
+                self._res.dump_blade_snow()
+        self._update_lidar_unlocked()
+
+    def _near_target_kind_unlocked(self, kind: str, radius_extra: float = 0.5) -> bool:
+        for t in self._targets:
+            if t.get("cleared"):
+                continue
+            if t.get("kind") == kind:
+                d = math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"]))
+                if d <= float(t.get("radius_m", 0.9)) + radius_extra:
+                    return True
+        return False
+
+    def _update_lidar_unlocked(self) -> None:
+        """Compute 90-ray 360-degree LiDAR scan against bounds, static obstacles, large targets, and pedestrian."""
+        num_rays = 90
+        max_range = 20.0
+        ox, oy = self._pose.x, self._pose.y
+        yaw_rad = math.radians(self._pose.yaw_deg)
+
+        bounds = self._site_cfg.get("bounds_m", {})
+        bx0 = float(bounds.get("x_min", -20.0))
+        bx1 = float(bounds.get("x_max", 20.0))
+        by0 = float(bounds.get("y_min", -14.0))
+        by1 = float(bounds.get("y_max", 14.0))
+
+        boxes: list[tuple[float, float, float, float]] = []
+        for obs in self._site_cfg.get("static_obstacles", []):
+            cx, cy = float(obs["x"]), float(obs["y"])
+            hw, hh = float(obs["w"]) * 0.5, float(obs["h"]) * 0.5
+            boxes.append((cx - hw, cx + hw, cy - hh, cy + hh))
+
+        circles: list[tuple[float, float, float, str]] = []
+        for t in self._targets:
+            if t.get("cleared"):
+                continue
+            if t.get("kind") == "large_obstacle":
+                circles.append((float(t["x"]), float(t["y"]), max(0.35, float(t.get("radius_m", 0.4))), "obstacle"))
+        if self._pedestrian_active and self._pedestrian_xy is not None:
+            circles.append((self._pedestrian_xy[0], self._pedestrian_xy[1], 0.42, "pedestrian"))
+
+        points: list[list[float]] = []
+        min_front_dist: float | None = None
+        min_front_xy: tuple[float, float] | None = None
+
+        for i in range(num_rays):
+            rel_rad = (2.0 * math.pi * i) / num_rays
+            ang = yaw_rad + rel_rad
+            dx = math.cos(ang)
+            dy = math.sin(ang)
+            best_d = max_range
+
+            # Intersect site perimeter walls
+            if dx > 1e-9:
+                best_d = min(best_d, (bx1 - ox) / dx)
+            elif dx < -1e-9:
+                best_d = min(best_d, (bx0 - ox) / dx)
+            if dy > 1e-9:
+                best_d = min(best_d, (by1 - oy) / dy)
+            elif dy < -1e-9:
+                best_d = min(best_d, (by0 - oy) / dy)
+
+            for min_x, max_x, min_y, max_y in boxes:
+                d = _ray_aabb_distance(ox, oy, dx, dy, min_x, max_x, min_y, max_y)
+                if d is not None and 0.12 <= d < best_d:
+                    best_d = d
+
+            for cx, cy, cr, _ in circles:
+                d = _ray_circle_distance(ox, oy, dx, dy, cx, cy, cr)
+                if d is not None and 0.08 <= d < best_d:
+                    best_d = d
+
+            best_d = max(0.25, min(max_range, best_d))
+            hx = round(ox + dx * best_d, 3)
+            hy = round(oy + dy * best_d, 3)
+            points.append([hx, hy])
+
+            # Check forward safety cone (±42 deg)
+            rel_deg = _wrap_angle_deg(math.degrees(rel_rad))
+            if abs(rel_deg) <= 42.0:
+                if min_front_dist is None or best_d < min_front_dist:
+                    min_front_dist = best_d
+                    min_front_xy = (hx, hy)
+
+        self._last_lidar_points = points
+        if min_front_dist is not None and min_front_dist < self._safety.stop_distance_m:
+            self._obstacle_detected = True
+            self._obstacle_distance_m = round(min_front_dist, 3)
+            self._obstacle_xy = min_front_xy
+        else:
+            self._obstacle_detected = False
+            self._obstacle_distance_m = round(min_front_dist, 3) if min_front_dist is not None else None
+            self._obstacle_xy = None
+
+    def _dynamic_obstacles_unlocked(self) -> list[dict[str, Any]]:
+        dyn: list[dict[str, Any]] = []
+        for t in self._targets:
+            if t.get("cleared"):
+                continue
+            if t.get("kind") in ("large_obstacle", "wet_hazard"):
+                dyn.append({"x": float(t["x"]), "y": float(t["y"]), "radius_m": float(t.get("radius_m", 0.45))})
+        if self._pedestrian_active and self._pedestrian_xy is not None:
+            dyn.append({"x": self._pedestrian_xy[0], "y": self._pedestrian_xy[1], "radius_m": 0.55})
+        return dyn
+
+    # ------------------------------------------------------------------
+    # CleanerHAL interface implementation
+    # ------------------------------------------------------------------
+    def connect(self) -> bool:
+        with self._lock:
+            self._connected = True
+            return True
+
+    def disconnect(self) -> None:
+        with self._lock:
+            self.stop()
+            self._connected = False
+
+    def set_site(self, site_id: str) -> bool:
+        with self._lock:
+            cfg = load_site_config(site_id)
+            self._site_id = site_id
+            self._site_cfg = cfg
+            self._avoider = ObstacleAvoider(cfg)
+            self._scene_sim = DebrisSceneSimulator(site_id=site_id, seed=self.seed)
+
+            spawn = cfg.get("robot_spawn", {})
+            self._pose = RobotPose(
+                x=float(spawn.get("x", 0.0)),
+                y=float(spawn.get("y", 0.0)),
+                yaw_deg=float(spawn.get("yaw_deg", 0.0)),
+            )
+            dock = cfg.get("dock_station", {})
+            self._dock_xy = (float(dock.get("x", self._pose.x)), float(dock.get("y", self._pose.y)))
+            self._docked = True
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+            self._active_path = []
+            self._cleaned_area_m2 = 0.0
+            self._coverage_pct = 0.0
+            self._pedestrian_active = False
+            self._pedestrian_xy = None
+            self._obstacle_wait_elapsed_s = 0.0
+            self._rerouting = False
+
+            matching_att = str(cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
+            self._attachment_type = matching_att
+            self._cleaning_mode = CleaningMode.IDLE.value
+            self._res.reset(
+                battery_pct=96.0,
+                attachment_type=matching_att,
+                environment=str(cfg.get("environment", "outdoor_winter")),
+            )
+            self._reset_targets_from_site()
+            self._update_lidar_unlocked()
+            return True
+
+    def set_attachment(self, attachment_type: AttachmentType | str) -> bool:
+        att = attachment_type.value if isinstance(attachment_type, AttachmentType) else str(attachment_type)
+        if att not in (AttachmentType.SNOW_PLOW_AUGER.value, AttachmentType.INDOOR_VACUUM.value):
+            raise ValueError(f"Unsupported attachment_type: {att!r}")
+        with self._lock:
+            self._attachment_type = att
+            self._cleaning_mode = CleaningMode.IDLE.value
+            self._res.configure_for_attachment(att, environment=str(self._site_cfg.get("environment", "outdoor_winter")))
+            return True
+
+    def set_lighting(self, preset: str) -> bool:
+        if preset not in ("day", "dusk", "night"):
+            raise ValueError(f"Invalid lighting preset: {preset!r}")
+        with self._lock:
+            self._lighting = preset
+            return True
+
+    def get_lighting(self) -> str:
+        with self._lock:
+            return self._lighting
+
+    def get_site_config(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._site_cfg)
+
+    def get_targets(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(t) for t in self._targets]
+
+    def mark_target_status(self, target_id: str, *, cleared: bool | None = None, flagged: bool | None = None, bypassed: bool | None = None) -> None:
+        with self._lock:
+            for t in self._targets:
+                if t.get("id") == target_id:
+                    if cleared is not None:
+                        t["cleared"] = bool(cleared)
+                    if flagged is not None:
+                        t["flagged"] = bool(flagged)
+                    if bypassed is not None:
+                        t["bypassed"] = bool(bypassed)
+                    break
+
+    def set_coverage_progress(self, cleaned_area_m2: float, coverage_pct: float) -> None:
+        with self._lock:
+            self._cleaned_area_m2 = round(float(cleaned_area_m2), 2)
+            self._coverage_pct = round(float(coverage_pct), 2)
+
+    def reset_site_state(self) -> None:
+        with self._lock:
+            self.clear_faults()
+            self.clear_safe_stop()
+            self.set_site(self._site_id)
+            self._lighting = "day"
+
+    def get_telemetry(self) -> CleanerTelemetry:
+        with self._lock:
+            self._tick_manual_velocity_unlocked()
+            mods, auger_active, plow_down, brushes_active = self._compute_modules_unlocked()
+            res = self._res.snapshot()
+            led = self._compute_led_color_unlocked(mods)
+            return CleanerTelemetry(
+                pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                resources=res,
+                modules=mods,
+                site_id=self._site_id,
+                attachment_type=self._attachment_type,
+                vx=round(self._vx, 3),
+                vy=round(self._vy, 3),
+                wz=round(self._wz, 3),
+                connected=self._connected,
+                localization_ok=True,
+                localization_cov=0.02,
+                docked=self._docked,
+                servicing=self._servicing,
+                service_stage=self._service_stage,
+                dock_xy=self._dock_xy,
+                cleaning_mode=self._cleaning_mode,
+                auger_active=auger_active,
+                plow_down=plow_down,
+                chute_angle_deg=round(self._chute_angle_deg, 1),
+                brushes_active=brushes_active,
+                led_color=led,
+                estop_active=self._estop_active,
+                obstacle_detected=self._obstacle_detected,
+                obstacle_distance_m=self._obstacle_distance_m,
+                obstacle_xy=self._obstacle_xy,
+                obstacle_wait_elapsed_s=round(self._obstacle_wait_elapsed_s, 2),
+                obstacle_wait_limit_s=self.obstacle_wait_limit_s,
+                rerouting=self._rerouting,
+                manual_mode=self._manual_mode,
+                lidar_points=list(self._last_lidar_points),
+                active_path=list(self._active_path),
+                cleaned_area_m2=self._cleaned_area_m2,
+                coverage_pct=self._coverage_pct,
+                mode=self.mode_name,
+            )
+
+    def set_cleaning_mode(self, mode: CleaningMode | str, chute_angle_deg: float | None = None) -> bool:
+        mode_s = mode.value if isinstance(mode, CleaningMode) else str(mode)
+        if mode_s not in {m.value for m in CleaningMode}:
+            raise ValueError(f"Unsupported cleaning mode: {mode_s!r}")
+        with self._lock:
+            self._cleaning_mode = mode_s
+            if chute_angle_deg is not None:
+                self._chute_angle_deg = max(-75.0, min(75.0, float(chute_angle_deg)))
+            return True
+
+    def activate_sensor_heater(self, enabled: bool = True) -> bool:
+        with self._lock:
+            return self._res.set_sensor_heater(enabled)
+
+    def run_heater_step(self, dt_s: float = 0.5) -> float:
+        """Advance optical heater de-icing while base is stationary (interlock stays disengaged)."""
+        with self._lock:
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._res.step(
+                dt_s,
+                vx=0.0,
+                wz=0.0,
+                cleaning_mode=CleaningMode.IDLE.value,
+                attachment_active=False,
+                in_wet_snow=False,
+                environment=str(self._site_cfg.get("environment", "outdoor_winter")),
+            )
+            return self._res.snapshot().sensor_occlusion_pct
+
+    def navigate_to(
+        self,
+        x: float,
+        y: float,
+        yaw_deg: float,
+        zone_id: str | None = None,
+        cleaning_mode: CleaningMode | str | None = None,
+        timeout_s: float = 60.0,
+        cancel_check: Any = None,
+    ) -> NavigationResult:
+        t0 = time.monotonic()
+        cleared_ids: list[str] = []
+        rerouted = False
+
+        with self._lock:
+            if self._estop_active:
+                return NavigationResult(
+                    status="estop",
+                    final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                    error_code="ESTOP_ACTIVE",
+                    error_message="Активирован аппаратный E-STOP",
+                )
+            self._manual_mode = False
+            self._vel_until_mono = 0.0
+            if cleaning_mode is not None:
+                self.set_cleaning_mode(cleaning_mode)
+            start_xy = (self._pose.x, self._pose.y)
+            goal_xy = (float(x), float(y))
+            waypoints = self._avoider.plan_path(start_xy, goal_xy, dynamic_obstacles=self._dynamic_obstacles_unlocked())
+            self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
+
+        kin = self.robot_cfg.get("modules", {}).get("drive_base", {}).get("kinematics", {})
+        mode_s = self._cleaning_mode
+        if mode_s == CleaningMode.SNOW_PLOW.value:
+            cruise_v = float(kin.get("snow_plow_vx_mps", 0.45))
+        elif mode_s in (CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value):
+            cruise_v = float(kin.get("snow_blower_vx_mps", 0.35))
+        elif mode_s in (CleaningMode.VACUUM_ECO.value, CleaningMode.VACUUM_TURBO.value):
+            cruise_v = float(kin.get("vacuum_vx_mps", 0.55))
+        else:
+            cruise_v = float(kin.get("transit_vx_mps", 0.85))
+
+        dt_sim = 0.35
+        wp_idx = 1 if len(waypoints) > 1 else 0
+        steps = 0
+        max_steps = max(40, int(timeout_s / 0.15))
+
+        while wp_idx < len(waypoints) and steps < max_steps:
+            steps += 1
+            if callable(cancel_check):
+                sig = cancel_check()
+                if sig == "cancelled":
+                    self.stop()
+                    return NavigationResult(
+                        status="cancelled",
+                        final_pose=self.get_telemetry().pose,
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
+                    )
+                if sig == "paused":
+                    self.stop()
+                    return NavigationResult(
+                        status="paused",
+                        final_pose=self.get_telemetry().pose,
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
+                    )
+
+            with self._lock:
+                if self._estop_active:
+                    self._vx = 0.0
+                    self._wz = 0.0
+                    self._active_path = []
+                    return NavigationResult(
+                        status="estop",
+                        final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
+                        error_code="ESTOP_ACTIVE",
+                        error_message="Аварийная остановка E-STOP",
+                    )
+
+                # Resource & sensor fouling checks
+                res_snap = self._res.snapshot()
+                if res_snap.sensor_occlusion_pct >= 45.0:
+                    self._vx = 0.0
+                    self._wz = 0.0
+                    return NavigationResult(
+                        status="sensor_fouled",
+                        final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
+                        error_code="SENSOR_SNOW_FOULED",
+                        error_message=f"Залепление оптики мокрым снегом ({res_snap.sensor_occlusion_pct:.1f}%)",
+                    )
+
+                need_dock, dock_reason = self._res.needs_dock_return()
+                if need_dock and (math.hypot(goal_xy[0] - self._dock_xy[0], goal_xy[1] - self._dock_xy[1]) > 1.5):
+                    self._vx = 0.0
+                    self._wz = 0.0
+                    return NavigationResult(
+                        status="resource_low",
+                        final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
+                        error_code=dock_reason,
+                        error_message=f"Требуется возврат на станцию: {dock_reason}",
+                    )
+
+                # Heading toward current waypoint
+                tx, ty = waypoints[wp_idx]
+                dx = tx - self._pose.x
+                dy = ty - self._pose.y
+                dist = math.hypot(dx, dy)
+                if dist > 1e-4:
+                    self._pose.yaw_deg = _wrap_angle_deg(math.degrees(math.atan2(dy, dx)))
+                self._update_lidar_unlocked()
+
+                # Safety supervisor evaluation (pedestrian / dynamic obstacle)
+                ped_dist: float | None = None
+                if self._pedestrian_active and self._pedestrian_xy is not None:
+                    ped_dist = math.hypot(self._pedestrian_xy[0] - self._pose.x, self._pedestrian_xy[1] - self._pose.y)
+                    if ped_dist < 1.35:
+                        self._obstacle_detected = True
+                        self._obstacle_distance_m = round(ped_dist, 3)
+                        self._obstacle_xy = self._pedestrian_xy
+
+                eff_dist = ped_dist if (ped_dist is not None and ped_dist < self._safety.stop_distance_m) else None
+                sup = self._safety.evaluate(
+                    obstacle_distance_m=eff_dist,
+                    wait_elapsed_s=self._obstacle_wait_elapsed_s,
+                    sensor_occlusion_pct=res_snap.sensor_occlusion_pct,
+                    estop_active=self._estop_active,
+                )
+
+                if sup["action"] == "stop_wait":
+                    # HARD INTERLOCK: base stops -> attachment immediately disengages
+                    self._vx = 0.0
+                    self._wz = 0.0
+                    self._obstacle_wait_elapsed_s += 1.0
+                    if (not self._pedestrian_persistent) and self._pedestrian_until_sim_s > 0 and self._obstacle_wait_elapsed_s >= self._pedestrian_until_sim_s:
+                        self._pedestrian_active = False
+                        self._pedestrian_xy = None
+                        self._obstacle_wait_elapsed_s = 0.0
+                        self._obstacle_detected = False
+                    sleep_now = max(0.0, self.step_sleep_s * 2.0)
+                elif sup["action"] == "reroute":
+                    self._rerouting = True
+                    rerouted = True
+                    self._obstacle_wait_elapsed_s = 0.0
+                    waypoints = self._avoider.plan_path(
+                        (self._pose.x, self._pose.y),
+                        goal_xy,
+                        dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                    )
+                    self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
+                    # Clear temporary pedestrian after reroute begins if it was blocking the exact goal
+                    if self._pedestrian_xy is not None and math.hypot(self._pedestrian_xy[0] - goal_xy[0], self._pedestrian_xy[1] - goal_xy[1]) < 1.2:
+                        self._pedestrian_active = False
+                        self._pedestrian_xy = None
+                    else:
+                        # Move robot sideways around pedestrian along bypass leg
+                        perp_rad = math.radians(self._pose.yaw_deg + 90.0)
+                        self._pose.x += math.cos(perp_rad) * 1.15
+                        self._pose.y += math.sin(perp_rad) * 1.15
+                        self._pedestrian_active = False
+                        self._pedestrian_xy = None
+                    wp_idx = 1 if len(waypoints) > 1 else 0
+                    sleep_now = self.step_sleep_s
+                else:
+                    self._obstacle_wait_elapsed_s = 0.0
+                    self._rerouting = False
+                    step_dist = min(dist, cruise_v * dt_sim * 2.8)
+                    self._vx = cruise_v
+                    self._wz = 0.0
+                    if dist > 1e-4:
+                        self._pose.x += (dx / dist) * step_dist
+                        self._pose.y += (dy / dist) * step_dist
+                    self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
+
+                    mods, _, _, _ = self._compute_modules_unlocked()
+                    in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.75)
+                    self._res.step(
+                        dt_sim,
+                        vx=self._vx,
+                        wz=self._wz,
+                        cleaning_mode=self._cleaning_mode,
+                        attachment_active=mods.attachment_active,
+                        in_wet_snow=in_wet,
+                        environment=str(self._site_cfg.get("environment", "outdoor_winter")),
+                    )
+
+                    # Clear non-avoid targets within attachment clearing swath when interlock is active
+                    if mods.attachment_active:
+                        for t in self._targets:
+                            if t.get("cleared"):
+                                continue
+                            tkind = str(t.get("kind", ""))
+                            if tkind in ("large_obstacle", "wet_hazard", "ice_patch"):
+                                continue
+                            if self._attachment_type == AttachmentType.SNOW_PLOW_AUGER.value and tkind not in ("dry_snow", "wet_snow"):
+                                continue
+                            if self._attachment_type == AttachmentType.INDOOR_VACUUM.value and tkind != "dry_trash":
+                                continue
+                            td = math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"]))
+                            if td <= max(0.95, float(t.get("radius_m", 0.9)) + 0.35):
+                                t["cleared"] = True
+                                cleared_ids.append(str(t["id"]))
+                                self._res.record_target_cleared(
+                                    tkind,
+                                    radius_m=float(t.get("radius_m", 0.9)),
+                                    depth_cm=float(t.get("depth_cm", 10.0)),
+                                )
+
+                    if dist <= step_dist + 0.12:
+                        self._pose.x = tx
+                        self._pose.y = ty
+                        wp_idx += 1
+                    self._update_lidar_unlocked()
+                    sleep_now = self.step_sleep_s
+
+            if sleep_now > 0.0:
+                time.sleep(sleep_now)
+
+        with self._lock:
+            self._pose.yaw_deg = _wrap_angle_deg(yaw_deg)
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._rerouting = False
+            self._active_path = []
+            self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
+            self._update_lidar_unlocked()
+            return NavigationResult(
+                status="blocked_rerouted" if rerouted else "reached",
+                final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                duration_s=round(time.monotonic() - t0, 3),
+                rerouted=rerouted,
+                cleared_target_ids=cleared_ids,
+            )
+
+    def stop(self) -> None:
+        with self._lock:
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+            self._active_path = []
+
+    def safe_stop(self) -> None:
+        with self._lock:
+            self._estop_active = True
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+            self._active_path = []
+
+    def clear_safe_stop(self) -> None:
+        with self._lock:
+            self._estop_active = False
+
+    def set_velocity(self, vx: float, vy: float, wz: float, duration_s: float = 0.3) -> bool:
+        with self._lock:
+            if self._estop_active:
+                return False
+            kin = self.robot_cfg.get("modules", {}).get("drive_base", {}).get("kinematics", {})
+            max_vx = float(kin.get("max_vx_mps", 0.95))
+            max_wz = float(kin.get("max_wz_rps", 1.15))
+            self._vx = max(-max_vx, min(max_vx, float(vx)))
+            self._vy = max(-0.4, min(0.4, float(vy)))
+            self._wz = max(-max_wz, min(max_wz, float(wz)))
+            self._manual_mode = True
+            now = time.monotonic()
+            dur = max(0.05, min(5.0, float(duration_s)))
+            self._vel_until_mono = now + dur
+            self._last_vel_tick = now
+            # Immediate micro-step so pose updates right away while velocity remains active until deadline
+            self._advance_kinematics_unlocked(min(0.05, dur))
+            return True
+
+    def capture_frame(
+        self,
+        camera_role: str = "front",
+        zone_id: str | None = None,
+        lighting: str | None = None,
+        *,
+        override_targets: list[dict[str, Any]] | None = None,
+        cleaned: bool = False,
+    ) -> CapturedFrame:
+        with self._lock:
+            self._scanning_active = True
+            eff_light = lighting or self._lighting
+            res = self._res.snapshot()
+            if override_targets is not None:
+                visible_targets = override_targets
+            else:
+                # Pick closest active targets within 6 m of robot
+                visible_targets = [
+                    dict(t)
+                    for t in self._targets
+                    if (not t.get("cleared"))
+                    and math.hypot(float(t["x"]) - self._pose.x, float(t["y"]) - self._pose.y) <= 6.5
+                ]
+                visible_targets.sort(
+                    key=lambda t: math.hypot(float(t["x"]) - self._pose.x, float(t["y"]) - self._pose.y)
+                )
+            rgb = self._scene_sim.render_frame(
+                site_id=self._site_id,
+                camera_role=camera_role,
+                lighting=eff_light,
+                targets=visible_targets[:3],
+                cleaned=cleaned,
+                sensor_occlusion_pct=res.sensor_occlusion_pct,
+                robot_pose=(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                pedestrian_visible=bool(self._pedestrian_active),
+            )
+            self._scanning_active = False
+            return CapturedFrame(
+                image_rgb=rgb,
+                width=int(rgb.shape[1]),
+                height=int(rgb.shape[0]),
+                timestamp_utc=_utc_now_iso(),
+                source="mock_sim",
+                camera_role=camera_role,
+                site_id=self._site_id,
+                lighting=eff_light,
+                pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                zone_id=zone_id,
+                sensor_occlusion_pct=res.sensor_occlusion_pct,
+            )
+
+    def get_live_camera_rgb(self, camera_role: str = "front") -> np.ndarray:
+        return self.capture_frame(camera_role=camera_role, lighting=self._lighting).image_rgb
+
+    def dock_and_service(
+        self,
+        target_battery_pct: float = 85.0,
+        empty_hopper: bool = True,
+        deice_sensors: bool = True,
+        cancel_check: Any = None,
+    ) -> ServiceActionResult:
+        t0 = time.monotonic()
+        with self._lock:
+            self.stop()
+            self._cleaning_mode = CleaningMode.IDLE.value
+            self._pose.x, self._pose.y = self._dock_xy
+            dock_cfg = self._site_cfg.get("dock_station", {})
+            self._pose.yaw_deg = float(dock_cfg.get("yaw_deg", 0.0))
+            self._docked = True
+            self._servicing = True
+            self._service_stage = "docking"
+
+        for _ in range(160):
+            if callable(cancel_check) and cancel_check() == "cancelled":
+                with self._lock:
+                    self._servicing = False
+                    self._service_stage = None
+                    snap = self._res.snapshot()
+                return ServiceActionResult(
+                    ok=False,
+                    battery_pct=snap.battery_pct,
+                    hopper_fill_pct=snap.hopper_fill_pct,
+                    sensor_occlusion_pct=snap.sensor_occlusion_pct,
+                    duration_s=round(time.monotonic() - t0, 3),
+                    message="Обслуживание прервано оператором",
+                )
+            with self._lock:
+                done, stage = self._res.service_step(
+                    0.6,
+                    target_battery_pct=target_battery_pct,
+                    empty_hopper=empty_hopper,
+                    deice_sensors=deice_sensors,
+                )
+                self._service_stage = None if done else stage
+                if done:
+                    self._servicing = False
+                    snap = self._res.snapshot()
+                    break
+            if self.step_sleep_s > 0.0:
+                time.sleep(self.step_sleep_s)
+
+        with self._lock:
+            self._servicing = False
+            self._service_stage = None
+            snap = self._res.snapshot()
+            self._update_lidar_unlocked()
+            return ServiceActionResult(
+                ok=True,
+                battery_pct=snap.battery_pct,
+                hopper_fill_pct=snap.hopper_fill_pct,
+                sensor_occlusion_pct=snap.sensor_occlusion_pct,
+                duration_s=round(time.monotonic() - t0, 3),
+                message="Станция завершила зарядку и обслуживание",
+            )
+
+    # ------------------------------------------------------------------
+    # Simulation Fault Injection Hook
+    # ------------------------------------------------------------------
+    def inject_fault(self, fault_type: str, params: dict[str, Any] | None = None) -> None:
+        p = params or {}
+        with self._lock:
+            if fault_type == "pedestrian_crossing":
+                dist = float(p.get("distance_m", 0.85))
+                if "x" in p and "y" in p:
+                    self._pedestrian_xy = (float(p["x"]), float(p["y"]))
+                else:
+                    rad = math.radians(self._pose.yaw_deg)
+                    self._pedestrian_xy = (
+                        round(self._pose.x + math.cos(rad) * dist, 3),
+                        round(self._pose.y + math.sin(rad) * dist, 3),
+                    )
+                self._pedestrian_active = True
+                self._pedestrian_persistent = bool(p.get("persistent", True))
+                self._pedestrian_until_sim_s = float(p.get("hold_s", 10.0))
+                self._obstacle_wait_elapsed_s = 0.0
+                self._update_lidar_unlocked()
+            elif fault_type == "wet_snow_fouling":
+                pct = float(p.get("occlusion_pct", 62.0))
+                heater_blocked = bool(p.get("heater_blocked", False))
+                self._res.set_sensor_occlusion(pct, heater_blocked=heater_blocked)
+            elif fault_type == "low_battery":
+                if "battery_pct" in p:
+                    self._res.set_battery_pct(float(p["battery_pct"]))
+                if "drain_multiplier" in p:
+                    self._res.set_drain_multiplier(float(p["drain_multiplier"]))
+                elif "battery_pct" not in p:
+                    self._res.set_battery_pct(19.0)
+            elif fault_type == "hopper_full":
+                pct = float(p.get("hopper_fill_pct", 96.0))
+                self._res.set_hopper_fill_pct(pct)
+            elif fault_type == "spawn_target":
+                tid = str(p.get("id", f"dyn_{len(self._targets) + 1}"))
+                self._targets = [t for t in self._targets if t.get("id") != tid]
+                self._targets.append({
+                    "id": tid,
+                    "zone_id": str(p.get("zone_id", self._site_cfg["zones"][0]["id"])),
+                    "kind": str(p.get("kind", "large_obstacle")),
+                    "label": str(p.get("label", "Динамический объект")),
+                    "x": float(p.get("x", self._pose.x + 1.5)),
+                    "y": float(p.get("y", self._pose.y)),
+                    "radius_m": float(p.get("radius_m", 0.5)),
+                    "depth_cm": float(p.get("depth_cm", 10.0)),
+                    "cleared": False,
+                    "flagged": False,
+                    "bypassed": False,
+                })
+                self._update_lidar_unlocked()
+            elif fault_type == "set_lighting":
+                self.set_lighting(str(p.get("lighting", p.get("preset", "night"))))
+            elif fault_type == "estop":
+                self.safe_stop()
+            else:
+                raise ValueError(f"Unknown mock fault_type: {fault_type!r}")
+
+    def clear_faults(self) -> None:
+        with self._lock:
+            self._pedestrian_active = False
+            self._pedestrian_xy = None
+            self._pedestrian_persistent = False
+            self._obstacle_wait_elapsed_s = 0.0
+            self._rerouting = False
+            self._res.set_drain_multiplier(1.0)
+            self._res.set_sensor_occlusion(0.0, heater_blocked=False)
+            self._res.set_sensor_heater(False)
+            self._update_lidar_unlocked()
