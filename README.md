@@ -1,18 +1,15 @@
-# CleanBot S1 — Автономный робот-уборщик (NVIDIA Isaac Sim 6.1)
+# CleanBot S1 — Модульный автономный снегоуборщик и уборщик кампуса (NVIDIA Isaac Sim 6.1)
 
-Цифровой двойник автономного промышленного робота-уборщика **CleanBot S1** для больших помещений кампусов (`campus_hall`, 32×24 м) и уличных площадей (`street_plaza`, 40×28 м):
-- **Робот:** PhysX `diff-drive` (`0.85 × 0.65 × 0.78 м`), промышленный 3D-корпус (Blender 5.0 + OpenUSD), 2 вращающиеся боковые щётки, роликовая щётка и поднимаемый скребок, 360° LiDAR, 2 RGB-камеры, маячок и LED-полоса состояния FSM.
-- **Автономная станция:** зарядка батареи + автосброс мусорного бункера + долив чистой / слив грязной воды с точным возобновлением уборки с первой неубранной клетки.
-- **Навигация и покрытие:** Coverage Path Planning (змейка + кромки + сетка `0.5 м` + A* объезд по LiDAR + супервизор безопасности перед пешеходами).
-- **Независимое CV:** pixel-only OpenCV на CPU (`dry_trash`, `leaves`, `liquid_spill`, `large_obstacle`, контроль чистоты «до/после», AST-тест 0% утечки эталона) + слот под ONNX/YOLO.
-- **SCADA веб-пульт:** React 18 + TypeScript + FastAPI + SQLite WAL + 60 FPS карта покрытия/загрязнений + 7 демо-сценариев в 1 клик + PDF/CSV-акты уборки.
-- **Запуск в 1 клик:** живой 3D Isaac Sim 6.1 + автономный Mock-стенд без GPU.
+Sim-to-Real цифровой двойник **3-модульного автономного робота** (по концепту `docs/concept_sketch.jpg`):
+- **Чёрный модуль (`DriveBase`):** 4WD CAD-ровер (Clearpath Husky/Jackal + fallback Blender 5.0) — отвечает строго за движение (`/base/cmd_vel`, `/base/odom`, E-STOP).
+- **Красный модуль (`PerceptionDeck`):** верхняя сенсорно-вычислительная надстройка (360° LiDAR, 2 камеры с обогревом оптики, IMU, CV, детекция налипания мокрого снега) — анализирует обстановку при движении.
+- **Фиолетовый модуль (`CleaningAttachment`):** быстросъёмный передний Г-образный агрегат с аппаратным **interlock** (работает только когда база едет):
+  1. **Приоритет №1 — Зима / Улица (`street_plaza`, 40×28 м):** **Снегоуборочный модуль** (отвал-лопата + шнекоротор с управляемым желобом выброса, БЕЗ вакуума; сухой/мокрый снег, наледь, налипание на датчики, тёплая станция зарядки и оттайки).
+  2. **Модуль №2 — Кампус / Внутри (`campus_hall`, 32×24 м):** сменный **Модуль пылесоса** (боковые щётки + сухой вакуум + бункер с автосбросом на базе + защита от луж `wet_hazard`).
 
 ## Документация старта
 - [PLAN.md](PLAN.md) — архитектурный план и критерии готовности.
-- [AGENTS.md](AGENTS.md) — правила Isaac Sim 6.1, Blender 5.0 (headless) и донорских модулей `D:\go2-inspection`.
-- [SWARM_PROMPT.md](SWARM_PROMPT.md) — готовый промпт для запуска сборки проекта командой `/swarm` в новом чате.
-- Контракты подсистем:
-  - [CLEANER_HAL_AND_RESOURCES.md](docs/contracts/CLEANER_HAL_AND_RESOURCES.md)
-  - [SCENE_ROBOT_AND_CV_CONTRACT.md](docs/contracts/SCENE_ROBOT_AND_CV_CONTRACT.md)
-  - [API_DB_AND_FSM_CONTRACT.md](docs/contracts/API_DB_AND_FSM_CONTRACT.md)
+- [AGENTS.md](AGENTS.md) — правила Isaac Sim 6.1, 3D-пайплайна (CAD + Blender 5.0 + `.glb` слот) и донора `D:\go2-inspection`.
+- [SWARM_PROMPT.md](SWARM_PROMPT.md) — готовый промпт для запуска сборки командой `/swarm` в новом чате.
+- Эскиз 3-модульного робота: [docs/concept_sketch.jpg](docs/concept_sketch.jpg).
+- Контракты: [CLEANER_HAL_AND_RESOURCES.md](docs/contracts/CLEANER_HAL_AND_RESOURCES.md) · [SCENE_ROBOT_AND_CV_CONTRACT.md](docs/contracts/SCENE_ROBOT_AND_CV_CONTRACT.md) · [API_DB_AND_FSM_CONTRACT.md](docs/contracts/API_DB_AND_FSM_CONTRACT.md).

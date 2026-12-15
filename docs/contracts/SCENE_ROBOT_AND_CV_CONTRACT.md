@@ -1,84 +1,61 @@
-# Контракт 2: 3D-сцены, робот CleanBot S1, Live-мост и независимое CV
+# Контракт 2: 3D-робот (CAD + сменные модули), 2 сцены, Live-мост и независимое CV
 
 ## 1. Модульный робот `CleanBot S1` (Sim-to-Real, эскиз `docs/concept_sketch.jpg`)
-- Габариты, сцепка, interlock-логика и ROS 2/CAN топики берутся строго из `robots/cleanbot_s1.json` (`1.18 × 0.68 × 0.82 м` в сборе).
-- **3 аппаратно-программных модуля (1-в-1 под перенос на реальное железо):**
-  1. **`/World/Robot/DriveBase` (Чёрный модуль — «ехать»):** 4-колёсное шасси (`FrontLeft/Right`, `RearLeft/Right` с `PhysicsRevoluteJoint` и velocity drive, матовый графит/чёрный металл, бампер, передний сцепной узел). Принимает только `cmd_vel`, отдаёт одометрию, батарею и E-STOP.
-  2. **`/World/Robot/PerceptionDeck` (Красный модуль — «анализировать, если база едет»):** верхняя съёмная сенсорно-вычислительная надстройка поверх шасси (тёмный алюминий + фирменные красные промышленные акценты, 360° LiDAR на крыше, `FrontCamera` `1280×720`, `FloorCamera` `1280×720`, IMU, бокс вычислителя Jetson, `LedStatusBar` и `SafetyBeacon`).
-  3. **`/World/Robot/CleaningAttachment` (Фиолетовый модуль — «чистить, если база едет»):** передний Г-образный навесной агрегат на сцепном кронштейне (индустриальный тёмно-серый корпус + фиолетовые защитные кожухи/акценты): внизу дека уборки (`LeftSideBrush`, `RightSideBrush`, роликовая щётка, `RearSqueegee`), спереди вертикальная башня мусорного бункера и полупрозрачных баков чистой/грязной воды.
-- **Правило Interlock (Sim-to-Real):**
-  - Щётки, всасывание и подача воды на `CleaningAttachment` физически включаются **только при выполнении 3 условий**: `attachment_coupled == True`, `drive_base_moving == True` (или активный `spot_cleaning`), `cleaning_mode != "idle"` и `not estop_active`.
-  - Анализ сцены на `PerceptionDeck` активен при движении базы / обходе (`perception_analyzing`).
-- **Сборка 3D-мешей в Blender 5.0 + обязательный визуальный контроль (0 ₽):**
-  - Скрипт `tools/blender/build_cleanbot_assets.py` (или Blender MCP) моделирует три раздельных сменных меша:
-    - `assets/meshes/drive_base_shell.usdc`
-    - `assets/meshes/perception_deck_shell.usdc`
-    - `assets/meshes/cleaning_attachment_shell.usdc`
-    - плюс `service_dock.usdc`, `street_bench.usdc`, `trash_bin.usdc`, `coffee_kiosk.usdc`, `street_lamp.usdc`, `debris_cup.usdc`, `debris_bottle.usdc`, `debris_cone.usdc`, `debris_backpack.usdc`.
-  - **Обязательная проверка глазами:** скрипт рендерит сборку робота с 4 ракурсов (`front`, `side`, `iso_34`, `top`) в `reports/scene_preview/cleanbot_views.png`, и агент проверяет PNG через `read_file`, добиваясь реалистичного индустриального вида (фаски, пропорции, читаемость 3 модулей по `docs/concept_sketch.jpg`).
-- **PhysX-сборка `tools/isaac/build_cleanbot.py` → `scenes/cleanbot_s1.usd`:** объединяет все 3 модуля в `/World/Robot` (`ArticulationRootAPI`) с честными колёсами, вращающимися щётками, скребком, сенсорами и LED-полосой.
+- Габариты, сцепка, interlock и ROS 2/CAN топики берутся из `robots/cleanbot_s1.json` (`1.24 × 0.72 × 0.84 м`).
+- **3 аппаратно-программных модуля + слот под кастомные `.glb`:**
+  1. **`/World/Robot/DriveBase` (Чёрный модуль — «ехать»):**
+     - Приоритетно подключает **заводской 4WD CAD-ровер** из библиотеки NVIDIA Isaac Sim (`Clearpath Husky` / `Jackal` по `preferred_isaac_cad_assets`), а для офлайн-сборки/валидации без сети использует детализированное 4WD-шасси из Blender 5.0 (`assets/meshes/drive_base_shell.usdc`) с протектором, подвеской, рамой и передней сцепкой. Если существует `assets/meshes/custom_drive_base.glb` — автоматически подхватывает его.
+  2. **`/World/Robot/PerceptionDeck` (Красный верхний модуль — «анализировать, если база едет»):**
+     - Фрезерованный сенсорно-вычислительный блок поверх шасси (тёмный алюминий + красные акценты), 360° LiDAR (Ouster/Velodyne стиль), `FrontCamera` (`1280×720`, pitch `-22°`) и `FloorCamera` (`1280×720`, pitch `-50°`) с обогреваемыми козырьками, IMU, `LedStatusBar`, `SafetyBeacon`.
+  3. **`/World/Robot/CleaningAttachment` (Фиолетовый сменный передний Г-образный модуль — «чистить, если база едет»):**
+     - **Конфигурация А (Приоритет №1 — Зима): `snow_plow_auger_shell.usdc`** — металлический ковш-отвал (`PlowBlade`), горизонтальный спиральный шнек (`SnowAuger`, вращается при активном interlock), поворотный желоб выброса снега (`DischargeChute`, поворачивается на `chute_angle_deg`), силовая Г-образная сцепная рама с фиолетовыми защитными кожухами.
+     - **Конфигурация Б (Модуль №2 — Кампус): `indoor_vacuum_shell.usdc`** — передняя дека с 2 вращающимися боковыми щётками (`LeftSideBrush`, `RightSideBrush`), соплом всасывания и вертикальным бункером сухого мусора.
+     - Автоподхват `assets/meshes/custom_snow_module.glb` и `assets/meshes/custom_vacuum_module.glb`, если пользователь положил их туда.
+- **Обязательный визуальный контроль Blender 5.0:** `tools/blender/build_cleanbot_assets.py` рендерит обе конфигурации робота (со снегоотвалом и с пылесосом) с 4 ракурсов (`front`, `side`, `iso_34`, `top`) в `reports/scene_preview/cleanbot_snow_views.png` и `reports/scene_preview/cleanbot_vacuum_views.png`; агент обязан открыть оба PNG через `read_file` и довести пропорции/фаски до продакшн-уровня.
 
 ## 2. Две PBR-сцены OpenUSD
-Обе сцены строятся строго по координатам из `sites/<site_id>/site.json` и сохраняются в:
-- `scenes/campus_hall.usda` (+ `scenes/campus_hall_meta.json`) — **32 × 24 м**, 4 зоны (`A1`, `C1`, `K1`, `V1`), керамогранит (PBR из ИИ-текстуры + normal/roughness), колонны, панорамные окна, кофе-поинт, скамейки, урны, док-станция, 101-суставный пешеход `/World/Actors/Pedestrian01`, динамические примы мусора `/World/Debris/<debris_id>`.
-- `scenes/street_plaza.usda` (+ `scenes/street_plaza_meta.json`) — **40 × 28 м**, 4 зоны (`S1`, `P1`, `G1`, `E1`), брусчатка + тактильная плитка (PBR), фонарные столбы, скамейки, кашпо/деревья, урны, всепогодная док-станция, 3 USD-варианта освещения (`day`, `dusk`, `night`), 101-суставный пешеход, динамические примы мусора `/World/Debris/<debris_id>`.
+Обе сцены строятся строго по `sites/<site_id>/site.json`:
+1. **`scenes/street_plaza.usda` (Приоритет №1 — Улица · Зима, `40 × 28 м`):**
+   - Тёмная зимняя брусчатка + тактильная плитка (PBR), покрытые **живыми 3D-пластами и сугробами снега** (`/World/Targets/<target_id>` — сухой белый снег, серовато-мокрый снег, глянцевая наледь, дорожный конус в снегу), снежные отвалы по краям (`DUMP_SOUTH`, `DUMP_NORTH`), заснеженные клумбы, скамейки, фонари, тёплая док-станция зарядки/оттайки, 101-суставный пешеход в зимней локации, 3 USD-варианта света (`day`, `dusk`, `night`).
+2. **`scenes/campus_hall.usda` (Модуль №2 — Кампус · Внутри, `32 × 24 м`):**
+   - Полированный керамогранит (PBR), колонны, панорамное остекление, кофе-поинт, скамейки, урны, станция зарядки и сброса бункера пылесоса, 101-суставный пешеход, живые объекты сухого мусора + лужа талой воды `wet_hazard` + забытый рюкзак `large_obstacle`.
 
-## 3. Живой контроллер Isaac Sim (`tools/isaac/live_scene_controller.py`, порт `:8227` и камера `:8765`)
-Работает строго на **session layer** без остановки таймлайна и без пересоздания render product камеры:
-- `set_robot_velocity(vx, wz)` / `drive_to_pose(x, y, yaw_deg)` — управление дифференциальным приводом.
-- `set_cleaning_deck(mode, brushes_active, squeegee_down, led_color)` — анимация щёток, скребка и цвета LED.
-- `collect_debris(debris_id)` — скрывает prim `/World/Debris/<debris_id>` (`visibility = invisible`) и при `mode in ('wet', 'turbo')` спавнит/обновляет полупрозрачный декаль влажного следа на полу.
-- `spawn_debris(debris_id, kind, x, y, radius_m)` — мгновенное добавление разлива/мусора/препятствия (для демо-сценариев №5 и №6).
-- `set_lighting(preset)` — переключение `day` | `dusk` | `night`.
-- `start_pedestrian_patrol()` / `stop_pedestrian_patrol()` — циклическая ходьба 101-суставного пешехода.
-- HTTP-сервер камеры `:8765`: `GET /frame.jpg?camera=front|floor` → JPEG `1280×720` (<15 мс).
+## 3. Живой контроллер Isaac Sim (`tools/isaac/live_scene_controller.py`, `:8227` и `:8765`)
+Работает строго на **session layer** без остановки таймлайна и без закрытия render product камеры:
+- `set_robot_velocity(vx, wz)` / `drive_to_pose(x, y, yaw_deg)`
+- `set_attachment(attachment_type)` — переключение видимости сменного модуля (`snow_plow_auger` ↔ `indoor_vacuum`)
+- `set_cleaning_deck(mode, active, chute_angle_deg, led_color)` — вращение шнека / поворот желоба / опускание отвала или вращение щёток пылесоса + цвет LED
+- `clear_target(target_id)` — убирает 3D-сугроб/мусор (обнажая чистую брусчатку/плитку!) и при зимней уборке наращивает снежный вал в зоне сброса
+- `spawn_target(target_id, kind, x, y, radius_m)` — мгновенный спавн сугроба, мокрого снега, препятствия или мусора
+- `set_lighting(preset)` (`day` | `dusk` | `night`) и `start_pedestrian_patrol()` / `stop_pedestrian_patrol()`
+- HTTP-камера `:8765`: `GET /frame.jpg?camera=front|floor` → `1280×720` JPEG (<15 мс).
 
-## 4. Таксономия загрязнений и независимое CV (`cv/`)
+## 4. Таксономия объектов и независимое CV (`cv/`)
 
-### Классы объектов
-| Класс (`kind`) | Где встречается | Реакция миссии |
+### Классы детекции
+| Класс (`kind`) | Локация | Реакция миссии |
 | :--- | :--- | :--- |
-| `dry_trash` | Кампус и улица (стаканчики, бумага, бутылки, крошки) | Обычный проход (`dry`), сбор в бункер |
-| `leaves` | Улица (скопления опавших листьев, песок) | Усиленное подметание (`dry` / `turbo`), сбор в бункер |
-| `liquid_spill` | Кампус (разлитый кофе, лужа воды) | Переключение в `wet` / `turbo`, дополнительный проход скребком + фото «до/после» |
-| `large_obstacle` | Кампус и улица (забытый рюкзак, дорожный конус, коробка) | **НЕ всасывать!** Локальный объезд A* + инцидент диспетчеру с фото |
+| `dry_snow` | Улица · Зима | Штатная уборка отвалом/шнеком (`snow_plow` / `snow_blower`), расчистка до брусчатки |
+| `wet_snow` | Улица · Зима | Пониженная скорость + `turbo` шнек + мониторинг налипания снега на оптику! |
+| `ice_patch` | Улица · Зима | Снижение скорости, отметка участка гололёда на карте для реагентов |
+| `dry_trash` | Кампус · Пылесос | Штатное всасывание (`vacuum_eco` / `vacuum_turbo`), рост уровня бункера |
+| `wet_hazard` | Кампус · Пылесос | **НЕ всасывать!** (защита сухого фильтра пылесоса) → A* объезд + алерт оператору |
+| `large_obstacle` | Обе локации | **НЕ наезжать / не всасывать!** (конус в снегу, рюкзак) → A* объезд + фотоинцидент |
+
+### Детекция залепления камеры мокрым снегом (pixel-only!)
+В `cv/pipeline.py` оценивается **доля засвеченных/размытых белых пятен вплотную к линзе** (`sensor_occlusion_pct` 0..100%) чисто по пикселям RGB-кадра (локальная дисперсия Лапласиана + яркие области без текстуры). При `sensor_occlusion_pct >= 45%` CV выставляет `sensor_fouled=True` и `recommended_action="activate_heater_or_dock"`!
 
 ### Изоляция CV (AST-инвариант)
-В каталоге `cv/` **строго запрещены** импорты `omni`, `pxr`, `sim`, `backend`, `mission`, чтение `site.json` с координатами мусора и любые ссылки на эталон. Проверяется автотестом `tests/test_cv_no_truth_leak.py`.
+В `cv/` **строго запрещены** импорты `omni`, `pxr`, `sim`, `backend`, `mission` — только пиксели RGB-кадра (`tests/test_cv_no_truth_leak.py`).
 
-### Единая сигнатура `cv/pipeline.py`
+### Сигнатура `cv/pipeline.py`
 ```python
 def analyze_floor_frame(
     image_rgb: np.ndarray,
-    site_id: str = "campus_hall",
+    site_id: str = "street_plaza",
     camera_role: str = "front",
     lighting: str = "day",
     save_annotated_path: str | None = None,
 ) -> dict[str, Any]:
-    """Return pixel-only debris detections, cleanliness score (0..100), and recommended action."""
 ```
-Формат ответа:
-```json
-{
-  "ok": true,
-  "engine": "opencv_floor_cv",
-  "processing_ms": 22.4,
-  "cleanliness_score": 68.5,
-  "is_clean": false,
-  "recommended_action": "spot_turbo_wet",
-  "detections": [
-    {
-      "kind": "liquid_spill",
-      "label_ru": "Разлив жидкости",
-      "confidence": 0.91,
-      "bbox": [412, 390, 568, 492],
-      "area_ratio": 0.042,
-      "ground_offset_m": [1.15, -0.12],
-      "avoid_suction": false
-    }
-  ],
-  "frame_quality": {"blur_var": 310.5, "mean_luma": 134.2, "glare_ratio": 0.01},
-  "annotated_path": "data/media/annotated/..."
-}
-```
-Дополнительно `cv/pipeline.py` предоставляет `compare_before_after(before_rgb, after_rgb, ...)` → `{"before_score": 62.0, "after_score": 97.4, "cleaned_verified": true, "delta_score": 35.4}` и абстрактный класс `cv/backends.py::DebrisDetectorBackend` (реализация по умолчанию `OpenCVDebrisBackend` + заготовка `OnnxYoloDebrisBackend`).
+Возвращает: `ok`, `engine`, `processing_ms`, `cleanliness_score` (0..100), `is_clean`, `sensor_occlusion_pct`, `sensor_fouled`, `recommended_action` (`continue` | `snow_turbo` | `slow_ice` | `vacuum_turbo` | `bypass_obstacle` | `activate_heater_or_dock`), `detections` (`kind`, `label_ru`, `confidence`, `bbox`, `area_ratio`, `ground_offset_m`, `avoid_contact`), `frame_quality`, `annotated_path`. Плюс `compare_before_after(before_rgb, after_rgb, ...)` и интерфейс `cv/backends.py::DebrisDetectorBackend` (`OpenCVDebrisBackend` + заготовка `OnnxYoloDebrisBackend`).

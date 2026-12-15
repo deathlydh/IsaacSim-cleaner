@@ -1,45 +1,59 @@
 {
   "robot_id": "cleanbot_s1",
-  "display_name": "CleanBot S1 Modular",
-  "category": "modular_autonomous_sweeper_scrubber",
+  "display_name": "CleanBot S1 Modular (Snow & Campus)",
+  "category": "modular_autonomous_snow_and_campus_robot",
   "concept_sketch": "docs/concept_sketch.jpg",
+  "default_site_id": "street_plaza",
+  "default_attachment_type": "snow_plow_auger",
   "architecture_summary": {
-    "drive_base": "Нижний чёрный модуль (4-колёсное шасси): задача — ехать (cmd_vel -> колёса, одометрия, тяговая батарея, аппаратный E-STOP).",
-    "perception_deck": "Верхний красный модуль (сенсоры + вычислитель): задача — анализировать обстановку и управлять маршрутом при движении базы (360 LiDAR, камеры, CV, Jetson/ECU, LED-индикация).",
-    "cleaning_attachment": "Передний фиолетовый Г-образный навесной модуль на сцепке: задача — чистить, когда чёрный модуль едет (interlock по движению; нижняя дека со щётками/скребком + вертикальный бункер и баки воды)."
+    "drive_base": "Чёрный модуль (4WD CAD-шасси Clearpath Husky/Jackal + fallback Blender): задача — ехать (cmd_vel -> колёса, одометрия, тяговая батарея, E-STOP).",
+    "perception_deck": "Красный верхний модуль (сенсоры + вычислитель): задача — анализировать при движении (360 LiDAR, фронтальная/напольная камеры, CV, детекция налипания снега на оптику + обогрев, LED-индикатор).",
+    "cleaning_attachment": "Фиолетовый сменный передний Г-образный модуль на быстросъёмной сцепке: задача — чистить, ТОЛЬКО когда чёрный модуль едет (interlock). Два сменных модуля: (1) Снегоуборочный отвал + шнекоротор (улица/зима, приоритет №1), (2) Модуль пылесоса с бункером (внутрянка кампуса)."
   },
   "overall_dimensions_m": {
-    "total_length": 1.18,
-    "width": 0.68,
-    "height": 0.82,
-    "footprint_radius_m": 0.62,
-    "ground_clearance_m": 0.055
+    "total_length": 1.24,
+    "width": 0.72,
+    "height": 0.84,
+    "footprint_radius_m": 0.65,
+    "ground_clearance_m": 0.08
+  },
+  "custom_glb_overrides": {
+    "drive_base": "assets/meshes/custom_drive_base.glb",
+    "perception_deck": "assets/meshes/custom_perception_deck.glb",
+    "snow_plow_auger": "assets/meshes/custom_snow_module.glb",
+    "indoor_vacuum": "assets/meshes/custom_vacuum_module.glb"
   },
   "modules": {
     "drive_base": {
       "role": "locomotion",
       "color_accent": "matte_graphite_black",
+      "preferred_isaac_cad_assets": [
+        "/Isaac/Robots/Clearpath/Husky/husky.usd",
+        "/Isaac/Robots/Clearpath/Jackal/jackal.usd",
+        "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"
+      ],
+      "fallback_blender_mesh": "assets/meshes/drive_base_shell.usdc",
       "usd_prim": "/World/Robot/DriveBase",
-      "body_shell_prim": "/World/Robot/DriveBase/ChassisShell",
       "dimensions_m": {
-        "length": 0.78,
-        "width": 0.64,
-        "height": 0.30,
-        "z_bottom": 0.08,
-        "wheel_track_m": 0.56,
-        "wheelbase_m": 0.48,
-        "wheel_radius_m": 0.125,
-        "wheel_width_m": 0.065
+        "length": 0.86,
+        "width": 0.67,
+        "height": 0.34,
+        "z_bottom": 0.10,
+        "wheel_track_m": 0.57,
+        "wheelbase_m": 0.51,
+        "wheel_radius_m": 0.165,
+        "wheel_width_m": 0.095
       },
       "drive_type": "4wd_skid_differential",
       "wheels": ["FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel"],
-      "front_hitch_xyz_m": [0.40, 0.0, 0.22],
+      "front_hitch_xyz_m": [0.44, 0.0, 0.24],
       "kinematics": {
-        "max_vx_mps": 0.90,
-        "cleaning_vx_mps": 0.55,
-        "turbo_vx_mps": 0.35,
+        "max_vx_mps": 0.95,
+        "snow_plow_vx_mps": 0.45,
+        "snow_blower_vx_mps": 0.35,
+        "vacuum_vx_mps": 0.55,
         "transit_vx_mps": 0.85,
-        "max_wz_rps": 1.20,
+        "max_wz_rps": 1.15,
         "motion_active_threshold_mps": 0.03
       },
       "sim2real_interface": {
@@ -53,39 +67,43 @@
     "perception_deck": {
       "role": "analyze_while_moving",
       "color_accent": "industrial_crimson_and_dark_alu",
+      "fallback_blender_mesh": "assets/meshes/perception_deck_shell.usdc",
       "usd_prim": "/World/Robot/PerceptionDeck",
-      "body_shell_prim": "/World/Robot/PerceptionDeck/DeckShell",
       "dimensions_m": {
-        "length": 0.76,
+        "length": 0.78,
         "width": 0.58,
         "height": 0.28,
-        "z_bottom": 0.38
+        "z_bottom": 0.44
       },
       "interlock_rule": "perception_active_when_driving_or_scanning",
+      "sensor_occlusion_threshold_pct": 45.0,
+      "sensor_heater_clear_rate_pct_per_s": 18.0,
       "sensors": {
         "lidar_360": {
+          "preferred_cad": "Ouster_OS1_or_Velodyne_VLP16",
           "prim_rel_path": "Sensors/Lidar360",
-          "mount_xyz_m": [0.18, 0.0, 0.72],
+          "mount_xyz_m": [0.20, 0.0, 0.78],
           "range_min_m": 0.25,
-          "range_max_m": 18.0,
+          "range_max_m": 20.0,
           "num_rays_telemetry": 90
         },
         "front_camera": {
+          "preferred_cad": "Intel_RealSense_D455",
           "prim_rel_path": "Sensors/FrontCamera",
-          "mount_xyz_m": [0.39, 0.0, 0.58],
+          "mount_xyz_m": [0.42, 0.0, 0.62],
           "pitch_deg": -22.0,
           "resolution": [1280, 720],
           "hfov_deg": 78.0
         },
         "floor_camera": {
           "prim_rel_path": "Sensors/FloorCamera",
-          "mount_xyz_m": [0.76, 0.0, 0.44],
-          "pitch_deg": -52.0,
+          "mount_xyz_m": [0.78, 0.0, 0.48],
+          "pitch_deg": -50.0,
           "resolution": [1280, 720],
           "hfov_deg": 74.0
         },
         "imu": {
-          "mount_xyz_m": [0.0, 0.0, 0.46]
+          "mount_xyz_m": [0.0, 0.0, 0.52]
         }
       },
       "sim2real_interface": {
@@ -93,59 +111,70 @@
         "front_image_topic": "/perception/camera/front/image_raw",
         "floor_image_topic": "/perception/camera/floor/image_raw",
         "imu_topic": "/perception/imu",
-        "detections_topic": "/perception/debris_detections"
+        "detections_topic": "/perception/detections",
+        "sensor_health_topic": "/perception/sensor_health"
       }
     },
-    "cleaning_attachment": {
-      "role": "clean_while_base_moves",
-      "color_accent": "violet_industrial_accent_and_slate",
-      "usd_prim": "/World/Robot/CleaningAttachment",
-      "body_shell_prim": "/World/Robot/CleaningAttachment/AttachmentShell",
-      "mount_type": "front_quick_hitch_L_frame",
-      "interlock_rule": "brushes_and_water_engage_only_when_drive_base_moving_and_enabled",
-      "dimensions_m": {
-        "hitch_arm_x_range_m": [0.36, 0.52],
-        "deck_x_range_m": [0.42, 0.80],
-        "tower_x_range_m": [0.56, 0.80],
-        "width": 0.66,
-        "tower_height_m": 0.78,
-        "deck_height_m": 0.14
+    "attachments": {
+      "snow_plow_auger": {
+        "display_name": "Снегоуборочный модуль (Отвал + Шнекоротор)",
+        "environment": "outdoor",
+        "role": "clear_snow_while_base_moves",
+        "color_accent": "violet_industrial_steel",
+        "blender_mesh": "assets/meshes/snow_plow_auger_shell.usdc",
+        "usd_prim": "/World/Robot/CleaningAttachment",
+        "mount_type": "front_quick_hitch_L_frame",
+        "interlock_rule": "auger_and_plow_active_only_when_drive_base_moving_and_enabled",
+        "supported_modes": ["idle", "snow_plow", "snow_blower", "turbo"],
+        "clearing_width_m": 0.76,
+        "coverage_cell_m": 0.60,
+        "overlap_ratio": 0.15,
+        "auger_rpm_normal": 180,
+        "auger_rpm_turbo": 260,
+        "chute_angle_range_deg": [-75.0, 75.0],
+        "throw_distance_m": 3.5,
+        "uses_hopper": false,
+        "sim2real_interface": {
+          "cmd_topic": "/attachment/snow/cmd",
+          "status_topic": "/attachment/snow/status",
+          "chute_topic": "/attachment/snow/chute_angle"
+        }
       },
-      "cleaning_deck": {
-        "sweep_width_m": 0.64,
+      "indoor_vacuum": {
+        "display_name": "Модуль пылесоса для кампуса (Щётки + Вакуум + Бункер)",
+        "environment": "indoor",
+        "role": "vacuum_while_base_moves",
+        "color_accent": "violet_industrial_polymer",
+        "blender_mesh": "assets/meshes/indoor_vacuum_shell.usdc",
+        "usd_prim": "/World/Robot/CleaningAttachment",
+        "mount_type": "front_quick_hitch_L_frame",
+        "interlock_rule": "brushes_and_vacuum_active_only_when_drive_base_moving_and_enabled",
+        "supported_modes": ["idle", "vacuum_eco", "vacuum_turbo"],
+        "clearing_width_m": 0.64,
         "coverage_cell_m": 0.50,
         "overlap_ratio": 0.15,
-        "side_brushes": {
-          "count": 2,
-          "radius_m": 0.16,
-          "mount_x_m": 0.68,
-          "mount_y_offset_m": 0.24,
-          "rpm_normal": 95,
-          "rpm_turbo": 145
-        },
-        "main_roller_width_m": 0.46,
-        "squeegee_width_m": 0.60,
-        "suction_capture_radius_m": 0.45
-      },
-      "sim2real_interface": {
-        "cmd_topic": "/attachment/cmd",
-        "status_topic": "/attachment/status",
-        "hopper_topic": "/attachment/hopper_level",
-        "water_topic": "/attachment/water_levels"
+        "side_brush_rpm_normal": 95,
+        "side_brush_rpm_turbo": 145,
+        "suction_capture_radius_m": 0.45,
+        "uses_hopper": true,
+        "hopper_capacity_liters": 35.0,
+        "sim2real_interface": {
+          "cmd_topic": "/attachment/vacuum/cmd",
+          "status_topic": "/attachment/vacuum/status",
+          "hopper_topic": "/attachment/vacuum/hopper_level"
+        }
       }
     }
   },
   "resources": {
-    "battery_capacity_wh": 1440.0,
+    "battery_capacity_wh": 1920.0,
     "battery_nominal_v": 48.0,
     "battery_return_pct": 20.0,
     "battery_resume_pct": 85.0,
     "hopper_capacity_liters": 35.0,
     "hopper_return_pct": 95.0,
-    "clean_water_capacity_liters": 28.0,
-    "clean_water_return_pct": 10.0,
-    "dirty_water_capacity_liters": 30.0,
-    "dirty_water_return_pct": 95.0
+    "blade_snow_load_return_pct": 95.0,
+    "sensor_occlusion_pause_pct": 45.0
   },
   "usd_prims": {
     "root": "/World/Robot",
@@ -154,8 +183,10 @@
     "cleaning_attachment": "/World/Robot/CleaningAttachment",
     "led_strip": "/World/Robot/PerceptionDeck/LedStatusBar",
     "beacon": "/World/Robot/PerceptionDeck/SafetyBeacon",
+    "snow_auger": "/World/Robot/CleaningAttachment/SnowAuger",
+    "snow_chute": "/World/Robot/CleaningAttachment/DischargeChute",
+    "snow_blade": "/World/Robot/CleaningAttachment/PlowBlade",
     "left_brush": "/World/Robot/CleaningAttachment/LeftSideBrush",
-    "right_brush": "/World/Robot/CleaningAttachment/RightSideBrush",
-    "squeegee": "/World/Robot/CleaningAttachment/RearSqueegee"
+    "right_brush": "/World/Robot/CleaningAttachment/RightSideBrush"
   }
 }

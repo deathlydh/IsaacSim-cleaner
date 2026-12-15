@@ -1,9 +1,10 @@
 {
   "site_id": "street_plaza",
-  "name": "Улица — Пешеходная площадь и аллея кампуса",
-  "environment": "outdoor",
-  "water_enabled": false,
-  "default_cleaning_mode": "dry",
+  "name": "Улица · Зима — Снегоуборка площади и аллеи кампуса",
+  "environment": "outdoor_winter",
+  "attachment_type": "snow_plow_auger",
+  "uses_hopper": false,
+  "default_cleaning_mode": "snow_blower",
   "bounds_m": {
     "x_min": -20.0,
     "x_max": 20.0,
@@ -14,15 +15,19 @@
     "ceiling_z": 18.0
   },
   "dock_station": {
-    "id": "DOCK_PLAZA",
-    "label": "Всепогодная станция CleanBot",
+    "id": "DOCK_WINTER",
+    "label": "Тёплая станция зарядки и оттайки датчиков",
     "x": -17.2,
     "y": -10.8,
     "yaw_deg": 0.0,
     "approach_x": -14.8,
     "approach_y": -10.8,
-    "capabilities": ["charge", "hopper_empty"]
+    "capabilities": ["charge", "deice_sensors", "auger_defrost"]
   },
+  "snow_dump_zones": [
+    {"id": "DUMP_SOUTH", "label": "Зона отвала снега (Юг)", "rect_m": [-8.0, -13.5, 8.0, -11.4]},
+    {"id": "DUMP_NORTH", "label": "Газон сброса снега (Север)", "rect_m": [-16.0, 12.0, 16.0, 13.6]}
+  ],
   "robot_spawn": {
     "x": -17.2,
     "y": -10.8,
@@ -32,8 +37,8 @@
     {
       "id": "E1",
       "code": "E1",
-      "name": "Входная группа",
-      "default_mode": "dry",
+      "name": "Входная группа кампуса",
+      "default_mode": "snow_plow",
       "priority": 1,
       "color": "#38bdf8",
       "rect_m": [-18.0, -8.0, -7.5, 3.0]
@@ -41,37 +46,37 @@
     {
       "id": "S1",
       "code": "S1",
-      "name": "Главная площадь",
-      "default_mode": "dry",
+      "name": "Главная площадь (сугробы)",
+      "default_mode": "snow_blower",
       "priority": 2,
-      "color": "#10b981",
-      "rect_m": [-7.0, -11.0, 7.5, 3.5]
+      "color": "#818cf8",
+      "rect_m": [-7.0, -10.8, 7.5, 3.5]
     },
     {
       "id": "G1",
       "code": "G1",
-      "name": "Сквер со скамейками",
+      "name": "Сквер со скамейками (мокрый снег)",
       "default_mode": "turbo",
       "priority": 3,
       "color": "#f59e0b",
-      "rect_m": [8.0, -11.0, 17.5, 3.5]
+      "rect_m": [8.0, -10.8, 17.5, 3.5]
     },
     {
       "id": "P1",
       "code": "P1",
-      "name": "Центральная аллея",
-      "default_mode": "dry",
+      "name": "Центральная пешеходная аллея",
+      "default_mode": "snow_blower",
       "priority": 4,
       "color": "#a78bfa",
-      "rect_m": [-17.5, 4.5, 17.5, 11.5]
+      "rect_m": [-17.5, 4.5, 17.5, 11.4]
     }
   ],
   "static_obstacles": [
     {"id": "lamp_1", "kind": "street_lamp", "label": "Фонарь 1", "x": -11.0, "y": 3.8, "w": 0.6, "h": 0.6},
     {"id": "lamp_2", "kind": "street_lamp", "label": "Фонарь 2", "x": 0.0, "y": 3.8, "w": 0.6, "h": 0.6},
     {"id": "lamp_3", "kind": "street_lamp", "label": "Фонарь 3", "x": 11.0, "y": 3.8, "w": 0.6, "h": 0.6},
-    {"id": "tree_1", "kind": "tree_planter", "label": "Клумба-дерево 1", "x": -4.0, "y": -4.5, "w": 2.2, "h": 2.2},
-    {"id": "tree_2", "kind": "tree_planter", "label": "Клумба-дерево 2", "x": 12.5, "y": -4.5, "w": 2.2, "h": 2.2},
+    {"id": "tree_1", "kind": "tree_planter", "label": "Заснеженная клумба 1", "x": -4.0, "y": -4.5, "w": 2.2, "h": 2.2},
+    {"id": "tree_2", "kind": "tree_planter", "label": "Заснеженная клумба 2", "x": 12.5, "y": -4.5, "w": 2.2, "h": 2.2},
     {"id": "bench_s1", "kind": "bench", "label": "Уличная скамейка 1", "x": 2.0, "y": -9.0, "w": 2.6, "h": 0.9},
     {"id": "bench_s2", "kind": "bench", "label": "Уличная скамейка 2", "x": 12.5, "y": -9.0, "w": 2.6, "h": 0.9},
     {"id": "bench_s3", "kind": "bench", "label": "Скамейка аллеи", "x": -5.0, "y": 11.8, "w": 2.6, "h": 0.9},
@@ -81,20 +86,20 @@
   "pedestrian_patrol": {
     "actor_id": "Pedestrian01",
     "waypoints": [[-8.0, 8.0], [8.0, 8.0], [8.0, -1.0], [-8.0, -1.0]],
-    "speed_mps": 1.1,
+    "speed_mps": 1.05,
     "hold_s": 2.5
   },
-  "default_debris": [
-    {"id": "s_deb_01", "zone_id": "E1", "kind": "leaves", "label": "Скопление листьев у входа", "x": -13.0, "y": -4.5, "radius_m": 0.55},
-    {"id": "s_deb_02", "zone_id": "E1", "kind": "dry_trash", "label": "Кофейный стаканчик", "x": -10.0, "y": -0.5, "radius_m": 0.22},
-    {"id": "s_deb_03", "zone_id": "S1", "kind": "leaves", "label": "Листва у клумбы", "x": -1.5, "y": -6.0, "radius_m": 0.60},
-    {"id": "s_deb_04", "zone_id": "S1", "kind": "dry_trash", "label": "Пластиковая бутылка", "x": 3.2, "y": -2.5, "radius_m": 0.24},
-    {"id": "s_deb_05", "zone_id": "S1", "kind": "leaves", "label": "Наметённый песок и листья", "x": 4.8, "y": 1.0, "radius_m": 0.55},
-    {"id": "s_deb_06", "zone_id": "G1", "kind": "leaves", "label": "Осенняя листва в сквере", "x": 10.2, "y": -6.8, "radius_m": 0.65},
-    {"id": "s_deb_07", "zone_id": "G1", "kind": "dry_trash", "label": "Бумажный пакет", "x": 15.0, "y": -2.0, "radius_m": 0.28},
-    {"id": "s_deb_08", "zone_id": "G1", "kind": "large_obstacle", "label": "Дорожный конус", "x": 11.2, "y": 1.2, "radius_m": 0.35},
-    {"id": "s_deb_09", "zone_id": "P1", "kind": "leaves", "label": "Листья на аллее", "x": -9.5, "y": 7.8, "radius_m": 0.55},
-    {"id": "s_deb_10", "zone_id": "P1", "kind": "dry_trash", "label": "Алюминиевая банка", "x": 5.5, "y": 8.4, "radius_m": 0.20},
-    {"id": "s_deb_11", "zone_id": "P1", "kind": "leaves", "label": "Листва у выхода с аллеи", "x": 13.8, "y": 7.0, "radius_m": 0.58}
+  "default_targets": [
+    {"id": "snow_01", "zone_id": "E1", "kind": "dry_snow", "label": "Свежий сухой снег у входа", "x": -13.0, "y": -4.5, "radius_m": 1.10, "depth_cm": 9.0},
+    {"id": "snow_02", "zone_id": "E1", "kind": "wet_snow", "label": "Утоптанный мокрый снег", "x": -10.0, "y": -0.5, "radius_m": 0.95, "depth_cm": 12.0},
+    {"id": "snow_03", "zone_id": "S1", "kind": "dry_snow", "label": "Перемёт у клумбы", "x": -1.5, "y": -6.0, "radius_m": 1.35, "depth_cm": 14.0},
+    {"id": "snow_04", "zone_id": "S1", "kind": "ice_patch", "label": "Участок наледи", "x": 3.2, "y": -2.5, "radius_m": 0.85, "depth_cm": 2.0},
+    {"id": "snow_05", "zone_id": "S1", "kind": "dry_snow", "label": "Снежный нанос на площади", "x": 4.8, "y": 1.0, "radius_m": 1.20, "depth_cm": 11.0},
+    {"id": "snow_06", "zone_id": "G1", "kind": "wet_snow", "label": "Тяжёлый мокрый сугроб в сквере", "x": 10.2, "y": -6.8, "radius_m": 1.30, "depth_cm": 16.0},
+    {"id": "snow_07", "zone_id": "G1", "kind": "wet_snow", "label": "Снежная каша у скамеек", "x": 15.0, "y": -2.0, "radius_m": 1.00, "depth_cm": 10.0},
+    {"id": "snow_08", "zone_id": "G1", "kind": "large_obstacle", "label": "Дорожный конус в снегу", "x": 11.2, "y": 1.2, "radius_m": 0.40, "depth_cm": 0.0},
+    {"id": "snow_09", "zone_id": "P1", "kind": "dry_snow", "label": "Сугроб на аллее (запад)", "x": -9.5, "y": 7.8, "radius_m": 1.40, "depth_cm": 13.0},
+    {"id": "snow_10", "zone_id": "P1", "kind": "ice_patch", "label": "Гололёд на аллее", "x": 5.5, "y": 8.4, "radius_m": 0.90, "depth_cm": 2.5},
+    {"id": "snow_11", "zone_id": "P1", "kind": "wet_snow", "label": "Мокрый снег у выхода с аллеи", "x": 13.8, "y": 7.0, "radius_m": 1.25, "depth_cm": 14.0}
   ]
 }

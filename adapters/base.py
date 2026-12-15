@@ -1,9 +1,12 @@
 """Shared CleanerHAL protocol for Sim-to-Real parity across Mock, Isaac Sim, and Real CleanBot S1.
 
-Implements the 3-module hardware architecture (docs/concept_sketch.jpg):
-  1. DriveBase (black wheeled chassis)        -> locomotion only (cmd_vel, odom, battery, E-STOP)
-  2. PerceptionDeck (top red sensor/ECU rack) -> analyzes environment while base moves (LiDAR, cameras, CV)
-  3. CleaningAttachment (front violet L-unit) -> cleans ONLY when base is moving + enabled (interlock)
+Implements the 3-module swappable hardware architecture (docs/concept_sketch.jpg):
+  1. DriveBase (black 4WD rover chassis)        -> locomotion only (cmd_vel, odom, battery, E-STOP)
+  2. PerceptionDeck (top red sensor/ECU rack)   -> analyzes environment while base moves + monitors
+                                                   wet-snow sensor occlusion & optical heater
+  3. CleaningAttachment (front violet L-unit)   -> quick-swap front implement with strict motion interlock:
+       - snow_plow_auger (priority #1, street winter): plow blade / rotary auger + discharge chute (NO vacuum)
+       - indoor_vacuum   (module #2, campus indoor):   side brushes + dry vacuum + debris hopper
 """
 from __future__ import annotations
 
@@ -15,11 +18,18 @@ from typing import Any
 import numpy as np
 
 
+class AttachmentType(str, Enum):
+    SNOW_PLOW_AUGER = "snow_plow_auger"  # Priority #1: Outdoor winter snow plow + rotary auger blower
+    INDOOR_VACUUM = "indoor_vacuum"      # Module #2: Indoor campus brushes + vacuum + hopper
+
+
 class CleaningMode(str, Enum):
-    IDLE = "idle"          # brushes off, squeegee up (transit / docked)
-    DRY = "dry"            # side brushes + roller + vacuum (street & campus dry)
-    WET = "wet"            # dry + water spray + squeegee down (campus scrubbing)
-    TURBO = "turbo"        # high brush RPM + slow pass for spot-cleaning spills/heavy debris
+    IDLE = "idle"                  # attachment disengaged (transit / docked)
+    SNOW_PLOW = "snow_plow"        # blade down, pushes snow to edge / dump zone
+    SNOW_BLOWER = "snow_blower"    # rotary auger spinning, throws snow via discharge chute
+    VACUUM_ECO = "vacuum_eco"      # indoor campus dry sweeping + vacuum
+    VACUUM_TURBO = "vacuum_turbo"  # indoor campus heavy debris turbo pass
+    TURBO = "turbo"                # high-power snow blower or vacuum pass for heavy buildup
 
 
 @dataclass
@@ -40,13 +50,19 @@ class RobotPose:
 class ResourceState:
     battery_pct: float = 96.0
     voltage_v: float = 51.2
-    remaining_min: float = 78.0
+    remaining_min: float = 82.0
     charging: bool = False
-    hopper_fill_pct: float = 8.0
-    hopper_collected_kg: float = 0.6
-    clean_water_pct: float = 94.0
-    dirty_water_pct: float = 4.0
-    water_enabled: bool = True
+    # Outdoor snow metrics (snow_plow_auger)
+    snow_cleared_m3: float = 0.0
+    snow_pushed_kg: float = 0.0
+    blade_snow_load_pct: float = 0.0
+    # Sensor winter health (wet snow sticking to camera/LiDAR)
+    sensor_occlusion_pct: float = 0.0
+    sensor_heater_active: bool = False
+    # Indoor vacuum metrics (indoor_vacuum)
+    hopper_fill_pct: float = 0.0
+    hopper_collected_kg: float = 0.0
+    uses_hopper: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,11 +70,14 @@ class ResourceState:
             "voltage_v": round(self.voltage_v, 2),
             "remaining_min": round(self.remaining_min, 1),
             "charging": bool(self.charging),
+            "snow_cleared_m3": round(self.snow_cleared_m3, 3),
+            "snow_pushed_kg": round(self.snow_pushed_kg, 2),
+            "blade_snow_load_pct": round(self.blade_snow_load_pct, 2),
+            "sensor_occlusion_pct": round(self.sensor_occlusion_pct, 2),
+            "sensor_heater_active": bool(self.sensor_heater_active),
             "hopper_fill_pct": round(self.hopper_fill_pct, 2),
             "hopper_collected_kg": round(self.hopper_collected_kg, 3),
-            "clean_water_pct": round(self.clean_water_pct, 2),
-            "dirty_water_pct": round(self.dirty_water_pct, 2),
-            "water_enabled": bool(self.water_enabled),
+            "uses_hopper": bool(self.uses_hopper),
         }
 
 
@@ -66,23 +85,27 @@ class ResourceState:
 class ModuleStatus:
     """Explicit Sim-to-Real status of the 3 decoupled hardware modules."""
 
-    drive_base_moving: bool = False        # Black module: wheels moving (|vx| > 0.03 or |wz| > 0.05)
+    drive_base_moving: bool = False        # Black module: 4WD wheels moving (|vx| > 0.03 or |wz| > 0.05)
     drive_base_ok: bool = True
-    perception_analyzing: bool = False     # Red module: active analysis gated on drive_base_moving / scan
+    perception_analyzing: bool = False     # Red module: active analysis gated on motion / scan
     perception_ok: bool = True
-    attachment_coupled: bool = True        # Violet module: front hitch locked
-    attachment_interlock_ok: bool = False  # True only when drive_base_moving and mode != idle and not estop
-    attachment_cleaning: bool = False      # Physical brushes/suction actually spinning
+    perception_snow_fouled: bool = False   # True when wet snow sticks to camera/LiDAR (>45%)
+    attachment_type: str = AttachmentType.SNOW_PLOW_AUGER.value
+    attachment_coupled: bool = True        # Violet module: front quick-hitch locked
+    attachment_interlock_ok: bool = False  # True only when drive_base_moving & mode != idle & not estop
+    attachment_active: bool = False        # Auger/plow or vacuum/brushes physically running
 
-    def to_dict(self) -> dict[str, bool]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "drive_base_moving": bool(self.drive_base_moving),
             "drive_base_ok": bool(self.drive_base_ok),
             "perception_analyzing": bool(self.perception_analyzing),
             "perception_ok": bool(self.perception_ok),
+            "perception_snow_fouled": bool(self.perception_snow_fouled),
+            "attachment_type": str(self.attachment_type),
             "attachment_coupled": bool(self.attachment_coupled),
             "attachment_interlock_ok": bool(self.attachment_interlock_ok),
-            "attachment_cleaning": bool(self.attachment_cleaning),
+            "attachment_active": bool(self.attachment_active),
         }
 
 
@@ -91,7 +114,8 @@ class CleanerTelemetry:
     pose: RobotPose
     resources: ResourceState = field(default_factory=ResourceState)
     modules: ModuleStatus = field(default_factory=ModuleStatus)
-    site_id: str = "campus_hall"
+    site_id: str = "street_plaza"
+    attachment_type: str = AttachmentType.SNOW_PLOW_AUGER.value
     vx: float = 0.0
     vy: float = 0.0
     wz: float = 0.0
@@ -100,12 +124,14 @@ class CleanerTelemetry:
     localization_cov: float = 0.02
     docked: bool = True
     servicing: bool = False
-    service_stage: str | None = None  # None|docking|emptying_hopper|refilling_water|charging
-    dock_xy: tuple[float, float] = (-13.8, -9.6)
+    service_stage: str | None = None  # None|docking|deicing_sensors|emptying_hopper|charging
+    dock_xy: tuple[float, float] = (-17.2, -10.8)
     cleaning_mode: str = CleaningMode.IDLE.value
+    auger_active: bool = False
+    plow_down: bool = False
+    chute_angle_deg: float = 45.0
     brushes_active: bool = False
-    squeegee_down: bool = False
-    led_color: str = "blue"  # green|cyan|blue|amber|red
+    led_color: str = "blue"  # green|cyan|violet|blue|amber|red
     estop_active: bool = False
     obstacle_detected: bool = False
     obstacle_distance_m: float | None = None
@@ -123,11 +149,11 @@ class CleanerTelemetry:
 
 @dataclass
 class NavigationResult:
-    status: str  # reached|blocked_rerouted|unreachable|paused|cancelled|estop|localization_lost|resource_low|failed
+    status: str  # reached|blocked_rerouted|unreachable|paused|cancelled|estop|sensor_fouled|localization_lost|resource_low|failed
     final_pose: RobotPose
     duration_s: float = 0.0
     rerouted: bool = False
-    collected_debris_ids: list[str] = field(default_factory=list)
+    cleared_target_ids: list[str] = field(default_factory=list)
     error_code: str | None = None
     error_message: str | None = None
 
@@ -137,8 +163,7 @@ class ServiceActionResult:
     ok: bool
     battery_pct: float
     hopper_fill_pct: float
-    clean_water_pct: float
-    dirty_water_pct: float
+    sensor_occlusion_pct: float
     duration_s: float = 0.0
     message: str = ""
 
@@ -151,10 +176,11 @@ class CapturedFrame:
     timestamp_utc: str
     source: str  # mock_sim|isaac|real_cleanbot
     camera_role: str = "front"  # front|floor
-    site_id: str = "campus_hall"
+    site_id: str = "street_plaza"
     lighting: str = "day"  # day|dusk|night
     pose: RobotPose | None = None
     zone_id: str | None = None
+    sensor_occlusion_pct: float = 0.0
 
 
 class CleanerHAL(ABC):
@@ -168,19 +194,27 @@ class CleanerHAL(ABC):
 
     @abstractmethod
     def disconnect(self) -> None:
-        """Gracefully stop motion, disengage brushes, and release backend resources."""
+        """Gracefully stop motion, disengage front attachment, and release backend resources."""
 
     @abstractmethod
     def set_site(self, site_id: str) -> bool:
-        """Switch active site preset ('campus_hall' or 'street_plaza')."""
+        """Switch active site preset ('street_plaza' winter snow or 'campus_hall' indoor vacuum)."""
+
+    @abstractmethod
+    def set_attachment(self, attachment_type: AttachmentType | str) -> bool:
+        """Swap front violet quick-hitch module ('snow_plow_auger' or 'indoor_vacuum')."""
 
     @abstractmethod
     def get_telemetry(self) -> CleanerTelemetry:
-        """Return latest snapshot of robot pose, 3-module states, resources, safety, and LiDAR."""
+        """Return latest snapshot of pose, 3-module states, resources, safety, and LiDAR."""
 
     @abstractmethod
-    def set_cleaning_mode(self, mode: CleaningMode | str) -> bool:
-        """Request cleaning mode on CleaningAttachment (actual brushes respect motion interlock)."""
+    def set_cleaning_mode(self, mode: CleaningMode | str, chute_angle_deg: float | None = None) -> bool:
+        """Request mode on active front CleaningAttachment (actual engagement honors motion interlock)."""
+
+    @abstractmethod
+    def activate_sensor_heater(self, enabled: bool = True) -> bool:
+        """Engage/disengage PerceptionDeck optical heater/wiper to clear stuck wet snow."""
 
     @abstractmethod
     def navigate_to(
@@ -193,11 +227,11 @@ class CleanerHAL(ABC):
         timeout_s: float = 60.0,
         cancel_check: Any = None,
     ) -> NavigationResult:
-        """Drive base to target pose; honor motion interlocks, safety supervisor, stop, and resource rules."""
+        """Drive base to target pose; honor motion interlocks, snow occlusion, safety supervisor, and resource rules."""
 
     @abstractmethod
     def stop(self) -> None:
-        """Normal soft stop (zero velocity, attachment brushes auto-disengage via interlock)."""
+        """Normal soft stop (zero velocity, front attachment auto-disengages via motion interlock)."""
 
     @abstractmethod
     def safe_stop(self) -> None:
@@ -225,10 +259,10 @@ class CleanerHAL(ABC):
         self,
         target_battery_pct: float = 85.0,
         empty_hopper: bool = True,
-        refill_water: bool = True,
+        deice_sensors: bool = True,
         cancel_check: Any = None,
     ) -> ServiceActionResult:
-        """Dock at service station and execute hopper dump, water exchange, and charging."""
+        """Dock at station for charging, sensor de-icing/cleaning, and (in indoor mode) hopper dump."""
 
     def inject_fault(self, fault_type: str, params: dict[str, Any] | None = None) -> None:
         """Optional simulation-only fault/scenario injection hook (no-op on real hardware)."""
