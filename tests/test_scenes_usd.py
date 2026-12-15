@@ -103,6 +103,24 @@ class TestPbrTexturesAndPreviews(unittest.TestCase):
                 arr = np.asarray(im.convert("RGB"), dtype=np.float32)
                 self.assertGreater(float(arr.std()), 20.0, f"Preview PNG appears blank/flat: {p}")
 
+    def test_scene_overview_renders_exist_and_valid_high_res(self) -> None:
+        renderer_py = ROOT / "tools" / "blender" / "render_scene_previews.py"
+        self.assertTrue(renderer_py.is_file(), f"Missing Blender scene renderer: {renderer_py}")
+        ast.parse(renderer_py.read_text(encoding="utf-8"))
+
+        for fname in ("street_plaza_overview.png", "campus_hall_overview.png"):
+            p = ROOT / "reports" / "scene_preview" / fname
+            self.assertTrue(p.is_file(), f"Missing 3D scene overview preview: {p}")
+            self.assertGreater(p.stat().st_size, 100_000, f"Scene overview PNG unexpectedly small: {p}")
+            with Image.open(p) as im:
+                self.assertEqual(im.format, "PNG")
+                self.assertGreaterEqual(im.width, 1920)
+                self.assertGreaterEqual(im.height, 1200)
+                arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+                self.assertGreater(float(arr.std()), 25.0, f"Scene overview PNG appears blank/flat: {p}")
+                self.assertGreater(float(arr.mean()), 25.0, f"Scene overview PNG appears pitch black: {p}")
+                self.assertLess(float(arr.mean()), 235.0, f"Scene overview PNG appears blown out white: {p}")
+
 
 class TestCleanBotS1Usd(unittest.TestCase):
     def test_cleanbot_prims_physics_sensors_and_variants(self) -> None:

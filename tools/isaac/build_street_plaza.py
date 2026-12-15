@@ -39,7 +39,14 @@ SITE_JSON_PATH = ROOT / "sites" / "street_plaza" / "site.json"
 DEFAULT_OUTPUT_USD = ROOT / "scenes" / "street_plaza.usda"
 
 
-def _add_review_camera(stage: Any, name: str, eye: tuple[float, float, float], target: tuple[float, float, float], focal: float = 20.0, ortho_span: float | None = None) -> None:
+def _add_review_camera(
+    stage: Any,
+    name: str,
+    eye: tuple[float, float, float],
+    target: tuple[float, float, float],
+    focal: float = 20.0,
+    ortho_span: float | None = None,
+) -> None:
     Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
     cam = UsdGeom.Camera.Define(stage, f"/World/Review/{name}")
     up = Gf.Vec3d(0.0, 1.0, 0.0) if ortho_span else Gf.Vec3d(0.0, 0.0, 1.0)
@@ -52,6 +59,281 @@ def _add_review_camera(stage: Any, name: str, eye: tuple[float, float, float], t
         cam.CreateVerticalApertureAttr(float(ortho_span) * 10.0 / 1.42)
     else:
         cam.CreateFocalLengthAttr(float(focal))
+
+
+def _tapered_cylinder_mesh(
+    stage: Any,
+    prim_path: str,
+    center: tuple[float, float, float],
+    r_bottom: float,
+    r_top: float,
+    height: float,
+    material: Any,
+    *,
+    segments: int = 16,
+    jagged: float = 0.0,
+    seed: int = 1,
+    yaw_deg: float = 0.0,
+    tile_m: float = 1.0,
+) -> Any:
+    """Author a UV-mapped tapered cylinder/cone mesh (optionally organic/jagged for winter boughs)."""
+    Gf, Sdf, _Usd, UsdGeom, _UsdLux, _UsdPhysics, UsdShade, *_ = import_pxr()
+    cx, cy, cz = (float(center[0]), float(center[1]), float(center[2]))
+    rb, rt, h = float(r_bottom), float(r_top), float(height)
+    z0, z1 = cz - h * 0.5, cz + h * 0.5
+    yaw_r = math.radians(float(yaw_deg))
+    tm = max(0.05, float(tile_m))
+
+    pts: list[Any] = []
+    uvs: list[Any] = []
+    counts: list[int] = []
+    indices: list[int] = []
+
+    bot_ring: list[int] = []
+    top_ring: list[int] = []
+    for i in range(segments):
+        th = yaw_r + i * math.tau / segments
+        mod = 1.0 + jagged * (
+            0.60 * math.sin(th * 5.0 + seed * 1.7)
+            + 0.40 * math.cos(th * 3.0 - seed * 0.9)
+        )
+        rbi = max(0.005, rb * mod)
+        rti = max(0.005, rt * (1.0 + jagged * 0.35 * math.sin(th * 4.0 + seed)))
+        u = (i / float(segments)) * (math.tau * max(rb, rt) / tm)
+        bot_ring.append(len(pts))
+        pts.append(Gf.Vec3f(cx + math.cos(th) * rbi, cy + math.sin(th) * rbi, z0))
+        uvs.append(Gf.Vec2f(u, 0.0))
+        top_ring.append(len(pts))
+        pts.append(Gf.Vec3f(cx + math.cos(th) * rti, cy + math.sin(th) * rti, z1))
+        uvs.append(Gf.Vec2f(u, h / tm))
+
+    for i in range(segments):
+        i2 = (i + 1) % segments
+        counts.append(4)
+        indices.extend([bot_ring[i], bot_ring[i2], top_ring[i2], top_ring[i]])
+
+    # Top and bottom caps
+    c_top = len(pts)
+    pts.append(Gf.Vec3f(cx, cy, z1 + (0.04 * h if rt < 0.08 else 0.0)))
+    uvs.append(Gf.Vec2f(0.5, 0.5))
+    c_bot = len(pts)
+    pts.append(Gf.Vec3f(cx, cy, z0))
+    uvs.append(Gf.Vec2f(0.5, 0.5))
+    for i in range(segments):
+        i2 = (i + 1) % segments
+        counts.append(3)
+        indices.extend([c_top, top_ring[i], top_ring[i2]])
+        counts.append(3)
+        indices.extend([c_bot, bot_ring[i2], bot_ring[i]])
+
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreatePointsAttr(pts)
+    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr("none")
+    mesh.CreateExtentAttr(UsdGeom.PointBased.ComputeExtent(pts))
+    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    pv.Set(uvs)
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    return mesh
+
+
+def _sculpted_snow_pillow(
+    stage: Any,
+    prim_path: str,
+    center: tuple[float, float, float],
+    rx: float,
+    ry: float,
+    height: float,
+    material: Any,
+    *,
+    rings: int = 6,
+    segments: int = 20,
+    seed: int = 3,
+    yaw_deg: float = 0.0,
+) -> Any:
+    """Author a soft multi-ring organic wind-drifted snow mound or curb bank."""
+    Gf, Sdf, _Usd, UsdGeom, _UsdLux, _UsdPhysics, UsdShade, *_ = import_pxr()
+    cx, cy, cz = (float(center[0]), float(center[1]), float(center[2]))
+    rx_f, ry_f, h_f = float(rx), float(ry), float(height)
+    yaw_r = math.radians(float(yaw_deg))
+    cyaw, syaw = math.cos(yaw_r), math.sin(yaw_r)
+
+    def _to_world(lx: float, ly: float, lz: float) -> Any:
+        wx = cx + lx * cyaw - ly * syaw
+        wy = cy + lx * syaw + ly * cyaw
+        return Gf.Vec3f(wx, wy, cz + lz)
+
+    pts = [_to_world(0.0, 0.0, h_f)]
+    uvs = [Gf.Vec2f(0.5, 0.5)]
+    ring_idx: list[list[int]] = []
+
+    for ri in range(1, rings + 1):
+        u = ri / float(rings)
+        row: list[int] = []
+        for si in range(segments):
+            th = si * math.tau / segments
+            lobe = 1.0 + 0.14 * math.sin(th * 2.0 + seed * 1.1) + 0.09 * math.cos(th * 3.0 - seed * 0.7)
+            lx = math.cos(th) * rx_f * u * lobe
+            ly = math.sin(th) * ry_f * u * lobe
+            bell = math.cos(u * math.pi * 0.5) ** 1.25
+            ripple = 0.10 * h_f * math.sin(th * 2.0 + u * 3.8 + seed) * (1.0 - u)
+            lz = max(0.0, h_f * bell + ripple) if ri < rings else 0.0
+            row.append(len(pts))
+            pts.append(_to_world(lx, ly, lz))
+            uvs.append(Gf.Vec2f(0.5 + lx * 0.45, 0.5 + ly * 0.45))
+        ring_idx.append(row)
+
+    counts: list[int] = []
+    indices: list[int] = []
+    for si in range(segments):
+        s2 = (si + 1) % segments
+        counts.append(3)
+        indices.extend([0, ring_idx[0][si], ring_idx[0][s2]])
+    for ri in range(rings - 1):
+        a, b = ring_idx[ri], ring_idx[ri + 1]
+        for si in range(segments):
+            s2 = (si + 1) % segments
+            counts.append(4)
+            indices.extend([a[si], b[si], b[s2], a[s2]])
+
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreatePointsAttr(pts)
+    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr("none")
+    mesh.CreateExtentAttr(UsdGeom.PointBased.ComputeExtent(pts))
+    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    pv.Set(uvs)
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    return mesh
+
+
+def _author_winter_spruce(
+    stage: Any,
+    parent_path: str,
+    base_xyz: tuple[float, float, float],
+    scale: float,
+    mats: dict[str, Any],
+    seed: int = 1,
+) -> None:
+    """Author a realistic organic snow-flocked winter evergreen spruce tree."""
+    _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
+    UsdGeom.Xform.Define(stage, parent_path)
+    bx, by, bz = (float(base_xyz[0]), float(base_xyz[1]), float(base_xyz[2]))
+    s = float(scale)
+
+    # Tapered bark trunk
+    _tapered_cylinder_mesh(
+        stage,
+        f"{parent_path}/Trunk",
+        (bx, by, bz + 0.72 * s),
+        0.13 * s,
+        0.05 * s,
+        1.44 * s,
+        mats["bark_wood"],
+        segments=10,
+        seed=seed,
+    )
+    # 5 irregular rotated pine bough tiers with wind-drifted snow caps on top
+    tiers = (
+        (0.95, 0.98, 0.18, 0.90),
+        (1.52, 0.80, 0.14, 0.82),
+        (2.04, 0.62, 0.10, 0.72),
+        (2.50, 0.44, 0.06, 0.62),
+        (2.90, 0.26, 0.02, 0.48),
+    )
+    for ti, (tz, rb, rt, th) in enumerate(tiers):
+        yaw = (seed * 37 + ti * 29) % 360
+        _tapered_cylinder_mesh(
+            stage,
+            f"{parent_path}/Bough_{ti}",
+            (bx, by, bz + tz * s),
+            rb * s,
+            rt * s,
+            th * s,
+            mats["pine_needles"] if ti % 2 == 0 else mats["pine_needles_dark"],
+            segments=12,
+            jagged=0.18,
+            seed=seed * 13 + ti,
+            yaw_deg=yaw,
+        )
+        # Flocked snow mantle sitting slightly higher on each bough tier
+        _tapered_cylinder_mesh(
+            stage,
+            f"{parent_path}/SnowCap_{ti}",
+            (bx, by, bz + (tz + 0.09) * s),
+            rb * 0.84 * s,
+            max(0.015, rt * 0.78 * s),
+            th * 0.56 * s,
+            mats["dry_snow"],
+            segments=12,
+            jagged=0.15,
+            seed=seed * 13 + ti + 5,
+            yaw_deg=yaw + 11.0,
+            tile_m=1.4,
+        )
+
+
+def _author_winter_shrub_cluster(
+    stage: Any,
+    parent_path: str,
+    center_xyz: tuple[float, float, float],
+    width_x: float,
+    mats: dict[str, Any],
+    seed: int = 1,
+) -> None:
+    """Author snow-dusted evergreen foundation bushes (inspired by docs/concept_render_proto.jpg)."""
+    _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
+    UsdGeom.Xform.Define(stage, parent_path)
+    cx, cy, cz = center_xyz
+    n_bushes = max(2, int(round(width_x / 0.85)))
+    for i in range(n_bushes):
+        u = (i / max(1, n_bushes - 1) - 0.5) if n_bushes > 1 else 0.0
+        px = cx + u * (width_x - 0.55)
+        py = cy + 0.12 * math.sin(i * 1.9 + seed)
+        rad = 0.42 + 0.10 * ((i + seed) % 3)
+        h = 0.58 + 0.12 * ((i * 2 + seed) % 3)
+        _sculpted_snow_pillow(
+            stage,
+            f"{parent_path}/Foliage_{i}",
+            (px, py, cz),
+            rad,
+            rad * 0.85,
+            h,
+            mats["pine_needles_dark"] if i % 2 == 0 else mats["pine_needles"],
+            rings=4,
+            segments=12,
+            seed=seed * 7 + i,
+            yaw_deg=(i * 41) % 360,
+        )
+        _sculpted_snow_pillow(
+            stage,
+            f"{parent_path}/BushSnow_{i}",
+            (px, py, cz + h * 0.54),
+            rad * 0.76,
+            rad * 0.65,
+            h * 0.48,
+            mats["dry_snow"],
+            rings=4,
+            segments=12,
+            seed=seed * 11 + i,
+            yaw_deg=(i * 53 + 17) % 360,
+        )
+
+
+def _author_bollard(
+    stage: Any,
+    prim_path: str,
+    xy: tuple[float, float],
+    mats: dict[str, Any],
+) -> None:
+    _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
+    UsdGeom.Xform.Define(stage, prim_path)
+    x, y = xy
+    _tapered_cylinder_mesh(stage, f"{prim_path}/Post", (x, y, 0.36), 0.065, 0.060, 0.72, mats["dark_graphite"], segments=12)
+    _tapered_cylinder_mesh(stage, f"{prim_path}/Reflector", (x, y, 0.58), 0.067, 0.067, 0.10, mats["safety_stripes"], segments=12, tile_m=0.35)
+    _tapered_cylinder_mesh(stage, f"{prim_path}/Cap", (x, y, 0.74), 0.062, 0.048, 0.05, mats["brushed_aluminum"], segments=12)
 
 
 def build_street_plaza_stage(
@@ -86,7 +368,18 @@ def build_street_plaza_stage(
     # ------------------------------------------------------------------
     stage.DefinePrim("/World/Materials", "Scope")
     mats: dict[str, Any] = {}
-    for key in ("wet_cobblestone", "tactile_paving", "dry_snow", "wet_snow", "ice_patch", "campus_brick", "brushed_aluminum", "dark_graphite", "safety_stripes"):
+    for key in (
+        "wet_cobblestone",
+        "tactile_paving",
+        "dry_snow",
+        "wet_snow",
+        "ice_patch",
+        "campus_brick",
+        "brushed_aluminum",
+        "dark_graphite",
+        "safety_stripes",
+        "wood_slats",
+    ):
         slots = pbr[key]
         mats[key] = define_pbr_material(
             stage,
@@ -97,18 +390,56 @@ def build_street_plaza_stage(
             metallic_path=slots.get("metallic"),
             wrap="repeat",
         )
-    mats["granite_curb"] = define_pbr_material(stage, "/World/Materials/granite_curb", diffuse_color=(0.34, 0.36, 0.39), roughness=0.72)
-    mats["window_glass"] = define_pbr_material(stage, "/World/Materials/window_glass", diffuse_color=(0.08, 0.13, 0.20), metallic=0.15, roughness=0.08)
-    mats["zone_line"] = define_pbr_material(stage, "/World/Materials/zone_line", diffuse_color=(0.24, 0.68, 0.92), roughness=0.55)
+    mats["granite_curb"] = define_pbr_material(stage, "/World/Materials/granite_curb", diffuse_color=(0.38, 0.40, 0.43), roughness=0.72)
+    mats["concrete_trim"] = define_pbr_material(stage, "/World/Materials/concrete_trim", diffuse_color=(0.68, 0.69, 0.67), roughness=0.76)
+    mats["sidewalk_stone"] = define_pbr_material(stage, "/World/Materials/sidewalk_stone", diffuse_color=(0.48, 0.50, 0.54), roughness=0.70)
+    mats["window_glass"] = define_pbr_material(stage, "/World/Materials/window_glass", diffuse_color=(0.14, 0.22, 0.32), metallic=0.18, roughness=0.06, opacity=0.52)
+    mats["warm_lab_interior"] = define_pbr_material(
+        stage,
+        "/World/Materials/warm_lab_interior",
+        diffuse_color=(0.94, 0.82, 0.62),
+        roughness=0.65,
+        emissive_color=(0.95, 0.78, 0.52),
+    )
+    mats["cool_lab_interior"] = define_pbr_material(
+        stage,
+        "/World/Materials/cool_lab_interior",
+        diffuse_color=(0.74, 0.84, 0.92),
+        roughness=0.65,
+        emissive_color=(0.38, 0.50, 0.64),
+    )
+    mats["lamp_glow"] = define_pbr_material(
+        stage,
+        "/World/Materials/lamp_glow",
+        diffuse_color=(1.0, 0.92, 0.72),
+        roughness=0.14,
+        emissive_color=(3.2, 2.4, 1.3),
+    )
+    mats["pine_needles"] = define_pbr_material(stage, "/World/Materials/pine_needles", diffuse_color=(0.08, 0.22, 0.10), roughness=0.82)
+    mats["pine_needles_dark"] = define_pbr_material(stage, "/World/Materials/pine_needles_dark", diffuse_color=(0.05, 0.16, 0.08), roughness=0.86)
+    mats["bark_wood"] = define_pbr_material(stage, "/World/Materials/bark_wood", diffuse_color=(0.24, 0.15, 0.09), roughness=0.88)
+    mats["zone_line"] = define_pbr_material(stage, "/World/Materials/zone_line", diffuse_color=(0.24, 0.58, 0.78), roughness=0.55)
     mats["dock_winter_sign"] = define_pbr_material(
-        stage, "/World/Materials/dock_winter_sign", albedo_path=signs["dock_winter_sign"], emissive_texture_path=signs["dock_winter_sign"], emissive_scale=0.35, roughness=0.38, wrap="clamp"
+        stage,
+        "/World/Materials/dock_winter_sign",
+        albedo_path=signs["dock_winter_sign"],
+        emissive_texture_path=signs["dock_winter_sign"],
+        emissive_scale=0.35,
+        roughness=0.38,
+        wrap="clamp",
     )
     mats["campus_building_sign"] = define_pbr_material(
-        stage, "/World/Materials/campus_building_sign", albedo_path=signs["campus_building_sign"], roughness=0.42, wrap="clamp"
+        stage,
+        "/World/Materials/campus_building_sign",
+        albedo_path=signs["campus_building_sign"],
+        emissive_texture_path=signs["campus_building_sign"],
+        emissive_scale=0.18,
+        roughness=0.38,
+        wrap="clamp",
     )
 
     # ------------------------------------------------------------------
-    # 1. Ground: 40x28 m Dark Wet Winter Cobblestone + Tactile Paving + Curbs
+    # 1. Ground: 40x28 m Dark Wet Winter Cobblestone + Surrounding Winter Campus
     # ------------------------------------------------------------------
     stage.DefinePrim("/World/Environment", "Xform")
     b = site["bounds_m"]
@@ -117,32 +448,135 @@ def build_street_plaza_stage(
     cx = 0.5 * (float(b["x_min"]) + float(b["x_max"]))
     cy = 0.5 * (float(b["y_min"]) + float(b["y_max"]))
 
+    # Expansive surrounding snowy university campus grounds (eliminates floating diorama edge!)
+    uv_box_mesh(stage, "/World/Environment/CampusSnowGround", (cx, cy + 4.0, -0.22), (120.0, 96.0, 0.28), mats["dry_snow"], tile_m=4.5, solid=True)
+
     # Thick solid slab below z=0 with PBR wet cobblestone top at z=0.0
     uv_box_mesh(stage, "/World/Environment/PlazaGroundSlab", (cx, cy, -0.15), (w_m + 2.0, h_m + 2.0, 0.30), mats["wet_cobblestone"], tile_m=2.2, solid=True)
+
+    # Perimeter winter stone walkways outside the curbs (West, South, East)
+    uv_box_mesh(stage, "/World/Environment/OuterWalkSouth", (cx, float(b["y_min"]) - 1.6, -0.02), (w_m + 5.6, 2.4, 0.10), mats["sidewalk_stone"], tile_m=2.0)
+    uv_box_mesh(stage, "/World/Environment/OuterWalkEast", (float(b["x_max"]) + 1.6, cy, -0.02), (2.4, h_m + 3.0, 0.10), mats["sidewalk_stone"], tile_m=2.0)
+    uv_box_mesh(stage, "/World/Environment/OuterWalkWest", (float(b["x_min"]) - 1.6, cy, -0.02), (2.4, h_m + 3.0, 0.10), mats["sidewalk_stone"], tile_m=2.0)
 
     # Tactile yellow paving strips bordering the pedestrian alley (P1) and entrance (E1)
     textured_ground_quad(stage, "/World/Environment/TactileStripAlleySouth", (0.0, 4.2), (35.5, 0.45), 0.004, mats["tactile_paving"], tile_m=0.6, no_shadow=True)
     textured_ground_quad(stage, "/World/Environment/TactileStripAlleyNorth", (0.0, 11.6), (35.5, 0.45), 0.004, mats["tactile_paving"], tile_m=0.6, no_shadow=True)
     textured_ground_quad(stage, "/World/Environment/TactileStripEntrance", (-7.3, -2.5), (0.45, 11.2), 0.004, mats["tactile_paving"], tile_m=0.6, no_shadow=True)
 
-    # Granite perimeter curbs framing the 40x28 m plaza
+    # Granite perimeter curbs framing the 40x28 m plaza + winter snow drift aprons hugging outer curb edges
     uv_box_mesh(stage, "/World/Environment/CurbNorth", (cx, float(b["y_max"]) + 0.25, 0.12), (w_m + 1.0, 0.50, 0.24), mats["granite_curb"], solid=True)
     uv_box_mesh(stage, "/World/Environment/CurbSouth", (cx, float(b["y_min"]) - 0.25, 0.12), (w_m + 1.0, 0.50, 0.24), mats["granite_curb"], solid=True)
     uv_box_mesh(stage, "/World/Environment/CurbWest", (float(b["x_min"]) - 0.25, cy, 0.12), (0.50, h_m + 1.0, 0.24), mats["granite_curb"], solid=True)
     uv_box_mesh(stage, "/World/Environment/CurbEast", (float(b["x_max"]) + 0.25, cy, 0.12), (0.50, h_m + 1.0, 0.24), mats["granite_curb"], solid=True)
 
-    # Campus Red-Brick Robotics Laboratory Facade along North Edge (y = +14.6 m, matching concept_render_proto.jpg!)
-    uv_box_mesh(stage, "/World/Environment/CampusFacadeNorth", (0.0, float(b["y_max"]) + 2.0, 4.8), (w_m + 4.0, 3.0, 9.6), mats["campus_brick"], tile_m=2.6, solid=True)
-    uv_box_mesh(stage, "/World/Environment/FacadeRoofSnowCap", (0.0, float(b["y_max"]) + 2.0, 9.68), (w_m + 4.2, 3.2, 0.18), mats["dry_snow"], tile_m=3.0)
-    # Architectural window bays & Robotics Lab entrance portico
-    for idx, wx in enumerate((-15.0, -10.5, -6.0, 3.5, 8.0, 12.5, 16.5)):
-        for floor_i, wz in enumerate((2.4, 6.2)):
-            uv_box_mesh(stage, f"/World/Environment/WindowFrame_{idx}_{floor_i}", (wx, float(b["y_max"]) + 0.48, wz), (2.4, 0.16, 2.6), mats["dark_graphite"])
-            uv_box_mesh(stage, f"/World/Environment/WindowGlass_{idx}_{floor_i}", (wx, float(b["y_max"]) + 0.46, wz), (2.15, 0.08, 2.35), mats["window_glass"])
-    # Entrance portico canopy & "ЛАБОРАТОРИЯ РОБОТОТЕХНИКИ" sign
-    uv_box_mesh(stage, "/World/Environment/EntranceCanopy", (-1.2, float(b["y_max"]) - 0.3, 3.6), (5.2, 1.8, 0.36), mats["brushed_aluminum"])
-    uv_box_mesh(stage, "/World/Environment/EntranceCanopySnow", (-1.2, float(b["y_max"]) - 0.3, 3.84), (5.1, 1.7, 0.12), mats["dry_snow"], tile_m=2.0)
-    textured_vertical_sign(stage, "/World/Environment/CampusLabSign", (-1.2, float(b["y_max"]) - 1.22, 3.60), 4.8, 0.72, -90.0, mats["campus_building_sign"])
+    # Natural wind-drifted snow banks hugging outer plaza borders (outside navigable zones!)
+    outer_drifts = [
+        ("DriftOuterE1", (21.4, -7.5, 0.0), 2.2, 4.8, 0.48, 12.0),
+        ("DriftOuterE2", (21.8, 3.5, 0.0), 2.5, 5.4, 0.56, -8.0),
+        ("DriftOuterE3", (21.5, 11.5, 0.0), 2.4, 3.6, 0.52, 18.0),
+        ("DriftOuterW1", (-21.5, 5.5, 0.0), 2.2, 4.8, 0.46, -10.0),
+        ("DriftOuterW2", (-21.6, -4.5, 0.0), 2.0, 4.2, 0.40, 14.0),
+        ("DriftOuterS1", (-13.5, -16.8, 0.0), 5.2, 2.2, 0.44, 5.0),
+        ("DriftOuterS2", (2.5, -17.0, 0.0), 6.4, 2.4, 0.52, -6.0),
+        ("DriftOuterS3", (15.5, -16.6, 0.0), 4.8, 2.1, 0.46, 8.0),
+        # Soft drifted snow along inner East/West curb edges (outside zone bounds x=-18..17.5)
+        ("DriftEdgeE1", (19.1, -6.2, 0.0), 0.95, 3.4, 0.24, 4.0),
+        ("DriftEdgeE2", (19.1, 6.8, 0.0), 0.95, 3.6, 0.26, -6.0),
+        ("DriftEdgeW1", (-19.1, 8.0, 0.0), 0.95, 3.2, 0.24, 5.0),
+        ("DriftEdgeS1", (-11.8, -13.1, 0.0), 2.4, 0.85, 0.22, 0.0),
+        ("DriftEdgeS2", (12.8, -13.1, 0.0), 3.1, 0.90, 0.25, -4.0),
+    ]
+    for idx_d, (dname, dpos, drx, dry, dh, dyaw) in enumerate(outer_drifts):
+        _sculpted_snow_pillow(
+            stage,
+            f"/World/Environment/{dname}",
+            dpos,
+            drx,
+            dry,
+            dh,
+            mats["dry_snow"],
+            seed=40 + idx_d,
+            yaw_deg=dyaw,
+        )
+
+    # ------------------------------------------------------------------
+    # 1B. Hero Campus Red-Brick Robotics Laboratory Building (North Edge)
+    # ------------------------------------------------------------------
+    facade_y = float(b["y_max"]) + 0.50  # y = 14.50 front brick plane
+    uv_box_mesh(stage, "/World/Environment/CampusFacadeNorth", (0.0, facade_y + 3.0, 4.85), (w_m + 6.0, 6.0, 9.7), mats["campus_brick"], tile_m=2.6, solid=True)
+    # Granite foundation plinth, floor stringcourse band, and upper parapet cornice
+    uv_box_mesh(stage, "/World/Environment/FacadeBasePlinth", (0.0, facade_y - 0.05, 0.48), (w_m + 6.2, 0.26, 0.96), mats["granite_curb"], tile_m=2.0)
+    uv_box_mesh(stage, "/World/Environment/FacadeFloorBand", (0.0, facade_y - 0.06, 4.55), (w_m + 6.2, 0.26, 0.34), mats["concrete_trim"], tile_m=2.4)
+    uv_box_mesh(stage, "/World/Environment/FacadeCornice", (0.0, facade_y - 0.14, 9.52), (w_m + 6.5, 0.48, 0.42), mats["concrete_trim"], tile_m=2.4)
+    uv_box_mesh(stage, "/World/Environment/FacadeRoofSnowCap", (0.0, facade_y + 2.9, 9.84), (w_m + 6.4, 6.3, 0.26), mats["dry_snow"], tile_m=3.2)
+
+    # Architectural brick pilasters dividing the facade rhythmically
+    for p_idx, px in enumerate((-21.5, -17.2, -12.8, -8.2, -4.4, 2.0, 5.8, 10.2, 14.6, 18.8, 22.0)):
+        uv_box_mesh(stage, f"/World/Environment/FacadePilaster_{p_idx}", (px, facade_y - 0.08, 5.10), (0.58, 0.20, 8.6), mats["campus_brick"], tile_m=2.4)
+
+    # 14 Detailed recessed mullioned windows with granite sills, lintels & warm glowing robotics lab interiors!
+    window_xs = (-19.4, -15.0, -10.5, -6.3, 3.9, 8.0, 12.4, 16.7, 20.4)
+    for idx, wx in enumerate(window_xs):
+        for floor_i, wz in enumerate((2.55, 6.70)):
+            # Granite sill & concrete top lintel
+            uv_box_mesh(stage, f"/World/Environment/WindowSill_{idx}_{floor_i}", (wx, facade_y - 0.16, wz - 1.38), (2.72, 0.30, 0.16), mats["concrete_trim"])
+            uv_box_mesh(stage, f"/World/Environment/WindowLintel_{idx}_{floor_i}", (wx, facade_y - 0.12, wz + 1.38), (2.72, 0.22, 0.22), mats["concrete_trim"])
+            # Dark aluminum outer surround frame (recessed behind glowing lab interior & glass!)
+            uv_box_mesh(stage, f"/World/Environment/WindowFrame_{idx}_{floor_i}", (wx, facade_y - 0.01, wz), (2.54, 0.08, 2.66), mats["dark_graphite"])
+            # Warm/cool lit robotics lab interior backing plane visibly glowing behind glass!
+            lit_mat = mats["warm_lab_interior"] if (idx + floor_i) % 3 != 1 else mats["cool_lab_interior"]
+            uv_box_mesh(stage, f"/World/Environment/WindowInterior_{idx}_{floor_i}", (wx, facade_y - 0.06, wz), (2.30, 0.02, 2.42), lit_mat, no_shadow=True)
+            # Reflective architectural glass pane in front of interior glow
+            uv_box_mesh(stage, f"/World/Environment/WindowGlass_{idx}_{floor_i}", (wx, facade_y - 0.095, wz), (2.30, 0.02, 2.42), mats["window_glass"])
+            # Vertical center mullion + horizontal transom bar + perimeter reveal trim
+            uv_box_mesh(stage, f"/World/Environment/WindowMullionV_{idx}_{floor_i}", (wx, facade_y - 0.12, wz), (0.09, 0.08, 2.48), mats["dark_graphite"])
+            uv_box_mesh(stage, f"/World/Environment/WindowTransomH_{idx}_{floor_i}", (wx, facade_y - 0.12, wz + 0.42), (2.38, 0.08, 0.09), mats["dark_graphite"])
+
+    # Grand Illuminated Robotics Lab Entrance Portico (`x = -1.2 m`, matching concept_render_proto.jpg!)
+    ex = -1.2
+    # Raised granite portico entry landing & steps
+    uv_box_mesh(stage, "/World/Environment/EntranceLanding", (ex, facade_y - 0.72, 0.12), (5.6, 1.55, 0.24), mats["granite_curb"], solid=True)
+    uv_box_mesh(stage, "/World/Environment/EntranceStep", (ex, facade_y - 1.62, 0.06), (5.2, 0.42, 0.12), mats["concrete_trim"])
+    # Recessed glazed vestibule doors + glowing lobby backing + aluminum framing
+    uv_box_mesh(stage, "/World/Environment/EntranceDoorFrame", (ex, facade_y - 0.01, 1.85), (4.24, 0.08, 3.20), mats["dark_graphite"])
+    uv_box_mesh(stage, "/World/Environment/EntranceLobbyGlow", (ex, facade_y - 0.06, 1.85), (3.88, 0.02, 2.96), mats["warm_lab_interior"], no_shadow=True)
+    uv_box_mesh(stage, "/World/Environment/EntranceGlassDoors", (ex, facade_y - 0.10, 1.85), (3.88, 0.02, 2.96), mats["window_glass"])
+    for d_i, dx_off in enumerate((-1.10, 0.0, 1.10)):
+        uv_box_mesh(stage, f"/World/Environment/EntranceDoorMullion_{d_i}", (ex + dx_off, facade_y - 0.12, 1.85), (0.09, 0.14, 3.04), mats["brushed_aluminum"])
+    for h_i, hx_off in enumerate((-0.18, 0.18)):
+        uv_box_mesh(stage, f"/World/Environment/EntranceDoorHandle_{h_i}", (ex + hx_off, facade_y - 0.17, 1.25), (0.04, 0.06, 0.56), mats["brushed_aluminum"])
+    # Brushed-aluminum portico canopy + twin structural steel columns + thick snow blanket + sign
+    uv_box_mesh(stage, "/World/Environment/EntranceCanopy", (ex, facade_y - 0.92, 3.68), (5.6, 2.05, 0.42), mats["brushed_aluminum"])
+    uv_box_mesh(stage, "/World/Environment/EntranceCanopySoffit", (ex, facade_y - 0.92, 3.45), (5.0, 1.65, 0.05), mats["lamp_glow"], no_shadow=True)
+    uv_box_mesh(stage, "/World/Environment/EntranceCanopySnow", (ex, facade_y - 0.92, 3.96), (5.5, 1.98, 0.16), mats["dry_snow"], tile_m=2.0)
+    for c_i, col_x in enumerate((ex - 2.45, ex + 2.45)):
+        _tapered_cylinder_mesh(stage, f"/World/Environment/EntranceColumn_{c_i}", (col_x, facade_y - 1.65, 1.86), 0.11, 0.11, 3.32, mats["dark_graphite"], segments=16)
+    textured_vertical_sign(stage, "/World/Environment/CampusLabSign", (ex, facade_y - 1.96, 3.68), 5.1, 0.78, -90.0, mats["campus_building_sign"])
+
+    # Snow-dusted foundation evergreen shrubs hugging the brick lab facade (just like concept_render_proto.jpg!)
+    _author_winter_shrub_cluster(stage, "/World/Environment/FoundationShrubsW1", (-15.0, facade_y - 0.55, 0.0), 4.2, mats, seed=1)
+    _author_winter_shrub_cluster(stage, "/World/Environment/FoundationShrubsW2", (-7.6, facade_y - 0.55, 0.0), 3.6, mats, seed=2)
+    _author_winter_shrub_cluster(stage, "/World/Environment/FoundationShrubsE1", (5.2, facade_y - 0.55, 0.0), 4.4, mats, seed=3)
+    _author_winter_shrub_cluster(stage, "/World/Environment/FoundationShrubsE2", (14.4, facade_y - 0.55, 0.0), 4.6, mats, seed=4)
+
+    # Low campus architectural brick side-wing & evergreen campus grove along East/North-West background
+    # (Kept clear of SW hero camera sightline!)
+    uv_box_mesh(stage, "/World/Environment/EastCourtyardWall", (24.8, 4.5, 1.35), (0.65, 22.0, 2.70), mats["campus_brick"], tile_m=2.4)
+    uv_box_mesh(stage, "/World/Environment/EastCourtyardWallCap", (24.8, 4.5, 2.78), (0.82, 22.2, 0.16), mats["concrete_trim"])
+    uv_box_mesh(stage, "/World/Environment/EastCourtyardWallSnow", (24.8, 4.5, 2.91), (0.76, 22.0, 0.12), mats["dry_snow"], tile_m=2.2)
+
+    bg_spruces = [
+        ("BgSpruce_NW1", (-25.0, 12.2, 0.0), 1.75),
+        ("BgSpruce_NW2", (-24.2, 4.8, 0.0), 1.45),
+        ("BgSpruce_NE1", (26.5, 14.5, 0.0), 1.90),
+        ("BgSpruce_E1", (27.4, 7.2, 0.0), 1.60),
+        ("BgSpruce_E2", (26.8, -1.5, 0.0), 1.50),
+        ("BgSpruce_E3", (25.6, -9.8, 0.0), 1.35),
+        ("BgSpruce_SE1", (21.8, -16.8, 0.0), 1.25),
+    ]
+    for s_idx, (sname, spos, ssc) in enumerate(bg_spruces, start=10):
+        _author_winter_spruce(stage, f"/World/Environment/{sname}", spos, ssc, mats, seed=s_idx)
 
     # ------------------------------------------------------------------
     # 2. Cleaning Zones (`/World/Zones/<zone_id>`)
@@ -162,8 +596,8 @@ def build_street_plaza_stage(
         zp.CreateAttribute("cleaner:priority", Sdf.ValueTypeNames.Int, custom=True).Set(int(z["priority"]))
         zp.CreateAttribute("cleaner:rectM", Sdf.ValueTypeNames.Double4, custom=True).Set(Gf.Vec4d(x0, y0, x1, y1))
 
-        # Thin corner alignment markers (no shadows, flush at z=0.003 m)
-        t = 0.08
+        # Crisp architectural zone guide markings flush at z=0.003 m
+        t = 0.06
         textured_ground_quad(stage, f"/World/Zones/{zid}/BorderN", (0.0, zh * 0.5), (zw, t), 0.003, mats["zone_line"], no_shadow=True)
         textured_ground_quad(stage, f"/World/Zones/{zid}/BorderS", (0.0, -zh * 0.5), (zw, t), 0.003, mats["zone_line"], no_shadow=True)
         textured_ground_quad(stage, f"/World/Zones/{zid}/BorderW", (-zw * 0.5, 0.0), (t, zh), 0.003, mats["zone_line"], no_shadow=True)
@@ -173,7 +607,7 @@ def build_street_plaza_stage(
     # 3. Snow Dump Zones (`/World/SnowDumps/DUMP_SOUTH`, `DUMP_NORTH`)
     # ------------------------------------------------------------------
     stage.DefinePrim("/World/SnowDumps", "Scope")
-    for dump in site.get("snow_dump_zones", []):
+    for dump_idx, dump in enumerate(site.get("snow_dump_zones", [])):
         did = str(dump["id"])
         x0, y0, x1, y1 = [float(v) for v in dump["rect_m"]]
         dx, dy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
@@ -190,9 +624,25 @@ def build_street_plaza_stage(
         bank = UsdGeom.Xform.Define(stage, f"/World/SnowDumps/{did}/SnowBank")
         bank_api = UsdGeom.XformCommonAPI(bank)
         bank_api.SetTranslate(Gf.Vec3d(0.0, 0.0, 0.0))
-        bank_api.SetScale(Gf.Vec3f(dw * 0.44, dh * 0.46, 1.15))
+        bank_api.SetScale(Gf.Vec3f(dw * 0.44, dh * 0.46, 1.55))
         bank.GetPrim().GetReferences().AddReference((mesh_dir / "snow_mound.usdc").resolve().as_posix())
-        UsdShade.MaterialBindingAPI.Apply(bank.GetPrim()).Bind(mats["dry_snow"])
+        UsdShade.MaterialBindingAPI.Apply(bank.GetPrim()).Bind(
+            mats["dry_snow"], bindingStrength=UsdShade.Tokens.strongerThanDescendants
+        )
+        # Sculpted flanking snow piles & industrial safety bollards marking dump zone corners
+        for s_i, sx_frac in enumerate((-0.34, 0.34)):
+            _sculpted_snow_pillow(
+                stage,
+                f"/World/SnowDumps/{did}/FlankBank_{s_i}",
+                (dw * sx_frac, 0.0, 0.0),
+                dw * 0.20,
+                dh * 0.46,
+                0.38 + 0.08 * s_i,
+                mats["dry_snow"],
+                seed=80 + dump_idx * 10 + s_i,
+            )
+        for c_i, (bx_off, by_off) in enumerate(((-dw * 0.49, 0.0), (dw * 0.49, 0.0))):
+            _author_bollard(stage, f"/World/SnowDumps/{did}/DumpBollard_{c_i}", (bx_off, by_off), mats)
 
     # ------------------------------------------------------------------
     # 4. Heated Winter Service Dock (`/World/Dock/DOCK_WINTER`)
@@ -208,6 +658,8 @@ def build_street_plaza_stage(
     dock_xf.GetPrim().CreateAttribute("cleaner:dockId", Sdf.ValueTypeNames.String, custom=True).Set(dock_id)
     dock_xf.GetPrim().CreateAttribute("cleaner:capabilities", Sdf.ValueTypeNames.StringArray, custom=True).Set(list(dock.get("capabilities", [])))
     textured_vertical_sign(stage, f"/World/Dock/{dock_id}/SignPanel", (0.48, 0.0, 1.98), 1.44, 0.42, 0.0, mats["dock_winter_sign"])
+    # Winter snow pillow resting on top of the dock canopy roof
+    _sculpted_snow_pillow(stage, f"/World/Dock/{dock_id}/RoofSnow", (-0.22, 0.0, 1.87), 0.62, 0.70, 0.14, mats["dry_snow"], rings=4, segments=14, seed=7)
     # Overhead warm infrared de-icing lamp glow inside winter dock
     ir_light = UsdLux.RectLight.Define(stage, f"/World/Dock/{dock_id}/DockHeaterLight")
     ir_light.CreateWidthAttr(0.90)
@@ -221,7 +673,7 @@ def build_street_plaza_stage(
     # ------------------------------------------------------------------
     stage.DefinePrim("/World/Obstacles", "Scope")
     lamp_positions: list[tuple[str, float, float]] = []
-    for obs in site["static_obstacles"]:
+    for obs_idx, obs in enumerate(site["static_obstacles"]):
         oid = str(obs["id"])
         kind = str(obs["kind"])
         ox, oy = float(obs["x"]), float(obs["y"])
@@ -241,20 +693,29 @@ def build_street_plaza_stage(
         if kind == "street_lamp":
             vis.GetPrim().GetReferences().AddReference((mesh_dir / "street_lamp.usdc").resolve().as_posix())
             v_api.SetRotate(Gf.Vec3f(0.0, 0.0, -90.0))
+            # Warm glowing lantern diffuser lens & winter snow dusting atop lamp hood
+            uv_box_mesh(stage, f"/World/Obstacles/{oid}/WarmGlowLens", (0.0, -0.82, 4.35), (0.20, 0.38, 0.045), mats["lamp_glow"], no_shadow=True)
+            _sculpted_snow_pillow(stage, f"/World/Obstacles/{oid}/LampSnow", (0.0, -0.82, 4.46), 0.14, 0.22, 0.05, mats["dry_snow"], rings=3, segments=10, seed=obs_idx + 3)
             col_h = 4.4
             lamp_positions.append((oid, ox, oy - 0.82))
         elif kind == "tree_planter":
-            vis.GetPrim().GetReferences().AddReference((mesh_dir / "planter.usdc").resolve().as_posix())
-            v_api.SetScale(Gf.Vec3f(ow / 1.84, oh / 1.84, 1.05))
-            col_h = 2.6
+            # Detailed granite architectural planter box + organic snow-flocked winter spruce (replaces simple cone!)
+            uv_box_mesh(stage, f"/World/Obstacles/{oid}/Visuals/PlanterBody", (0.0, 0.0, 0.28), (ow - 0.10, oh - 0.10, 0.56), mats["granite_curb"], tile_m=1.2)
+            uv_box_mesh(stage, f"/World/Obstacles/{oid}/Visuals/PlanterCapRim", (0.0, 0.0, 0.59), (ow, oh, 0.08), mats["concrete_trim"], tile_m=1.2)
+            uv_box_mesh(stage, f"/World/Obstacles/{oid}/Visuals/PlanterBaseKick", (0.0, 0.0, 0.04), (ow - 0.18, oh - 0.18, 0.08), mats["dark_graphite"])
+            _sculpted_snow_pillow(stage, f"/World/Obstacles/{oid}/Visuals/PlanterSnowBed", (0.0, 0.0, 0.58), ow * 0.42, oh * 0.42, 0.18, mats["dry_snow"], rings=4, segments=16, seed=obs_idx + 11)
+            _author_winter_spruce(stage, f"/World/Obstacles/{oid}/Visuals/WinterSpruce", (0.0, 0.0, 0.58), 1.12, mats, seed=obs_idx + 21)
+            col_h = 3.6
         elif kind == "bench":
             vis.GetPrim().GetReferences().AddReference((mesh_dir / "bench.usdc").resolve().as_posix())
             v_api.SetScale(Gf.Vec3f(ow / 2.25, oh / 0.72, 1.0))
-            # Snow dusting pillow on winter bench seat
-            uv_box_mesh(stage, f"/World/Obstacles/{oid}/BenchSnowCap", (0.0, 0.0, 0.50), (ow * 0.90, oh * 0.52, 0.05), mats["dry_snow"], tile_m=1.2)
+            # Organic snow dusting pillow on winter bench seat & top backrest
+            _sculpted_snow_pillow(stage, f"/World/Obstacles/{oid}/BenchSnowCap", (0.0, 0.04, 0.475), ow * 0.43, oh * 0.24, 0.065, mats["dry_snow"], rings=4, segments=14, seed=obs_idx + 5)
+            _sculpted_snow_pillow(stage, f"/World/Obstacles/{oid}/BenchBackSnow", (0.0, -0.30, 0.89), ow * 0.40, 0.055, 0.045, mats["dry_snow"], rings=3, segments=12, seed=obs_idx + 9)
             col_h = 0.92
         elif kind == "trash_bin":
             vis.GetPrim().GetReferences().AddReference((mesh_dir / "trash_bin.usdc").resolve().as_posix())
+            _sculpted_snow_pillow(stage, f"/World/Obstacles/{oid}/BinSnowCap", (0.0, 0.0, 1.04), 0.16, 0.16, 0.05, mats["dry_snow"], rings=3, segments=10, seed=obs_idx + 7)
             col_h = 1.05
         else:
             uv_box_mesh(stage, f"/World/Obstacles/{oid}/FallbackBox", (0.0, 0.0, 0.5), (ow, oh, 1.0), mats["granite_curb"])
@@ -287,29 +748,75 @@ def build_street_plaza_stage(
         if tkind in ("dry_snow", "wet_snow"):
             m_xf = UsdGeom.Xform.Define(stage, f"/World/Targets/{tid}/Mesh")
             m_api = UsdGeom.XformCommonAPI(m_xf)
-            z_scale = max(0.35, (depth_cm / 100.0) / 0.25)
-            m_api.SetRotate(Gf.Vec3f(0.0, 0.0, float((idx * 47) % 360)))
-            m_api.SetScale(Gf.Vec3f(rad, rad * 0.92, z_scale))
+            z_scale = max(0.55, (depth_cm / 100.0) / 0.18)
+            yaw_m = float((idx * 47) % 360)
+            m_api.SetRotate(Gf.Vec3f(0.0, 0.0, yaw_m))
+            m_api.SetScale(Gf.Vec3f(rad, rad * 0.90, z_scale))
             m_xf.GetPrim().GetReferences().AddReference((mesh_dir / "snow_mound.usdc").resolve().as_posix())
-            UsdShade.MaterialBindingAPI.Apply(m_xf.GetPrim()).Bind(mats[tkind])
+            # strongerThanDescendants ensures dry_snow vs wet_snow PBR overrides internal Mat_SnowWhite!
+            UsdShade.MaterialBindingAPI.Apply(m_xf.GetPrim()).Bind(
+                mats[tkind], bindingStrength=UsdShade.Tokens.strongerThanDescendants
+            )
+            # Multi-layer wind-sculpted secondary shoulder drifts (grouped under target prim so clear_target hides all!)
+            ang1 = math.radians(yaw_m + 35.0)
+            ang2 = math.radians(yaw_m + 195.0)
+            pk_h = max(0.10, depth_cm / 100.0)
+            _sculpted_snow_pillow(
+                stage,
+                f"/World/Targets/{tid}/DriftLobeA",
+                (math.cos(ang1) * rad * 0.42, math.sin(ang1) * rad * 0.42, 0.0),
+                rad * 0.62,
+                rad * 0.48,
+                pk_h * 0.85,
+                mats[tkind],
+                rings=5,
+                segments=18,
+                seed=idx * 5 + 3,
+                yaw_deg=yaw_m + 22.0,
+            )
+            _sculpted_snow_pillow(
+                stage,
+                f"/World/Targets/{tid}/DriftLobeB",
+                (math.cos(ang2) * rad * 0.36, math.sin(ang2) * rad * 0.36, 0.0),
+                rad * 0.54,
+                rad * 0.44,
+                pk_h * 0.72,
+                mats[tkind],
+                rings=5,
+                segments=18,
+                seed=idx * 7 + 9,
+                yaw_deg=yaw_m - 30.0,
+            )
+            if tkind == "wet_snow":
+                # Subtle damp meltwater-slush skirt around heavy wet snow drifts
+                textured_disc_mesh(
+                    stage,
+                    f"/World/Targets/{tid}/SlushSkirt",
+                    (0.0, 0.0, 0.004),
+                    rad * 1.12,
+                    0.010,
+                    mats["wet_snow"],
+                    seed=idx + 41,
+                )
         elif tkind == "ice_patch":
             textured_disc_mesh(
                 stage,
                 f"/World/Targets/{tid}/IceDisc",
-                (0.0, 0.0, 0.004),
-                rad,
-                max(0.012, depth_cm / 100.0),
+                (0.0, 0.0, 0.005),
+                rad * 1.05,
+                max(0.014, depth_cm / 100.0),
                 mats["ice_patch"],
                 seed=idx + 11,
             )
         elif tkind == "large_obstacle":
             cone = UsdGeom.Xform.Define(stage, f"/World/Targets/{tid}/ConeMesh")
             cone.GetPrim().GetReferences().AddReference((mesh_dir / "traffic_cone.usdc").resolve().as_posix())
-            # Snow drift tucked around base of traffic cone
             base_snow = UsdGeom.Xform.Define(stage, f"/World/Targets/{tid}/SnowBase")
-            UsdGeom.XformCommonAPI(base_snow).SetScale(Gf.Vec3f(rad * 1.1, rad * 1.1, 0.35))
+            UsdGeom.XformCommonAPI(base_snow).SetScale(Gf.Vec3f(rad * 1.35, rad * 1.25, 0.48))
             base_snow.GetPrim().GetReferences().AddReference((mesh_dir / "snow_mound.usdc").resolve().as_posix())
-            UsdShade.MaterialBindingAPI.Apply(base_snow.GetPrim()).Bind(mats["dry_snow"])
+            UsdShade.MaterialBindingAPI.Apply(base_snow.GetPrim()).Bind(
+                mats["dry_snow"], bindingStrength=UsdShade.Tokens.strongerThanDescendants
+            )
             col = uv_box_mesh(stage, f"/World/Targets/{tid}/Collider", (0.0, 0.0, 0.38), (rad * 1.2, rad * 1.2, 0.76), None, solid=True)
             UsdGeom.Imageable(col).MakeInvisible()
 
