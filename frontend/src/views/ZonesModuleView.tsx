@@ -58,6 +58,19 @@ export const ZonesModuleView: React.FC = () => {
     setDirty(true);
   };
 
+  const handleSelectOnlyPrimary = () => {
+    const primaryId = activeSiteId === 'street_plaza' ? 'E1' : 'V1';
+    setDraftZones((prev) =>
+      prev.map((z) => ({ ...z, enabled: z.id === primaryId }))
+    );
+    setDirty(true);
+  };
+
+  const handleSelectAllZones = () => {
+    setDraftZones((prev) => prev.map((z) => ({ ...z, enabled: true })));
+    setDirty(true);
+  };
+
   const handleModeChange = (id: string, mode: CleaningMode) => {
     setDraftZones((prev) =>
       prev.map((z) => (z.id === id ? { ...z, default_mode: mode } : z))
@@ -125,9 +138,14 @@ export const ZonesModuleView: React.FC = () => {
     }
   };
 
-  const enabledArea = draftZones
-    .filter((z) => z.enabled)
-    .reduce((acc, z) => acc + z.area_m2, 0);
+  const enabledZones = draftZones.filter((z) => z.enabled);
+  const enabledZoneIds = enabledZones.map((z) => z.id);
+  const enabledArea = enabledZones.reduce((acc, z) => acc + z.area_m2, 0);
+  const primaryZoneCode = activeSiteId === 'street_plaza' ? 'E1' : 'V1';
+  const isOnlyPrimarySelected =
+    enabledZoneIds.length === 1 && enabledZoneIds[0] === primaryZoneCode;
+  const isAllSelected =
+    draftZones.length > 0 && enabledZoneIds.length === draftZones.length;
 
   return (
     <div className="space-y-5">
@@ -304,7 +322,7 @@ export const ZonesModuleView: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <button
               type="button"
               disabled={saving || !dirty}
@@ -317,15 +335,79 @@ export const ZonesModuleView: React.FC = () => {
 
             <button
               type="button"
+              disabled={enabledZoneIds.length === 0}
               onClick={() => {
-                const ids = draftZones.filter((z) => z.enabled).map((z) => z.id);
-                void startQuickMission({ zoneIds: ids }).then(() => setActiveView('map'));
+                if (enabledZoneIds.length === 0) return;
+                void startQuickMission({ zoneIds: enabledZoneIds }).then(() => setActiveView('map'));
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-glowEmerald"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-bold shadow-glowEmerald transition-all"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              <span>Запустить уборку зон</span>
+              <span>
+                {enabledZoneIds.length === 0
+                  ? 'Выберите зоны'
+                  : isAllSelected
+                    ? `Запустить уборку (все ${enabledZoneIds.length} зоны)`
+                    : `Запустить уборку (${enabledZoneIds.join(', ')})`}
+              </span>
             </button>
+          </div>
+        </div>
+
+        {/* 1-Click Quick Zone Presets & Individual Zone Toggle Chips */}
+        <div className="flex items-center justify-between gap-2.5 flex-wrap rounded-xl bg-[#0A1120] border border-slate-800/90 px-3 py-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] font-semibold text-slate-400 mr-1">Быстрый выбор:</span>
+            <button
+              type="button"
+              onClick={handleSelectOnlyPrimary}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
+                isOnlyPrimarySelected
+                  ? 'bg-cyan-500/20 border-cyan-400/55 text-cyan-100'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+            >
+              Только {primaryZoneCode}
+            </button>
+            <button
+              type="button"
+              onClick={handleSelectAllZones}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
+                isAllSelected
+                  ? 'bg-cyan-500/20 border-cyan-400/55 text-cyan-100'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+            >
+              Все зоны
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {draftZones.map((zone) => (
+              <label
+                key={`chip-${zone.id}`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer select-none transition-all ${
+                  zone.enabled
+                    ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-100'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:border-slate-700'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={zone.enabled}
+                  onChange={() => handleToggleZone(zone.id)}
+                  className="accent-emerald-400 w-3.5 h-3.5 rounded cursor-pointer"
+                />
+                <span
+                  className="w-2 h-2 rounded-sm shrink-0"
+                  style={{ backgroundColor: zone.color }}
+                />
+                <span className="font-mono font-bold">{zone.code}</span>
+                <span className="hidden sm:inline text-slate-300 font-normal">
+                  {zone.area_m2.toFixed(0)} м²
+                </span>
+              </label>
+            ))}
           </div>
         </div>
 

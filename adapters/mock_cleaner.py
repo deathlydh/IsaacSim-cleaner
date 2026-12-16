@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 import math
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -46,6 +46,47 @@ def _utc_now_iso() -> str:
 
 def _wrap_angle_deg(angle: float) -> float:
     return (float(angle) + 180.0) % 360.0 - 180.0
+
+
+def _point_to_segment_distance(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    dx = bx - ax
+    dy = by - ay
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _simplify_waypoints(
+    waypoints: list[tuple[float, float]],
+    *,
+    collinear_tol_m: float = 0.08,
+    min_spacing_m: float = 0.25,
+) -> list[tuple[float, float]]:
+    """Remove redundant collinear or micro-spaced intermediate A* waypoints."""
+    if len(waypoints) <= 2:
+        return list(waypoints)
+    out: list[tuple[float, float]] = [waypoints[0]]
+    for i in range(1, len(waypoints) - 1):
+        prev = out[-1]
+        cur = waypoints[i]
+        nxt = waypoints[i + 1]
+        if math.hypot(cur[0] - prev[0], cur[1] - prev[1]) < min_spacing_m:
+            continue
+        if _point_to_segment_distance(cur[0], cur[1], prev[0], prev[1], nxt[0], nxt[1]) < collinear_tol_m:
+            continue
+        out.append(cur)
+    if math.hypot(waypoints[-1][0] - out[-1][0], waypoints[-1][1] - out[-1][1]) >= 1e-3 or len(out) == 1:
+        out.append(waypoints[-1])
+    return out
 
 
 def _ray_aabb_distance(
@@ -126,12 +167,14 @@ class MockCleanerAdapter(CleanerHAL):
         step_sleep_s: float = 0.008,
         obstacle_wait_limit_s: float = 8.0,
         fast_wait_scale: float = 0.05,
+        fast_sim: bool | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.seed = int(seed)
         self.step_sleep_s = max(0.0, float(step_sleep_s))
         self.obstacle_wait_limit_s = float(obstacle_wait_limit_s)
         self.fast_wait_scale = max(0.005, min(1.0, float(fast_wait_scale)))
+        self.fast_sim = (self.step_sleep_s == 0.0) if fast_sim is None else bool(fast_sim)
 
         self.robot_cfg = load_robot_config()
         self._site_id = site_id
@@ -181,6 +224,9 @@ class MockCleanerAdapter(CleanerHAL):
         self._active_path: list[list[float]] = []
         self._cleaned_area_m2: float = 0.0
         self._coverage_pct: float = 0.0
+        self._swept_path: list[tuple[float, float]] = []
+        self._on_swept_progress: Callable[[str], None] | None = None
+        self._lidar_dirty: bool = True
 
         # Pedestrian & obstacle fault state
         self._pedestrian_active: bool = False
@@ -292,6 +338,7 @@ class MockCleanerAdapter(CleanerHAL):
         y_max = float(bounds.get("y_max", 14.0)) - 0.6
 
         rad = math.radians(self._pose.yaw_deg)
+        prev_x_kin, prev_y_kin = self._pose.x, self._pose.y
         nx = self._pose.x + (self._vx * math.cos(rad) - self._vy * math.sin(rad)) * dt
         ny = self._pose.y + (self._vx * math.sin(rad) + self._vy * math.cos(rad)) * dt
         nx = max(x_min, min(x_max, nx))
@@ -302,6 +349,8 @@ class MockCleanerAdapter(CleanerHAL):
         self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
 
         mods, _, _, _ = self._compute_modules_unlocked()
+        if mods.attachment_active and math.hypot(nx - prev_x_kin, ny - prev_y_kin) >= 0.02:
+            self._record_swept_segment_unlocked(prev_x_kin, prev_y_kin, nx, ny)
         in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.65)
         self._res.step(
             dt,
@@ -319,7 +368,9 @@ class MockCleanerAdapter(CleanerHAL):
             cy = max(ry0, min(self._pose.y, ry1))
             if math.hypot(self._pose.x - cx, self._pose.y - cy) <= 1.8:
                 self._res.dump_blade_snow()
-        self._update_lidar_unlocked()
+        self._lidar_dirty = True
+        if not self.fast_sim or self._pedestrian_active:
+            self._update_lidar_unlocked()
 
     def _near_target_kind_unlocked(self, kind: str, radius_extra: float = 0.5) -> bool:
         for t in self._targets:
@@ -403,6 +454,7 @@ class MockCleanerAdapter(CleanerHAL):
                     min_front_xy = (hx, hy)
 
         self._last_lidar_points = points
+        self._lidar_dirty = False
         if min_front_dist is not None and min_front_dist < self._safety.stop_distance_m:
             self._obstacle_detected = True
             self._obstacle_distance_m = round(min_front_dist, 3)
@@ -411,6 +463,97 @@ class MockCleanerAdapter(CleanerHAL):
             self._obstacle_detected = False
             self._obstacle_distance_m = round(min_front_dist, 3) if min_front_dist is not None else None
             self._obstacle_xy = None
+
+    def _record_swept_segment_unlocked(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        sample_step_m: float = 0.20,
+    ) -> int:
+        """Record real traversed bucket trajectory points (~0.20 m spacing) for honest coverage."""
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < 1e-4:
+            return 0
+        added = 0
+        step = max(0.05, float(sample_step_m))
+        if not self._swept_path or math.hypot(x0 - self._swept_path[-1][0], y0 - self._swept_path[-1][1]) >= step * 0.75:
+            self._swept_path.append((round(x0, 3), round(y0, 3)))
+            added += 1
+        ux = (x1 - x0) / dist
+        uy = (y1 - y0) / dist
+        s = step
+        while s < dist:
+            px = round(x0 + ux * s, 3)
+            py = round(y0 + uy * s, 3)
+            if math.hypot(px - self._swept_path[-1][0], py - self._swept_path[-1][1]) >= step * 0.75:
+                self._swept_path.append((px, py))
+                added += 1
+            s += step
+        end_pt = (round(x1, 3), round(y1, 3))
+        if math.hypot(end_pt[0] - self._swept_path[-1][0], end_pt[1] - self._swept_path[-1][1]) >= step * 0.5:
+            self._swept_path.append(end_pt)
+            added += 1
+        return added
+
+    def set_swept_callback(self, callback: Callable[[str], None] | None) -> None:
+        """Register optional live callback fired as the active cleaning bucket moves."""
+        with self._lock:
+            self._on_swept_progress = callback
+
+    def consume_swept_path(self) -> list[tuple[float, float]]:
+        """Atomically return and clear real (x, y) bucket path samples accumulated during active cleaning."""
+        with self._lock:
+            pts = list(self._swept_path)
+            self._swept_path.clear()
+            return pts
+
+    def get_swept_path(self) -> list[tuple[float, float]]:
+        """Non-destructive copy of currently buffered active bucket path samples."""
+        with self._lock:
+            return list(self._swept_path)
+
+    def _direct_path_clear_unlocked(
+        self,
+        start_xy: tuple[float, float],
+        goal_xy: tuple[float, float],
+        dynamic_obstacles: list[dict[str, Any]],
+    ) -> bool:
+        """Fast O(K) straight-line obstacle clearance check to skip full A* on unobstructed lanes."""
+        sx, sy = start_xy
+        gx, gy = goal_xy
+        bounds = self._site_cfg.get("bounds_m", {})
+        margin = 0.45
+        x_min = float(bounds.get("x_min", -20.0)) + margin
+        x_max = float(bounds.get("x_max", 20.0)) - margin
+        y_min = float(bounds.get("y_min", -14.0)) + margin
+        y_max = float(bounds.get("y_max", 14.0)) - margin
+        if not (x_min <= sx <= x_max and y_min <= sy <= y_max and x_min <= gx <= x_max and y_min <= gy <= y_max):
+            return False
+        infl = float(getattr(self._avoider, "inflation_m", 0.65))
+        for obs in self._site_cfg.get("static_obstacles", []):
+            if obs.get("passable") is True:
+                continue
+            ox, oy = float(obs["x"]), float(obs["y"])
+            hw = float(obs.get("w", 0.6)) * 0.5 + infl
+            hh = float(obs.get("h", 0.6)) * 0.5 + infl
+            # Conservative circle check first, then sample segment against inflated AABB
+            if _point_to_segment_distance(ox, oy, sx, sy, gx, gy) <= math.hypot(hw, hh) + 0.05:
+                seg_len = math.hypot(gx - sx, gy - sy)
+                n_chk = max(2, int(math.ceil(seg_len / 0.35)))
+                for k in range(n_chk + 1):
+                    t = k / float(n_chk)
+                    px = sx + (gx - sx) * t
+                    py = sy + (gy - sy) * t
+                    if abs(px - ox) <= hw and abs(py - oy) <= hh:
+                        return False
+        for dob in dynamic_obstacles:
+            ox, oy = float(dob["x"]), float(dob["y"])
+            rad = float(dob.get("radius_m", 0.5)) + infl
+            if _point_to_segment_distance(ox, oy, sx, sy, gx, gy) <= rad:
+                return False
+        return True
 
     def _dynamic_obstacles_unlocked(self) -> list[dict[str, Any]]:
         dyn: list[dict[str, Any]] = []
@@ -458,6 +601,7 @@ class MockCleanerAdapter(CleanerHAL):
             self._wz = 0.0
             self._vel_until_mono = 0.0
             self._active_path = []
+            self._swept_path.clear()
             self._cleaned_area_m2 = 0.0
             self._coverage_pct = 0.0
             self._pedestrian_active = False
@@ -533,6 +677,8 @@ class MockCleanerAdapter(CleanerHAL):
     def get_telemetry(self) -> CleanerTelemetry:
         with self._lock:
             self._tick_manual_velocity_unlocked()
+            if self._lidar_dirty or not self._last_lidar_points:
+                self._update_lidar_unlocked()
             mods, auger_active, plow_down, brushes_active = self._compute_modules_unlocked()
             res = self._res.snapshot()
             led = self._compute_led_color_unlocked(mods)
@@ -613,6 +759,9 @@ class MockCleanerAdapter(CleanerHAL):
         cleaning_mode: CleaningMode | str | None = None,
         timeout_s: float = 60.0,
         cancel_check: Any = None,
+        *,
+        align_yaw: bool | None = None,
+        pass_through: bool = False,
     ) -> NavigationResult:
         t0 = time.monotonic()
         cleared_ids: list[str] = []
@@ -632,7 +781,15 @@ class MockCleanerAdapter(CleanerHAL):
                 self.set_cleaning_mode(cleaning_mode)
             start_xy = (self._pose.x, self._pose.y)
             goal_xy = (float(x), float(y))
-            waypoints = self._avoider.plan_path(start_xy, goal_xy, dynamic_obstacles=self._dynamic_obstacles_unlocked())
+            dyn_obs = self._dynamic_obstacles_unlocked()
+            if self._direct_path_clear_unlocked(start_xy, goal_xy, dyn_obs):
+                waypoints = [start_xy, goal_xy]
+            else:
+                waypoints = _simplify_waypoints(
+                    self._avoider.plan_path(start_xy, goal_xy, dynamic_obstacles=dyn_obs)
+                )
+            if not waypoints:
+                waypoints = [start_xy, goal_xy]
             self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
 
         kin = self.robot_cfg.get("modules", {}).get("drive_base", {}).get("kinematics", {})
@@ -650,6 +807,7 @@ class MockCleanerAdapter(CleanerHAL):
         wp_idx = 1 if len(waypoints) > 1 else 0
         steps = 0
         max_steps = max(40, int(timeout_s / 0.15))
+        swept_since_cb = 0.0
 
         while wp_idx < len(waypoints) and steps < max_steps:
             steps += 1
@@ -672,6 +830,8 @@ class MockCleanerAdapter(CleanerHAL):
                         cleared_target_ids=cleared_ids,
                     )
 
+            fire_cb: Callable[[str], None] | None = None
+            fire_mode = self._cleaning_mode
             with self._lock:
                 if self._estop_active:
                     self._vx = 0.0
@@ -720,7 +880,10 @@ class MockCleanerAdapter(CleanerHAL):
                 dist = math.hypot(dx, dy)
                 if dist > 1e-4:
                     self._pose.yaw_deg = _wrap_angle_deg(math.degrees(math.atan2(dy, dx)))
-                self._update_lidar_unlocked()
+                if self._pedestrian_active or not self.fast_sim:
+                    self._update_lidar_unlocked()
+                else:
+                    self._lidar_dirty = True
 
                 # Safety supervisor evaluation (pedestrian / dynamic obstacle)
                 ped_dist: float | None = None
@@ -754,11 +917,15 @@ class MockCleanerAdapter(CleanerHAL):
                     self._rerouting = True
                     rerouted = True
                     self._obstacle_wait_elapsed_s = 0.0
-                    waypoints = self._avoider.plan_path(
-                        (self._pose.x, self._pose.y),
-                        goal_xy,
-                        dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                    waypoints = _simplify_waypoints(
+                        self._avoider.plan_path(
+                            (self._pose.x, self._pose.y),
+                            goal_xy,
+                            dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                        )
                     )
+                    if not waypoints:
+                        waypoints = [(self._pose.x, self._pose.y), goal_xy]
                     self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
                     # Clear temporary pedestrian after reroute begins if it was blocking the exact goal
                     if self._pedestrian_xy is not None and math.hypot(self._pedestrian_xy[0] - goal_xy[0], self._pedestrian_xy[1] - goal_xy[1]) < 1.2:
@@ -776,18 +943,30 @@ class MockCleanerAdapter(CleanerHAL):
                 else:
                     self._obstacle_wait_elapsed_s = 0.0
                     self._rerouting = False
-                    step_dist = min(dist, cruise_v * dt_sim * 2.8)
+                    prev_x, prev_y = self._pose.x, self._pose.y
+                    if self.fast_sim and not self._pedestrian_active:
+                        max_step_m = max(2.2, cruise_v * 1.8)
+                        step_dist = min(dist, max_step_m)
+                        dt_res = max(0.05, step_dist / max(0.35, cruise_v * 2.8))
+                    else:
+                        step_dist = min(dist, cruise_v * dt_sim * 2.8)
+                        dt_res = dt_sim
                     self._vx = cruise_v
                     self._wz = 0.0
-                    if dist > 1e-4:
+                    if dist <= step_dist + 0.12:
+                        self._pose.x = tx
+                        self._pose.y = ty
+                        wp_idx += 1
+                    elif dist > 1e-4:
                         self._pose.x += (dx / dist) * step_dist
                         self._pose.y += (dy / dist) * step_dist
+                    moved_m = math.hypot(self._pose.x - prev_x, self._pose.y - prev_y)
                     self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
 
                     mods, _, _, _ = self._compute_modules_unlocked()
                     in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.75)
                     self._res.step(
-                        dt_sim,
+                        dt_res,
                         vx=self._vx,
                         wz=self._wz,
                         cleaning_mode=self._cleaning_mode,
@@ -796,8 +975,17 @@ class MockCleanerAdapter(CleanerHAL):
                         environment=str(self._site_cfg.get("environment", "outdoor_winter")),
                     )
 
-                    # Clear non-avoid targets within attachment clearing swath when interlock is active
+                    # Record real swept bucket trajectory (~0.20 m samples) ONLY when attachment is active
                     if mods.attachment_active:
+                        if moved_m >= 0.01:
+                            self._record_swept_segment_unlocked(prev_x, prev_y, self._pose.x, self._pose.y)
+                            swept_since_cb += moved_m
+                            if swept_since_cb >= 0.45 and self._on_swept_progress is not None:
+                                swept_since_cb = 0.0
+                                fire_cb = self._on_swept_progress
+                                fire_mode = self._cleaning_mode
+
+                        # Clear non-avoid targets within attachment clearing swath along traversed segment
                         for t in self._targets:
                             if t.get("cleared"):
                                 continue
@@ -808,7 +996,14 @@ class MockCleanerAdapter(CleanerHAL):
                                 continue
                             if self._attachment_type == AttachmentType.INDOOR_VACUUM.value and tkind != "dry_trash":
                                 continue
-                            td = math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"]))
+                            td = _point_to_segment_distance(
+                                float(t["x"]),
+                                float(t["y"]),
+                                prev_x,
+                                prev_y,
+                                self._pose.x,
+                                self._pose.y,
+                            )
                             if td <= max(0.95, float(t.get("radius_m", 0.9)) + 0.35):
                                 t["cleared"] = True
                                 cleared_ids.append(str(t["id"]))
@@ -818,32 +1013,50 @@ class MockCleanerAdapter(CleanerHAL):
                                     depth_cm=float(t.get("depth_cm", 10.0)),
                                 )
 
-                    if dist <= step_dist + 0.12:
-                        self._pose.x = tx
-                        self._pose.y = ty
-                        wp_idx += 1
-                    self._update_lidar_unlocked()
+                    if not self.fast_sim or self._pedestrian_active:
+                        self._update_lidar_unlocked()
+                    else:
+                        self._lidar_dirty = True
                     sleep_now = self.step_sleep_s
+
+            if fire_cb is not None:
+                try:
+                    fire_cb(fire_mode)
+                except Exception:
+                    pass
 
             if sleep_now > 0.0:
                 time.sleep(sleep_now)
 
+        final_cb: Callable[[str], None] | None = None
+        final_mode = self._cleaning_mode
         with self._lock:
-            self._pose.yaw_deg = _wrap_angle_deg(yaw_deg)
-            self._vx = 0.0
-            self._vy = 0.0
-            self._wz = 0.0
+            if not pass_through:
+                self._pose.yaw_deg = _wrap_angle_deg(yaw_deg)
+                self._vx = 0.0
+                self._vy = 0.0
+                self._wz = 0.0
             self._rerouting = False
             self._active_path = []
             self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
             self._update_lidar_unlocked()
-            return NavigationResult(
+            if self._swept_path and self._on_swept_progress is not None:
+                final_cb = self._on_swept_progress
+                final_mode = self._cleaning_mode
+            nav_out = NavigationResult(
                 status="blocked_rerouted" if rerouted else "reached",
                 final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 duration_s=round(time.monotonic() - t0, 3),
                 rerouted=rerouted,
                 cleared_target_ids=cleared_ids,
             )
+
+        if final_cb is not None:
+            try:
+                final_cb(final_mode)
+            except Exception:
+                pass
+        return nav_out
 
     def stop(self) -> None:
         with self._lock:

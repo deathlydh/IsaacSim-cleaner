@@ -4,6 +4,7 @@ wet-snow sensor de-icing, dock service + exact-cell resume, and 7 1-click demo s
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import inspect
 import math
 from pathlib import Path
 import threading
@@ -640,167 +641,239 @@ class MissionManager:
             return round(max(75.0, dist_m / 0.25 + 35.0), 2)
         return round(max(25.0, dist_m / 0.65 + 15.0), 2)
 
+    def _adapter_supports_pass_through(self) -> bool:
+        try:
+            sig = inspect.signature(self.adapter.navigate_to)
+            for p in sig.parameters.values():
+                if p.name == "pass_through" or p.kind == inspect.Parameter.VAR_KEYWORD:
+                    return True
+        except (TypeError, ValueError):
+            pass
+        return False
+
+    def _navigate_adapter(
+        self,
+        x: float,
+        y: float,
+        yaw_deg: float,
+        *,
+        zone_id: str | None = None,
+        cleaning_mode: CleaningMode | str | None = None,
+        timeout_s: float = 60.0,
+        cancel_check: Any = None,
+        pass_through: bool = False,
+    ) -> Any:
+        if pass_through and self._adapter_supports_pass_through():
+            return self.adapter.navigate_to(
+                x,
+                y,
+                yaw_deg,
+                zone_id=zone_id,
+                cleaning_mode=cleaning_mode,
+                timeout_s=timeout_s,
+                cancel_check=cancel_check,
+                pass_through=True,  # type: ignore[call-arg]
+            )
+        return self.adapter.navigate_to(
+            x,
+            y,
+            yaw_deg,
+            zone_id=zone_id,
+            cleaning_mode=cleaning_mode,
+            timeout_s=timeout_s,
+            cancel_check=cancel_check,
+        )
+
+    def _apply_swept_path(
+        self,
+        *,
+        mission_id: int,
+        planner: CoveragePlanner,
+        swept_points: list[tuple[float, float]],
+        cleaning_mode: str,
+        persist_db: bool = True,
+    ) -> int:
+        """Mark pending cells cleaned STRICTLY along real bucket trajectory (dist <= clearing_width * 0.58)."""
+        if not swept_points or cleaning_mode == CleaningMode.IDLE.value:
+            return 0
+
+        clearing_width_m = float(
+            getattr(
+                planner,
+                "clearing_width_m",
+                0.92 if getattr(planner, "attachment_type", "snow_plow_auger") == "snow_plow_auger" else 0.76,
+            )
+        )
+        sweep_radius_m = clearing_width_m * 0.58
+        cell_status = (
+            "spot_turbo"
+            if cleaning_mode in (CleaningMode.TURBO.value, CleaningMode.VACUUM_TURBO.value)
+            else "cleaned"
+        )
+
+        # Build continuous physical segments (never bridge discontinuous jumps > 1.5 m)
+        segments: list[tuple[float, float, float, float]] = []
+        if len(swept_points) == 1:
+            p0 = swept_points[0]
+            segments.append((float(p0[0]), float(p0[1]), float(p0[0]), float(p0[1])))
+        else:
+            for a, b in zip(swept_points, swept_points[1:]):
+                ax, ay = float(a[0]), float(a[1])
+                bx, by = float(b[0]), float(b[1])
+                if math.hypot(bx - ax, by - ay) <= 1.5:
+                    segments.append((ax, ay, bx, by))
+                else:
+                    segments.append((ax, ay, ax, ay))
+                    segments.append((bx, by, bx, by))
+
+        xs = [float(p[0]) for p in swept_points]
+        ys = [float(p[1]) for p in swept_points]
+        min_x = min(xs) - sweep_radius_m - 1e-4
+        max_x = max(xs) + sweep_radius_m + 1e-4
+        min_y = min(ys) - sweep_radius_m - 1e-4
+        max_y = max(ys) + sweep_radius_m + 1e-4
+
+        newly_cleaned: list[tuple[int, str]] = []
+        with self._lock:
+            for cell in planner.cells:
+                if cell.status != "pending":
+                    continue
+                cx, cy = float(cell.x), float(cell.y)
+                if cx < min_x or cx > max_x or cy < min_y or cy > max_y:
+                    continue
+                hit = False
+                for ax, ay, bx, by in segments:
+                    if _point_to_segment_distance(cx, cy, ax, ay, bx, by) <= sweep_radius_m:
+                        hit = True
+                        break
+                if hit:
+                    planner.mark_cell(cell.cell_index, cell_status)
+                    newly_cleaned.append((cell.cell_index, cell_status))
+                    self._recent_cleaned_xy.append([round(cx, 3), round(cy, 3)])
+            if len(self._recent_cleaned_xy) > 240:
+                self._recent_cleaned_xy = self._recent_cleaned_xy[-240:]
+
+        if newly_cleaned:
+            if persist_db:
+                for ci, st in newly_cleaned:
+                    try:
+                        self.db.update_coverage_cell(mission_id, ci, st, passes=1)
+                    except DatabaseWriteError:
+                        pass
+            pstats = planner.stats()
+            if hasattr(self.adapter, "set_coverage_progress"):
+                self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
+        return len(newly_cleaned)
+
+    def _drain_and_apply_swept_path(
+        self,
+        *,
+        mission_id: int,
+        planner: CoveragePlanner,
+        cleaning_mode: str,
+        persist_db: bool = True,
+    ) -> int:
+        consume_fn = getattr(self.adapter, "consume_swept_path", None)
+        if not callable(consume_fn):
+            return 0
+        pts = consume_fn()
+        if not pts:
+            return 0
+        return self._apply_swept_path(
+            mission_id=mission_id,
+            planner=planner,
+            swept_points=pts,
+            cleaning_mode=cleaning_mode,
+            persist_db=persist_db,
+        )
+
+    def _persist_honest_mission_progress(
+        self,
+        *,
+        mission_id: int,
+        planner: CoveragePlanner,
+        collected_items: int,
+        service_cycles_done: int,
+    ) -> dict[str, Any]:
+        pstats = planner.stats()
+        tel = self.adapter.get_telemetry()
+        if hasattr(self.adapter, "set_coverage_progress"):
+            self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
+        try:
+            self.db.update_mission(
+                mission_id,
+                cleaned_cells=pstats["cleaned_cells"],
+                skipped_cells=pstats["skipped_cells"],
+                cleaned_area_m2=pstats["cleaned_area_m2"],
+                coverage_pct=pstats["coverage_pct"],
+                snow_cleared_m3=tel.resources.snow_cleared_m3,
+                collected_items=collected_items,
+                collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
+                service_cycles=service_cycles_done,
+            )
+        except DatabaseWriteError:
+            pass
+        return pstats
+
     def _build_zone_stripe_plan(
         self,
-        cells: list[Any],
-        budget: int | None,
+        planner: CoveragePlanner,
         start_xy: tuple[float, float],
     ) -> list[dict[str, Any]]:
-        """Partition CoveragePlanner cells into ordered sequential boustrophedon stripes per zone.
-
-        Guarantees:
-          - Every zone is swept row-by-row in alternating +X / -X snake passes (zero diagonal jumps).
-          - Zone entry side (bottom vs top, left vs right) is chosen from the nearest corner to the
-            robot's exit position from the prior zone, eliminating cross-plaza ping-ponging.
-          - Each stripe owns a contiguous slice [start_idx .. end_idx] of ``cells`` and a disjoint
-            Y-band covering the zone's entire Y span so every target is visited on its own stripe.
-        """
+        """Build full dense boustrophedon stripes (0.80 m snow / 0.65 m vacuum) with ZERO artificial thinning."""
+        if hasattr(planner, "build_stripe_plan"):
+            return planner.build_stripe_plan(start_xy=start_xy, reorder_cells=True)
+        # Fallback for any minimal planner shim
+        cells = planner.cells
         if not cells:
             return []
-
-        # 1. Extract contiguous zone spans in exact planner order
-        zone_spans: list[tuple[str, int, int]] = []
-        i = 0
-        n_cells = len(cells)
-        while i < n_cells:
-            zid = str(cells[i].zone_id)
-            j = i + 1
-            while j < n_cells and str(cells[j].zone_id) == zid:
-                j += 1
-            zone_spans.append((zid, i, j - 1))
-            i = j
-
-        # Resolve effective segment budget (honoring explicit budget; denser stripes for 3D Isaac default)
-        if budget is not None:
-            total_budget = max(len(zone_spans), int(budget))
-        elif getattr(self.adapter, "mode_name", "mock") in ("isaac", "real_cleanbot"):
-            total_budget = max(self.default_waypoint_budget, len(zone_spans) * 5)
-        else:
-            total_budget = max(len(zone_spans), self.default_waypoint_budget)
-
-        # Count unique horizontal rows (gy) per zone so vertical stripe spacing is uniform across zones
-        zone_rows_info: list[tuple[str, int, int, dict[int, list[Any]], list[int]]] = []
-        for zid, z_start, z_end in zone_spans:
-            rows_by_gy: dict[int, list[Any]] = {}
-            for ci in range(z_start, z_end + 1):
-                c = cells[ci]
-                rows_by_gy.setdefault(int(c.gy), []).append(c)
-            for gy_k in rows_by_gy:
-                rows_by_gy[gy_k].sort(key=lambda c: float(c.x))
-            gys = sorted(rows_by_gy.keys())
-            zone_rows_info.append((zid, z_start, z_end, rows_by_gy, gys))
-
-        # Allocate K_z stripes per zone proportionally to unique row count, strictly sum(K_z) <= total_budget
-        alloc: list[int] = [1] * len(zone_rows_info)
-        max_caps: list[int] = [max(1, min(len(info[4]), info[2] - info[1] + 1)) for info in zone_rows_info]
-        remaining = max(0, total_budget - len(zone_rows_info))
-        if remaining > 0:
-            weights = [float(max(1, len(info[4]))) for info in zone_rows_info]
-            total_w = sum(weights)
-            extras = [0] * len(zone_rows_info)
-            fracs: list[tuple[float, int]] = []
-            for idx_z, w in enumerate(weights):
-                raw = remaining * (w / total_w)
-                whole = min(int(math.floor(raw)), max(0, max_caps[idx_z] - 1))
-                extras[idx_z] = whole
-                fracs.append((raw - whole, idx_z))
-            leftover = remaining - sum(extras)
-            fracs.sort(key=lambda pair: (-pair[0], pair[1]))
-            for _ in range(leftover):
-                placed = False
-                for _, idx_z in fracs:
-                    if alloc[idx_z] + extras[idx_z] < max_caps[idx_z]:
-                        extras[idx_z] += 1
-                        placed = True
-                        break
-                if not placed:
-                    break
-            alloc = [alloc[idx_z] + extras[idx_z] for idx_z in range(len(zone_rows_info))]
-
+        rows: dict[tuple[str, int], list[Any]] = {}
+        order: list[tuple[str, int]] = []
+        for c in cells:
+            key = (str(c.zone_id), int(c.gy))
+            if key not in rows:
+                order.append(key)
+                rows[key] = []
+            rows[key].append(c)
         plan: list[dict[str, Any]] = []
-        cur_x, cur_y = float(start_xy[0]), float(start_xy[1])
-
-        for (zid, z_start, z_end, rows_by_gy, gys), k_stripes in zip(zone_rows_info, alloc):
-            z_count = z_end - z_start + 1
-            k = max(1, min(k_stripes, len(gys), z_count))
-
-            y_bot = float(rows_by_gy[gys[0]][0].y)
-            y_top = float(rows_by_gy[gys[-1]][0].y)
-            # Enter from whichever Y edge (bottom or top) is closest to current robot position
-            if abs(cur_y - y_top) + 0.5 < abs(cur_y - y_bot):
-                ordered_gys = list(reversed(gys))
-            else:
-                ordered_gys = list(gys)
-
-            # Partition ordered_gys into k non-empty contiguous row bands
-            bands: list[list[int]] = []
-            for b in range(k):
-                r0 = (b * len(ordered_gys)) // k
-                r1 = ((b + 1) * len(ordered_gys)) // k
-                if r1 <= r0:
-                    r1 = min(len(ordered_gys), r0 + 1)
-                bands.append(ordered_gys[r0:r1])
-
-            # Precompute representative row center Y for each band to build Voronoi Y-ownership intervals
-            rep_rows: list[list[Any]] = []
-            band_center_ys: list[float] = []
-            for band in bands:
-                rep_gy = band[len(band) // 2]
-                rcells = rows_by_gy[rep_gy]
-                rep_rows.append(rcells)
-                band_center_ys.append(float(rcells[0].y))
-
-            sorted_pos_by_y = sorted(range(k), key=lambda idx_b: band_center_ys[idx_b])
-            y_bounds_by_band: dict[int, tuple[float, float]] = {}
-            for rank, idx_b in enumerate(sorted_pos_by_y):
-                y_lo = -1e9 if rank == 0 else 0.5 * (band_center_ys[sorted_pos_by_y[rank - 1]] + band_center_ys[idx_b])
-                y_hi = 1e9 if rank == k - 1 else 0.5 * (band_center_ys[idx_b] + band_center_ys[sorted_pos_by_y[rank + 1]])
-                y_bounds_by_band[idx_b] = (y_lo, y_hi)
-
-            going_east = True
-            for b in range(k):
-                c0 = z_start + (b * z_count) // k
-                c1 = z_start + ((b + 1) * z_count) // k - 1
-                if b == k - 1:
-                    c1 = z_end
-                if c1 < c0:
-                    c1 = c0
-
-                rcells = rep_rows[b]
-                left_cell = rcells[0]
-                right_cell = rcells[-1]
-                mid_cell = rcells[len(rcells) // 2]
-
-                if b == 0:
-                    going_east = abs(cur_x - float(left_cell.x)) <= abs(cur_x - float(right_cell.x))
-                else:
-                    going_east = not going_east
-
-                start_cell = left_cell if going_east else right_cell
-                end_cell = right_cell if going_east else left_cell
-                y_lo, y_hi = y_bounds_by_band[b]
-
-                plan.append(
-                    {
-                        "zone_id": zid,
-                        "stripe_index": b,
-                        "start_idx": c0,
-                        "end_idx": c1,
-                        "start_x": float(start_cell.x),
-                        "start_y": float(start_cell.y),
-                        "end_x": float(end_cell.x),
-                        "end_y": float(end_cell.y),
-                        "mid_x": float(mid_cell.x),
-                        "mid_y": float(mid_cell.y),
-                        "mid_cell": mid_cell,
-                        "end_cell": end_cell,
-                        "y_band_lo": y_lo,
-                        "y_band_hi": y_hi,
-                        "going_east": going_east,
-                    }
-                )
-                cur_x, cur_y = float(end_cell.x), float(end_cell.y)
-
+        for idx, (zid, gy) in enumerate(order):
+            rcells = sorted(rows[(zid, gy)], key=lambda c: float(c.x))
+            going_east = (idx % 2) == 0
+            if not going_east:
+                rcells.reverse()
+            s_c, e_c, m_c = rcells[0], rcells[-1], rcells[len(rcells) // 2]
+            idxs = [c.cell_index for c in rcells]
+            plan.append(
+                {
+                    "zone_id": zid,
+                    "stripe_index": idx,
+                    "row_index": idx,
+                    "total_rows": len(order),
+                    "run_index": 0,
+                    "gy": gy,
+                    "y": float(m_c.y),
+                    "start_idx": min(idxs),
+                    "end_idx": max(idxs),
+                    "cell_indices": idxs,
+                    "cells": rcells,
+                    "start_x": float(s_c.x),
+                    "start_y": float(s_c.y),
+                    "end_x": float(e_c.x),
+                    "end_y": float(e_c.y),
+                    "mid_x": float(m_c.x),
+                    "mid_y": float(m_c.y),
+                    "start_cell": s_c,
+                    "mid_cell": m_c,
+                    "end_cell": e_c,
+                    "y_band_lo": -1e9,
+                    "y_band_hi": 1e9,
+                    "going_east": going_east,
+                    "y_progress_dir": 1,
+                    "is_final_row": idx == len(order) - 1,
+                    "heading_deg": 0.0 if going_east else 180.0,
+                    "chute_angle_deg": float(getattr(m_c, "chute_angle_deg", 62.0 if going_east else -62.0)),
+                }
+            )
         return plan
 
     def _run_mission_worker(
@@ -809,6 +882,7 @@ class MissionManager:
         zone_ids: list[str] | None,
         waypoint_budget: int | None,
     ) -> None:
+        del waypoint_budget  # True dense boustrophedon never thins lanes artificially
         mission = self.db.get_mission(mission_id)
         if mission is None:
             return
@@ -827,6 +901,7 @@ class MissionManager:
         pedestrian_events = 0
         estop_tested = False
         collected_items = 0
+        swept_cb_attached = False
 
         try:
             self._transition(MissionState.PREPARING, "Проверка 3 модулей CleanBot S1")
@@ -854,8 +929,16 @@ class MissionManager:
                 self._transition(MissionState.COMPLETED_WITH_ERROR, "Нет доступных клеток покрытия")
                 return
 
+            # Build true dense boustrophedon stripes (0.80 m snow / 0.65 m vacuum) and align cell_index order
+            stripe_plan = self._build_zone_stripe_plan(
+                planner,
+                (float(tel0.pose.x), float(tel0.pose.y)),
+            )
+            cells = planner.cells
+
             with self._lock:
                 self._planner = planner
+                self._active_stripe_plan = stripe_plan
 
             self.db.replace_coverage_cells(
                 mission_id,
@@ -875,24 +958,48 @@ class MissionManager:
             )
             self.db.update_mission(mission_id, total_cells=len(cells), started_at=utc_now_iso())
 
-            # Build sequential boustrophedon stripe plan per zone (no diagonal cross-plaza jumps)
-            stripe_plan = self._build_zone_stripe_plan(
-                cells,
-                waypoint_budget,
-                (float(tel0.pose.x), float(tel0.pose.y)),
-            )
-            with self._lock:
-                self._active_stripe_plan = stripe_plan
+            # Clear any stale swept buffer and hook live mid-stripe honest coverage updates
+            if hasattr(self.adapter, "consume_swept_path"):
+                self.adapter.consume_swept_path()  # type: ignore[attr-defined]
+            if hasattr(self.adapter, "set_swept_callback"):
+                def _live_swept_cb(active_mode: str) -> None:
+                    self._drain_and_apply_swept_path(
+                        mission_id=mission_id,
+                        planner=planner,
+                        cleaning_mode=active_mode,
+                        persist_db=True,
+                    )
+
+                self.adapter.set_swept_callback(_live_swept_cb)  # type: ignore[attr-defined]
+                swept_cb_attached = True
+
             settings = self.db.get_settings()
             resume_bat_pct = float(settings.get("battery_resume_pct", 85.0))
+            lane_step = float(getattr(planner, "lane_spacing_m", 0.80))
 
-            self._transition(MissionState.RUNNING, f"Старт уборки ({len(cells)} клеток, {len(stripe_plan)} полос)")
+            self._transition(
+                MissionState.RUNNING,
+                f"Старт плотной змейки ({len(cells)} клеток, {len(stripe_plan)} полос, шаг {lane_step:.2f} м)",
+            )
             step_counter = 0
+            stripe_cursor = 0
             prev_zone_id: str | None = None
 
-            while True:
+            while stripe_cursor < len(stripe_plan):
                 if self._cancel_requested:
                     self.adapter.stop()
+                    self._drain_and_apply_swept_path(
+                        mission_id=mission_id,
+                        planner=planner,
+                        cleaning_mode=self.adapter.get_telemetry().cleaning_mode,
+                        persist_db=True,
+                    )
+                    self._persist_honest_mission_progress(
+                        mission_id=mission_id,
+                        planner=planner,
+                        collected_items=collected_items,
+                        service_cycles_done=service_cycles_done,
+                    )
                     self._transition(MissionState.CANCELLED, "Отменена оператором")
                     return
 
@@ -902,40 +1009,16 @@ class MissionManager:
                     self._pause_event.wait(timeout=0.1)
                     continue
 
-                next_idx = planner.get_next_pending_index()
-                if next_idx is None:
-                    break
-
-                # Locate the planned stripe segment covering next_idx
-                seg = next(
-                    (s for s in stripe_plan if s["start_idx"] <= next_idx <= s["end_idx"]),
-                    None,
-                )
-                if seg is None:
-                    seg_zone = cells[next_idx].zone_id
-                    end_idx = next_idx
-                    while end_idx + 1 < len(cells) and cells[end_idx + 1].zone_id == seg_zone:
-                        end_idx += 1
-                    seg = {
-                        "zone_id": seg_zone,
-                        "stripe_index": 0,
-                        "start_idx": next_idx,
-                        "end_idx": end_idx,
-                        "start_x": float(cells[next_idx].x),
-                        "start_y": float(cells[next_idx].y),
-                        "end_x": float(cells[end_idx].x),
-                        "end_y": float(cells[end_idx].y),
-                        "mid_x": float(cells[(next_idx + end_idx) // 2].x),
-                        "mid_y": float(cells[(next_idx + end_idx) // 2].y),
-                        "mid_cell": cells[(next_idx + end_idx) // 2],
-                        "end_cell": cells[end_idx],
-                        "y_band_lo": -1e9,
-                        "y_band_hi": 1e9,
-                        "going_east": True,
-                    }
-
+                seg = stripe_plan[stripe_cursor]
                 seg_zone = str(seg["zone_id"])
-                end_idx = int(seg["end_idx"])
+                seg_indices: list[int] = list(seg.get("cell_indices") or range(int(seg["start_idx"]), int(seg["end_idx"]) + 1))
+                pending_in_seg = [ci for ci in seg_indices if planner.cells[ci].status == "pending"]
+                if not pending_in_seg:
+                    stripe_cursor += 1
+                    continue
+
+                next_idx = pending_in_seg[0]
+                end_idx = seg_indices[-1]
                 target_cell = seg["mid_cell"]
                 with self._lock:
                     self._current_zone_id = seg_zone
@@ -967,8 +1050,9 @@ class MissionManager:
                     continue
 
                 # Find targets strictly belonging to THIS stripe band (never jump across the plaza!)
+                seg_cell_objs = [planner.cells[ci] for ci in seg_indices]
                 stripe_targets = self._find_nearby_targets(
-                    cells[next_idx : end_idx + 1],
+                    seg_cell_objs,
                     seg_zone,
                     scenario_name,
                     step_counter,
@@ -979,95 +1063,117 @@ class MissionManager:
                     tkind = str(tgt.get("kind", ""))
                     if tkind in ("large_obstacle", "wet_hazard", "ice_patch") and not (tgt.get("bypassed") or tgt.get("flagged")):
                         warnings_count += 1
+                        nearest_ci = min(
+                            seg_indices,
+                            key=lambda ci: math.hypot(
+                                float(planner.cells[ci].x) - float(tgt["x"]),
+                                float(planner.cells[ci].y) - float(tgt["y"]),
+                            ),
+                        )
                         self._inspect_and_handle_hazard(
                             mission_id=mission_id,
                             site_id=site_id,
                             target=tgt,
                             media_subdir=media_subdir,
                             planner=planner,
-                            cell_index=next_idx,
+                            cell_index=nearest_ci,
                         )
 
-                # Choose base cleaning mode & directional chute angle for this stripe
+                # Refresh pending cells after hazard marking
+                pending_in_seg = [ci for ci in seg_indices if planner.cells[ci].status == "pending"]
+                if not pending_in_seg:
+                    self._persist_honest_mission_progress(
+                        mission_id=mission_id,
+                        planner=planner,
+                        collected_items=collected_items,
+                        service_cycles_done=service_cycles_done,
+                    )
+                    prev_zone_id = seg_zone
+                    step_counter += 1
+                    stripe_cursor += 1
+                    continue
+
+                # Choose cleaning mode & smart directional chute angle (NEVER throws onto cleared lanes!)
                 zone_mode = zone_mode_map.get(seg_zone, default_mode)
                 if att_type == AttachmentType.SNOW_PLOW_AUGER.value and zone_mode.startswith("vacuum_"):
                     zone_mode = default_mode
                 elif att_type == AttachmentType.INDOOR_VACUUM.value and zone_mode.startswith("snow_"):
                     zone_mode = default_mode
 
-                seg_sx, seg_sy = float(seg["start_x"]), float(seg["start_y"])
-                seg_ex, seg_ey = float(seg["end_x"]), float(seg["end_y"])
-                sdx, sdy = seg_ex - seg_sx, seg_ey - seg_sy
-                slen = max(1e-6, math.hypot(sdx, sdy))
-                ux, uy = sdx / slen, sdy / slen
-                stripe_heading_deg = math.degrees(math.atan2(uy, ux))
-
-                # Collect uncleared cleanable targets on this stripe, sorted strictly FORWARD along the stripe
                 cleanable_tgts = [
                     t
                     for t in stripe_targets
                     if (not t.get("cleared")) and t.get("kind") in ("dry_snow", "wet_snow", "dry_trash")
                 ]
-                cleanable_tgts.sort(
-                    key=lambda t: (float(t["x"]) - seg_sx) * ux + (float(t["y"]) - seg_sy) * uy
-                )
-
-                # Build ordered forward legs: optional zone-entry approach -> cleanable targets -> stripe end
-                legs: list[tuple[float, float, dict[str, Any] | None, str, bool]] = []
-                cur_pose_entry = self.adapter.get_telemetry().pose
-                if (
-                    prev_zone_id is not None
-                    and seg_zone != prev_zone_id
-                    and math.hypot(cur_pose_entry.x - seg_sx, cur_pose_entry.y - seg_sy) > 4.5
-                ):
-                    legs.append((seg_sx, seg_sy, None, CleaningMode.IDLE.value, False))
-
-                any_spot_mode = False
+                stripe_mode = zone_mode
+                stripe_spot = False
+                stripe_spot_kind = ""
                 for ctgt in cleanable_tgts:
-                    ct_mode = zone_mode
-                    ct_spot = False
                     if ctgt.get("kind") == "wet_snow":
-                        ct_mode = CleaningMode.TURBO.value
-                        ct_spot = True
-                    elif ctgt.get("kind") == "dry_trash" and att_type == AttachmentType.INDOOR_VACUUM.value:
-                        ct_mode = CleaningMode.VACUUM_TURBO.value
-                        ct_spot = True
-                    if ct_spot:
-                        any_spot_mode = True
-                    legs.append((float(ctgt["x"]), float(ctgt["y"]), ctgt, ct_mode, ct_spot))
+                        stripe_mode = CleaningMode.TURBO.value
+                        stripe_spot = True
+                        stripe_spot_kind = "wet_snow"
+                        break
+                    if ctgt.get("kind") == "dry_trash" and att_type == AttachmentType.INDOOR_VACUUM.value:
+                        stripe_mode = CleaningMode.VACUUM_TURBO.value
+                        stripe_spot = True
+                        stripe_spot_kind = "dry_trash"
 
-                if not cleanable_tgts:
-                    legs.append((seg_ex, seg_ey, None, zone_mode, False))
-                else:
-                    last_tx = float(cleanable_tgts[-1]["x"])
-                    last_ty = float(cleanable_tgts[-1]["y"])
-                    rem_fwd = (seg_ex - last_tx) * ux + (seg_ey - last_ty) * uy
-                    rem_dist = math.hypot(seg_ex - last_tx, seg_ey - last_ty)
-                    # Continue forward to the end of the stripe without turning back
-                    if rem_fwd > 0.8 and rem_dist > 1.2:
-                        legs.append((seg_ex, seg_ey, None, zone_mode, False))
+                # Capture before-frames for cleanable targets on this stripe without stopping mid-lane
+                target_before_frames: list[tuple[dict[str, Any], np.ndarray]] = []
+                for ctgt in cleanable_tgts:
+                    cap_fn = self.adapter.capture_frame
+                    if self.adapter.mode_name == "mock":
+                        b_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting(), override_targets=[ctgt], cleaned=False)  # type: ignore[call-arg]
+                    else:
+                        b_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting())
+                    self._run_live_cv_update(b_frame.image_rgb, site_id=site_id)
+                    target_before_frames.append((ctgt, b_frame.image_rgb))
 
-                chute_deg = planner.compute_chute_angle_deg(float(seg["mid_x"]), float(seg["mid_y"]), stripe_heading_deg)
+                # Start from first still-pending cell on this stripe so mid-stripe resumes never re-drive cleaned half
+                first_pending_cell = planner.cells[pending_in_seg[0]]
+                last_pending_cell = planner.cells[pending_in_seg[-1]]
+                seg_sx, seg_sy = float(first_pending_cell.x), float(first_pending_cell.y)
+                seg_ex, seg_ey = float(last_pending_cell.x), float(last_pending_cell.y)
+                chute_deg = float(seg.get("chute_angle_deg", 62.0 if seg.get("going_east", True) else -62.0))
+
+                # Build clean continuous legs: optional entry/turn to stripe start -> single unbroken stripe pass
+                legs: list[tuple[float, float, str, bool, bool]] = []
+                cur_pose_entry = self.adapter.get_telemetry().pose
+                dist_to_start = math.hypot(cur_pose_entry.x - seg_sx, cur_pose_entry.y - seg_sy)
+                is_adjacent_lane_step = (
+                    prev_zone_id == seg_zone
+                    and 0.45 < dist_to_start <= 1.65
+                    and not planner._collides_static_obstacle(
+                        0.5 * (cur_pose_entry.x + seg_sx),
+                        0.5 * (cur_pose_entry.y + seg_sy),
+                    )
+                )
+                if dist_to_start > 0.45:
+                    entry_mode = stripe_mode if is_adjacent_lane_step else CleaningMode.IDLE.value
+                    # Smooth pass-through entry onto lane start (no full stop before straight sweep)
+                    legs.append((seg_sx, seg_sy, entry_mode, False, True))
+
+                stripe_len = math.hypot(seg_ex - seg_sx, seg_ey - seg_sy)
+                if stripe_len > 0.15 or (not legs) or (legs[-1][2] == CleaningMode.IDLE.value):
+                    legs.append((seg_ex, seg_ey, stripe_mode, stripe_spot, False))
 
                 seg_interrupted = False
                 seg_skipped = False
-                for leg_x, leg_y, leg_tgt, leg_mode, leg_spot in legs:
-                    before_rgb: np.ndarray | None = None
-                    if leg_tgt is not None:
-                        cap_fn = self.adapter.capture_frame
-                        if self.adapter.mode_name == "mock":
-                            before_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting(), override_targets=[leg_tgt], cleaned=False)  # type: ignore[call-arg]
-                        else:
-                            before_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting())
-                        before_rgb = before_frame.image_rgb
-                        self._run_live_cv_update(before_rgb, site_id=site_id)
+                seg_rerouted = False
+                cleared_in_stripe: set[str] = set()
 
+                for leg_x, leg_y, leg_mode, leg_spot, leg_pass_through in legs:
                     if leg_spot and self._fsm is not None and self._fsm.state == MissionState.RUNNING:
-                        self._transition(MissionState.SPOT_CLEANING, f"Усиленный проход: {leg_tgt['kind']}")  # type: ignore[index]
+                        self._transition(MissionState.SPOT_CLEANING, f"Усиленный проход: {stripe_spot_kind or leg_mode}")
 
                     self.adapter.set_cleaning_mode(leg_mode, chute_angle_deg=chute_deg)
                     cur_pose = self.adapter.get_telemetry().pose
-                    nav_yaw = math.degrees(math.atan2(leg_y - cur_pose.y, leg_x - cur_pose.x))
+                    nav_yaw = (
+                        math.degrees(math.atan2(leg_y - cur_pose.y, leg_x - cur_pose.x))
+                        if math.hypot(leg_x - cur_pose.x, leg_y - cur_pose.y) > 1e-3
+                        else float(seg.get("heading_deg", 0.0))
+                    )
                     eff_timeout = self._compute_nav_timeout_s(leg_x, leg_y, start_pose=cur_pose)
 
                     # If pedestrian fault is armed on adapter, transition to waiting_for_clear_path around navigation
@@ -1083,7 +1189,7 @@ class MissionManager:
                             mission_id=mission_id,
                         )
 
-                    nav_res = self.adapter.navigate_to(
+                    nav_res = self._navigate_adapter(
                         leg_x,
                         leg_y,
                         nav_yaw,
@@ -1091,17 +1197,48 @@ class MissionManager:
                         cleaning_mode=leg_mode,
                         timeout_s=eff_timeout,
                         cancel_check=self._cancel_check,
+                        pass_through=leg_pass_through,
                     )
 
+                    # Always drain any remaining real swept bucket samples (even on partial/interrupted legs!)
+                    self._drain_and_apply_swept_path(
+                        mission_id=mission_id,
+                        planner=planner,
+                        cleaning_mode=leg_mode,
+                        persist_db=True,
+                    )
+                    if nav_res.cleared_target_ids:
+                        cleared_in_stripe.update(nav_res.cleared_target_ids)
+                        with self._lock:
+                            self._cleared_targets_count += len(nav_res.cleared_target_ids)
+
                     if nav_res.status == "cancelled":
+                        self._persist_honest_mission_progress(
+                            mission_id=mission_id,
+                            planner=planner,
+                            collected_items=collected_items,
+                            service_cycles_done=service_cycles_done,
+                        )
                         self._transition(MissionState.CANCELLED, "Отменена во время движения")
                         return
 
                     if nav_res.status == "paused":
+                        self._persist_honest_mission_progress(
+                            mission_id=mission_id,
+                            planner=planner,
+                            collected_items=collected_items,
+                            service_cycles_done=service_cycles_done,
+                        )
                         seg_interrupted = True
                         break
 
                     if nav_res.status == "estop":
+                        self._persist_honest_mission_progress(
+                            mission_id=mission_id,
+                            planner=planner,
+                            collected_items=collected_items,
+                            service_cycles_done=service_cycles_done,
+                        )
                         if self._fsm is not None and self._fsm.can_transition(MissionState.INTERVENTION_REQUIRED):
                             self._transition(MissionState.INTERVENTION_REQUIRED, "Аварийный стоп E-STOP")
                         self._pause_event.clear()
@@ -1109,13 +1246,13 @@ class MissionManager:
                         break
 
                     if nav_res.status == "sensor_fouled":
-                        # Handle wet-snow sensor occlusion via optical heater or warm dock
+                        resume_now = planner.get_next_pending_index()
                         deiced_ok, used_dock = self._handle_sensor_fouling(
                             mission_id=mission_id,
                             site_id=site_id,
                             site_cfg=site_cfg,
                             media_subdir=media_subdir,
-                            resume_index=next_idx,
+                            resume_index=next_idx if resume_now is None else resume_now,
                             target_battery_pct=resume_bat_pct,
                         )
                         if not deiced_ok:
@@ -1123,23 +1260,25 @@ class MissionManager:
                         deicing_count += 1
                         if used_dock:
                             service_cycles_done += 1
-                            resumed_indices.append(next_idx)
+                            resumed_indices.append(next_idx if resume_now is None else resume_now)
                         seg_interrupted = True
                         break
 
                     if nav_res.status == "resource_low":
                         reason = str(nav_res.error_code or "low_battery")
+                        resume_now = planner.get_next_pending_index()
+                        eff_resume = next_idx if resume_now is None else resume_now
                         res_cycle = self._execute_dock_service_and_resume(
                             mission_id=mission_id,
                             site_cfg=site_cfg,
                             reason=reason,
-                            resume_index=next_idx,
+                            resume_index=eff_resume,
                             target_battery_pct=resume_bat_pct,
                         )
                         if res_cycle is None:
                             return
                         service_cycles_done += 1
-                        resumed_indices.append(next_idx)
+                        resumed_indices.append(eff_resume)
                         seg_interrupted = True
                         break
 
@@ -1150,7 +1289,7 @@ class MissionManager:
                         ):
                             self._transition(MissionState.RUNNING, "Участок недостижим — переход к следующему сегменту")
                         skipped_indices: list[int] = []
-                        for ci in range(next_idx, end_idx + 1):
+                        for ci in seg_indices:
                             if planner.cells[ci].status == "pending":
                                 planner.mark_cell(ci, "skipped_obstacle")
                                 self.db.update_coverage_cell(mission_id, ci, "skipped_obstacle", passes=0)
@@ -1172,29 +1311,21 @@ class MissionManager:
                                 "status": nav_res.status,
                                 "error_code": err_code,
                                 "error_message": err_msg,
-                                "segment_start_index": next_idx,
+                                "segment_start_index": seg_indices[0],
                                 "segment_end_index": end_idx,
                                 "skipped_cell_indices": skipped_indices,
                                 "skipped_count": len(skipped_indices),
                                 "target_xy": [round(leg_x, 3), round(leg_y, 3)],
                             },
                         )
-                        pstats = planner.stats()
-                        tel = self.adapter.get_telemetry()
-                        if hasattr(self.adapter, "set_coverage_progress"):
-                            self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
-                        self.db.update_mission(
-                            mission_id,
-                            cleaned_cells=pstats["cleaned_cells"],
-                            skipped_cells=pstats["skipped_cells"],
-                            cleaned_area_m2=pstats["cleaned_area_m2"],
-                            coverage_pct=pstats["coverage_pct"],
-                            snow_cleared_m3=tel.resources.snow_cleared_m3,
+                        self._persist_honest_mission_progress(
+                            mission_id=mission_id,
+                            planner=planner,
                             collected_items=collected_items,
-                            collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
-                            service_cycles=service_cycles_done,
+                            service_cycles_done=service_cycles_done,
                         )
                         step_counter += 1
+                        stripe_cursor += 1
                         prev_zone_id = seg_zone
                         seg_skipped = True
                         break
@@ -1205,7 +1336,7 @@ class MissionManager:
                             nav_res=nav_res,
                             zone_id=seg_zone,
                             target_xy=(leg_x, leg_y),
-                            segment_range=(next_idx, end_idx),
+                            segment_range=(seg_indices[0], end_idx),
                             planner=planner,
                             summary_base={
                                 "scenario_name": scenario_name,
@@ -1222,6 +1353,7 @@ class MissionManager:
                         return
 
                     if nav_res.rerouted:
+                        seg_rerouted = True
                         self._emit_event(
                             category="navigation",
                             severity="warning",
@@ -1234,61 +1366,59 @@ class MissionManager:
                     elif self._fsm is not None and self._fsm.state in (MissionState.WAITING_FOR_CLEAR_PATH, MissionState.SPOT_CLEANING):
                         self._transition(MissionState.RUNNING, "Возврат к штатному проходу")
 
-                    with self._lock:
-                        self._recent_cleaned_xy.append([round(leg_x, 3), round(leg_y, 3)])
-                        self._cleared_targets_count += len(nav_res.cleared_target_ids)
+                if seg_interrupted or seg_skipped:
+                    continue
 
-                    # Before/After CV verification on cleared target right after driving over it
-                    if leg_tgt is not None and before_rgb is not None:
+                # If A* detoured around a dynamic pedestrian/obstacle, mark ONLY un-swept bypassed cells skipped_obstacle
+                if seg_rerouted:
+                    for ci in seg_indices:
+                        if planner.cells[ci].status == "pending":
+                            planner.mark_cell(ci, "skipped_obstacle")
+                            self.db.update_coverage_cell(mission_id, ci, "skipped_obstacle", passes=0)
+
+                # Before/After CV verification for targets physically cleared along this continuous stripe
+                for ctgt, before_rgb in target_before_frames:
+                    tid = str(ctgt["id"])
+                    dist_to_stripe = _point_to_segment_distance(
+                        float(ctgt["x"]),
+                        float(ctgt["y"]),
+                        seg_sx,
+                        seg_sy,
+                        seg_ex,
+                        seg_ey,
+                    )
+                    if tid in cleared_in_stripe or dist_to_stripe <= max(0.95, float(ctgt.get("radius_m", 0.9)) + 0.35):
                         if hasattr(self.adapter, "mark_target_status"):
-                            self.adapter.mark_target_status(leg_tgt["id"], cleared=True)  # type: ignore[attr-defined]
-                        if leg_tgt["id"] not in nav_res.cleared_target_ids:
+                            self.adapter.mark_target_status(tid, cleared=True)  # type: ignore[attr-defined]
+                        if tid not in cleared_in_stripe:
                             with self._lock:
                                 self._cleared_targets_count += 1
                             if hasattr(self.adapter, "_res"):
                                 self.adapter._res.record_target_cleared(  # type: ignore[attr-defined]
-                                    str(leg_tgt["kind"]),
-                                    radius_m=float(leg_tgt.get("radius_m", 1.0)),
-                                    depth_cm=float(leg_tgt.get("depth_cm", 10.0)),
+                                    str(ctgt["kind"]),
+                                    radius_m=float(ctgt.get("radius_m", 1.0)),
+                                    depth_cm=float(ctgt.get("depth_cm", 10.0)),
                                 )
                         collected_items += 1
                         self._verify_and_record_cleaned_target(
                             mission_id=mission_id,
                             site_id=site_id,
-                            target=leg_tgt,
+                            target=ctgt,
                             before_rgb=before_rgb,
-                            cleaning_mode=leg_mode,
+                            cleaning_mode=stripe_mode,
                             media_subdir=media_subdir,
                         )
 
-                if seg_interrupted or seg_skipped:
-                    continue
-
-                # Mark segment cells cleaned in planner & DB
-                cell_status = "spot_turbo" if any_spot_mode else "cleaned"
-                for ci in range(next_idx, end_idx + 1):
-                    if planner.cells[ci].status == "pending":
-                        planner.mark_cell(ci, cell_status)
-                        self.db.update_coverage_cell(mission_id, ci, cell_status, passes=1)
-
-                # Sync progress to DB and adapter telemetry
-                pstats = planner.stats()
-                tel = self.adapter.get_telemetry()
-                if hasattr(self.adapter, "set_coverage_progress"):
-                    self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
-                self.db.update_mission(
-                    mission_id,
-                    cleaned_cells=pstats["cleaned_cells"],
-                    skipped_cells=pstats["skipped_cells"],
-                    cleaned_area_m2=pstats["cleaned_area_m2"],
-                    coverage_pct=pstats["coverage_pct"],
-                    snow_cleared_m3=tel.resources.snow_cleared_m3,
+                # Sync strictly honest progress to DB and adapter telemetry (ZERO bulk credit!)
+                self._persist_honest_mission_progress(
+                    mission_id=mission_id,
+                    planner=planner,
                     collected_items=collected_items,
-                    collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
-                    service_cycles=service_cycles_done,
+                    service_cycles_done=service_cycles_done,
                 )
                 prev_zone_id = seg_zone
                 step_counter += 1
+                stripe_cursor += 1
 
             # All planned cells complete -> return to dock for end-of-shift parking
             self.adapter.set_cleaning_mode(CleaningMode.IDLE)
@@ -1394,6 +1524,12 @@ class MissionManager:
                 message=f"Ошибка выполнения миссии #{mission_id}: {exc}",
                 mission_id=mission_id,
             )
+        finally:
+            if swept_cb_attached and hasattr(self.adapter, "set_swept_callback"):
+                try:
+                    self.adapter.set_swept_callback(None)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
 
     def _stop_and_disable_deck_safe(self) -> None:
         """Safely disengage cleaning attachment and zero robot velocity."""
@@ -2016,12 +2152,8 @@ class MissionManager:
         self._transition(MissionState.RESUMING_UNFINISHED, f"Возврат точно к неубранной клетке #{exact_idx}")
         resume_cell = self._planner.cells[exact_idx] if self._planner is not None else None
         if resume_cell is not None:
-            resume_seg = next(
-                (s for s in self._active_stripe_plan if s["start_idx"] <= exact_idx <= s["end_idx"]),
-                None,
-            )
-            resume_x = float(resume_seg["start_x"]) if resume_seg is not None else float(resume_cell.x)
-            resume_y = float(resume_seg["start_y"]) if resume_seg is not None else float(resume_cell.y)
+            resume_x = float(resume_cell.x)
+            resume_y = float(resume_cell.y)
             resume_timeout = self._compute_nav_timeout_s(resume_x, resume_y)
             nav_resume = self.adapter.navigate_to(
                 resume_x,

@@ -124,6 +124,91 @@ class CoveragePlannerTest(unittest.TestCase):
             self.assertGreaterEqual(ang, -75.0)
             self.assertLessEqual(ang, 75.0)
 
+    def test_dense_lane_spacing_snow_and_vacuum_and_obstacle_splitting(self) -> None:
+        # Snow module: exact 0.80 m lane spacing (0.92 m blade -> ~13% overlap)
+        snow_e1 = CoveragePlanner(self.street_cfg, self.robot_cfg, enabled_zone_ids=["E1"])
+        self.assertAlmostEqual(snow_e1.lane_spacing_m, 0.80, places=3)
+        self.assertAlmostEqual(snow_e1.clearing_width_m, 0.92, places=3)
+        self.assertAlmostEqual(snow_e1.honest_sweep_radius_m, 0.92 * 0.58, places=4)
+        snow_e1.plan()
+        e1_stripes = snow_e1.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
+        self.assertIn(len(e1_stripes), (13, 14))
+        e1_ys = [round(float(s["y"]), 3) for s in e1_stripes]
+        for y0, y1 in zip(e1_ys, e1_ys[1:]):
+            self.assertAlmostEqual(y1 - y0, 0.80, places=3)
+
+        # Indoor vacuum module: exact 0.65 m lane spacing (0.76 m deck -> ~14.5% overlap)
+        vac_v1 = CoveragePlanner(self.campus_cfg, self.robot_cfg, enabled_zone_ids=["V1"])
+        self.assertAlmostEqual(vac_v1.lane_spacing_m, 0.65, places=3)
+        self.assertAlmostEqual(vac_v1.clearing_width_m, 0.76, places=3)
+        self.assertAlmostEqual(vac_v1.honest_sweep_radius_m, 0.76 * 0.58, places=4)
+        vac_v1.plan()
+        v1_ys = sorted({round(float(c.y), 3) for c in vac_v1.cells})
+        self.assertGreaterEqual(len(v1_ys), 13)
+        for y0, y1 in zip(v1_ys, v1_ys[1:]):
+            self.assertAlmostEqual(y1 - y0, 0.65, places=3)
+
+        # Static obstacle splitting: tree_1 (-4.0, -4.5, 2.2x2.2) in S1 splits intersecting lanes into 2 clean runs
+        snow_s1 = CoveragePlanner(self.street_cfg, self.robot_cfg, enabled_zone_ids=["S1"])
+        snow_s1.plan()
+        s1_stripes = snow_s1.build_stripe_plan(start_xy=(-7.0, -10.5), reorder_cells=True)
+        tree_rows = [s for s in s1_stripes if abs(float(s["y"]) - (-4.5)) <= 1.1]
+        self.assertGreaterEqual(len(tree_rows), 4, "Rows crossing tree_1 must split into west & east segments")
+        for seg in tree_rows:
+            sx, ex = min(float(seg["start_x"]), float(seg["end_x"])), max(float(seg["start_x"]), float(seg["end_x"]))
+            # No stripe segment may bridge straight across tree_1 x=-4.0
+            self.assertFalse(sx < -4.0 < ex, f"Stripe {seg} illegally bridges across static obstacle tree_1")
+
+    def test_dynamic_chute_angle_never_throws_back_onto_cleaned_lanes(self) -> None:
+        planner = CoveragePlanner(self.street_cfg, self.robot_cfg)
+
+        # 1. South -> North snake (+Y progress, cleaned lanes are SOUTH -Y):
+        #    Going East (0 deg) -> LEFT (+55..+75 -> +Y), Going West (180 deg) -> RIGHT (-75..-55 -> +Y)
+        chute_sn_east = planner.recommend_chute_angle(-12.0, -4.0, 0.0, y_progress_dir=1)
+        chute_sn_west = planner.recommend_chute_angle(-12.0, -3.2, 180.0, y_progress_dir=1)
+        self.assertGreaterEqual(chute_sn_east, 55.0)
+        self.assertLessEqual(chute_sn_east, 75.0)
+        self.assertLessEqual(chute_sn_west, -55.0)
+        self.assertGreaterEqual(chute_sn_west, -75.0)
+        self.assertGreater(math.sin(math.radians(0.0 + chute_sn_east)), 0.7)
+        self.assertGreater(math.sin(math.radians(180.0 + chute_sn_west)), 0.7)
+
+        # Final north row must still throw strictly NORTH (+Y), never back south across the cleaned zone
+        chute_sn_final_w = planner.recommend_chute_angle(-12.0, 2.4, 180.0, y_progress_dir=1, is_final_row=True)
+        self.assertGreater(math.sin(math.radians(180.0 + chute_sn_final_w)), 0.7)
+
+        # 2. North -> South snake (-Y progress, cleaned lanes are NORTH +Y):
+        #    Going East (0 deg) -> RIGHT (-75..-55 -> -Y), Going West (180 deg) -> LEFT (+55..+75 -> -Y)
+        chute_ns_east = planner.recommend_chute_angle(0.0, -2.0, 0.0, y_progress_dir=-1)
+        chute_ns_west = planner.recommend_chute_angle(0.0, -2.8, 180.0, y_progress_dir=-1)
+        self.assertLessEqual(chute_ns_east, -55.0)
+        self.assertGreaterEqual(chute_ns_east, -75.0)
+        self.assertGreaterEqual(chute_ns_west, 55.0)
+        self.assertLessEqual(chute_ns_west, 75.0)
+        self.assertLess(math.sin(math.radians(0.0 + chute_ns_east)), -0.7)
+        self.assertLess(math.sin(math.radians(180.0 + chute_ns_west)), -0.7)
+
+        # Final south row throws strictly SOUTH (-Y) toward DUMP_SOUTH
+        chute_ns_final_e = planner.recommend_chute_angle(0.0, -10.4, 0.0, y_progress_dir=-1, is_final_row=True)
+        self.assertLess(math.sin(math.radians(0.0 + chute_ns_final_e)), -0.7)
+
+        # 3. Full stripe plan check across E1 (+Y) and S1 (-Y): EVERY stripe throws strictly away from cleared lanes
+        planner.plan()
+        stripes = planner.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
+        for seg in stripes:
+            heading = float(seg["heading_deg"])
+            chute = float(seg["chute_angle_deg"])
+            prog = int(seg["y_progress_dir"])
+            self.assertGreaterEqual(chute, -75.0)
+            self.assertLessEqual(chute, 75.0)
+            world_throw_y = math.sin(math.radians(heading + chute))
+            self.assertGreater(
+                world_throw_y * prog,
+                0.5,
+                f"Stripe {seg['zone_id']}#{seg['stripe_index']} threw snow backward onto cleared lanes: "
+                f"heading={heading}, chute={chute}, prog={prog}",
+            )
+
     def test_resume_index_and_stats(self) -> None:
         planner = CoveragePlanner(self.street_cfg, enabled_zone_ids=["E1"])
         cells = planner.plan()

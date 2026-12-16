@@ -487,6 +487,78 @@ class TestRealAndSimAdapters(unittest.TestCase):
             stepper_t.join(timeout=1.5)
             ctrl.stop_tcp_server()
 
+    def test_mock_and_sim_swept_path_recording_and_pass_through(self) -> None:
+        # 1. MockCleanerAdapter: IDLE transit produces 0 swept points; active snow_blower records ~0.20 m samples
+        ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        ad.consume_swept_path()
+        nav_idle = ad.navigate_to(-15.0, -8.0, 0.0, cleaning_mode=CleaningMode.IDLE)
+        self.assertEqual(nav_idle.status, "reached")
+        self.assertEqual(ad.consume_swept_path(), [], "IDLE transit must never record swept coverage points")
+
+        nav_work = ad.navigate_to(-10.0, -8.0, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER)
+        self.assertEqual(nav_work.status, "reached")
+        swept = ad.consume_swept_path()
+        self.assertGreaterEqual(len(swept), 20, "5 m active stripe must record ~0.20 m swept samples")
+        self.assertAlmostEqual(swept[0][0], -15.0, delta=0.25)
+        self.assertAlmostEqual(swept[-1][0], -10.0, delta=0.25)
+        self.assertEqual(ad.consume_swept_path(), [], "consume_swept_path must atomically drain buffer")
+
+        # 2. SimCleanerAdapter: swept path recording + backward-compatible optional pass_through flag
+        tcp_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockKitHandler)
+        tcp_server.commands = []  # type: ignore[attr-defined]
+        tcp_server.sim_state = {  # type: ignore[attr-defined]
+            "x": -16.0,
+            "y": -8.0,
+            "yaw_deg": 0.0,
+            "vx": 0.0,
+            "wz": 0.0,
+            "goal": None,
+            "drive_status": "idle",
+        }
+        tcp_port = tcp_server.server_address[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_cam:
+            s_cam.bind(("127.0.0.1", 0))
+            unused_cam_port = int(s_cam.getsockname()[1])
+
+        t1 = threading.Thread(target=tcp_server.serve_forever, daemon=True)
+        t1.start()
+        try:
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=tcp_port,
+                    camera_port=unused_cam_port,
+                    timeout_s=1.0,
+                    nav_poll_interval_s=0.005,
+                ),
+                site_id="street_plaza",
+            )
+            self.assertTrue(sim.connect())
+            sim.consume_swept_path()
+
+            # IDLE transit -> 0 swept points, default pass_through=False omits pass_through key
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            sim.navigate_to(-14.0, -8.0, 0.0, cleaning_mode=CleaningMode.IDLE)
+            self.assertEqual(sim.consume_swept_path(), [])
+            d_idle = [c for c in tcp_server.commands if c["cmd"] == "drive_to_pose"]  # type: ignore[attr-defined]
+            self.assertTrue(d_idle)
+            self.assertNotIn("pass_through", d_idle[-1])
+
+            # Active pass with pass_through=True -> sends pass_through=True, skips stop(), records swept points
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            nav_pt = sim.navigate_to(-10.0, -8.0, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, pass_through=True)
+            self.assertEqual(nav_pt.status, "reached")
+            d_pt = [c for c in tcp_server.commands if c["cmd"] == "drive_to_pose"]  # type: ignore[attr-defined]
+            self.assertTrue(d_pt and d_pt[-1].get("pass_through") is True)
+            vel_stops = [c for c in tcp_server.commands if c["cmd"] == "set_robot_velocity" and c.get("vx") == 0.0]  # type: ignore[attr-defined]
+            self.assertEqual(len(vel_stops), 0, "pass_through=True must not slam brakes on arrival")
+            sim_swept = sim.consume_swept_path()
+            self.assertGreaterEqual(len(sim_swept), 15)
+            self.assertEqual(sim.consume_swept_path(), [])
+        finally:
+            tcp_server.shutdown()
+            tcp_server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

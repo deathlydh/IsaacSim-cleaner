@@ -39,17 +39,17 @@ DEMO_SCENARIOS: tuple[DemoScenarioSpec, ...] = (
         scenario_id="winter_snow_clear",
         title_ru="Штатная снегоуборка (Отвал + Шнек)",
         description_ru=(
-            "Проход зимней площади змейкой, переключение отвала и шнекоротора с динамическим углом "
-            "желоба выброса на обочину, расчистка снега до брусчатки и штатный возврат на базу."
+            "100% плотная змейка входной группы E1 (шаг полосы 0.80 м, ~14 полос) с динамическим углом "
+            "желоба выброса на неубранную сторону/обочину, расчисткой снега до брусчатки и возвратом на базу."
         ),
         site_id="street_plaza",
         attachment_type="snow_plow_auger",
         cleaning_mode="snow_blower",
         lighting="day",
         category="winter",
-        recommended_zones=("E1", "S1"),
+        recommended_zones=("E1",),
         faults={},
-        fast_cell_budget=12,
+        fast_cell_budget=14,
     ),
     DemoScenarioSpec(
         scenario_id="wet_snow_sensor_fouling",
