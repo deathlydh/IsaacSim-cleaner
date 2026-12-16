@@ -33,7 +33,7 @@ echo [2/2] Starting CleanBot S1 SCADA Backend and opening http://localhost:8000 
 echo       UI opens immediately and will auto-switch to 3D Isaac Sim as soon as :8227 is ready.
 echo.
 
-python launcher.py --auto-isaac %*
+python launcher.py --auto-isaac --restart-existing %*
 if errorlevel 1 (
     echo.
     echo [ERROR] CleanBot S1 server exited with an error.

@@ -163,7 +163,15 @@ class MissionManager:
             category="fsm",
             code=f"STATE_{st.value.upper()}",
             message=f"Состояние миссии: {get_state_label_ru(st)}" + (f" ({reason})" if reason else ""),
-            severity="warning" if st in (MissionState.INTERVENTION_REQUIRED, MissionState.COMPLETED_WITH_WARNINGS) else "info",
+            severity=(
+                "error"
+                if st == MissionState.COMPLETED_WITH_ERROR
+                else (
+                    "warning"
+                    if st in (MissionState.INTERVENTION_REQUIRED, MissionState.COMPLETED_WITH_WARNINGS)
+                    else "info"
+                )
+            ),
             mission_id=mid,
             payload={"state": st.value, "reason": reason},
         )
@@ -863,6 +871,82 @@ class MissionManager:
                     resumed_indices.append(next_idx)
                     continue
 
+                if nav_res.status == "unreachable":
+                    if self._fsm is not None and self._fsm.state in (
+                        MissionState.WAITING_FOR_CLEAR_PATH,
+                        MissionState.SPOT_CLEANING,
+                    ):
+                        self._transition(MissionState.RUNNING, "Участок недостижим — переход к следующему сегменту")
+                    skipped_indices: list[int] = []
+                    for ci in range(next_idx, end_idx + 1):
+                        if planner.cells[ci].status == "pending":
+                            planner.mark_cell(ci, "skipped_obstacle")
+                            self.db.update_coverage_cell(mission_id, ci, "skipped_obstacle", passes=0)
+                            skipped_indices.append(ci)
+                    warnings_count += 1
+                    err_code = str(nav_res.error_code or "WAYPOINT_UNREACHABLE")
+                    err_msg = str(nav_res.error_message or f"Точка ({nav_x:.2f}, {nav_y:.2f}) недостижима")
+                    self._emit_event(
+                        category="navigation",
+                        severity="warning",
+                        code="WAYPOINT_UNREACHABLE",
+                        message=(
+                            f"Точка маршрута в зоне {seg_zone} недостижима ({err_code}): {err_msg}; "
+                            f"пропущено клеток: {len(skipped_indices)}"
+                        ),
+                        mission_id=mission_id,
+                        zone_id=seg_zone,
+                        payload={
+                            "status": nav_res.status,
+                            "error_code": err_code,
+                            "error_message": err_msg,
+                            "segment_start_index": next_idx,
+                            "segment_end_index": end_idx,
+                            "skipped_cell_indices": skipped_indices,
+                            "skipped_count": len(skipped_indices),
+                            "target_xy": [round(nav_x, 3), round(nav_y, 3)],
+                        },
+                    )
+                    pstats = planner.stats()
+                    tel = self.adapter.get_telemetry()
+                    if hasattr(self.adapter, "set_coverage_progress"):
+                        self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
+                    self.db.update_mission(
+                        mission_id,
+                        cleaned_cells=pstats["cleaned_cells"],
+                        skipped_cells=pstats["skipped_cells"],
+                        cleaned_area_m2=pstats["cleaned_area_m2"],
+                        coverage_pct=pstats["coverage_pct"],
+                        snow_cleared_m3=tel.resources.snow_cleared_m3,
+                        collected_items=collected_items,
+                        collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
+                        service_cycles=service_cycles_done,
+                    )
+                    step_counter += 1
+                    continue
+
+                if nav_res.status not in ("reached", "blocked_rerouted"):
+                    self._abort_mission_on_nav_failure(
+                        mission_id=mission_id,
+                        nav_res=nav_res,
+                        zone_id=seg_zone,
+                        target_xy=(nav_x, nav_y),
+                        segment_range=(next_idx, end_idx),
+                        planner=planner,
+                        summary_base={
+                            "scenario_name": scenario_name,
+                            "warnings_count": warnings_count,
+                            "service_cycles_done": service_cycles_done,
+                            "resumed_cell_indices": resumed_indices,
+                            "deicing_count": deicing_count,
+                            "pedestrian_events": pedestrian_events,
+                            "estop_tested": estop_tested,
+                        },
+                        collected_items=collected_items,
+                        service_cycles_done=service_cycles_done,
+                    )
+                    return
+
                 if nav_res.rerouted:
                     self._emit_event(
                         category="navigation",
@@ -931,15 +1015,59 @@ class MissionManager:
             self.adapter.set_cleaning_mode(CleaningMode.IDLE)
             self._transition(MissionState.RETURNING_TO_STATION, "Все зоны убраны — возврат на базу")
             dock = site_cfg["dock_station"]
-            self.adapter.navigate_to(
-                float(dock["x"]),
-                float(dock["y"]),
+            dock_x = float(dock["x"])
+            dock_y = float(dock["y"])
+            nav_dock_end = self.adapter.navigate_to(
+                dock_x,
+                dock_y,
                 float(dock.get("yaw_deg", 0.0)),
                 cleaning_mode=CleaningMode.IDLE,
                 timeout_s=20.0,
                 cancel_check=self._cancel_check,
             )
-            self.adapter.stop()
+            self._stop_and_disable_deck_safe()
+            if nav_dock_end.status == "cancelled":
+                self._transition(MissionState.CANCELLED, "Отменена при возврате на базу")
+                return
+            if nav_dock_end.status == "unreachable":
+                warnings_count += 1
+                self._emit_event(
+                    category="navigation",
+                    severity="warning",
+                    code="WAYPOINT_UNREACHABLE",
+                    message=(
+                        f"Станция ({dock_x:.2f}, {dock_y:.2f}) недостижима при завершении миссии: "
+                        f"{nav_dock_end.error_message or nav_dock_end.error_code or 'unreachable'}"
+                    ),
+                    mission_id=mission_id,
+                    payload={
+                        "status": nav_dock_end.status,
+                        "error_code": nav_dock_end.error_code or "WAYPOINT_UNREACHABLE",
+                        "error_message": nav_dock_end.error_message,
+                        "target_xy": [round(dock_x, 3), round(dock_y, 3)],
+                    },
+                )
+            elif nav_dock_end.status not in ("reached", "blocked_rerouted"):
+                self._abort_mission_on_nav_failure(
+                    mission_id=mission_id,
+                    nav_res=nav_dock_end,
+                    zone_id=None,
+                    target_xy=(dock_x, dock_y),
+                    segment_range=None,
+                    planner=planner,
+                    summary_base={
+                        "scenario_name": scenario_name,
+                        "warnings_count": warnings_count,
+                        "service_cycles_done": service_cycles_done,
+                        "resumed_cell_indices": resumed_indices,
+                        "deicing_count": deicing_count,
+                        "pedestrian_events": pedestrian_events,
+                        "estop_tested": estop_tested,
+                    },
+                    collected_items=collected_items,
+                    service_cycles_done=service_cycles_done,
+                )
+                return
 
             pstats = planner.stats()
             tel_end = self.adapter.get_telemetry()
@@ -974,10 +1102,9 @@ class MissionManager:
                 self.outbox.flush(self.db)
 
         except Exception as exc:
-            self.adapter.stop()
+            self._stop_and_disable_deck_safe()
             try:
-                if self._fsm is not None and not self._fsm.is_terminal:
-                    self._transition(MissionState.COMPLETED_WITH_ERROR, str(exc))
+                self._transition_to_error_state(mission_id, str(exc))
             except Exception:
                 self.db.update_mission(mission_id, status=MissionState.COMPLETED_WITH_ERROR.value, finished_at=utc_now_iso())
             self._emit_event(
@@ -987,6 +1114,119 @@ class MissionManager:
                 message=f"Ошибка выполнения миссии #{mission_id}: {exc}",
                 mission_id=mission_id,
             )
+
+    def _stop_and_disable_deck_safe(self) -> None:
+        """Safely disengage cleaning attachment and zero robot velocity."""
+        try:
+            self.adapter.set_cleaning_mode(CleaningMode.IDLE)
+        except Exception:
+            pass
+        try:
+            self.adapter.stop()
+        except Exception:
+            pass
+
+    def _transition_to_error_state(self, mission_id: int, reason: str) -> None:
+        """Transition cleanly to terminal COMPLETED_WITH_ERROR while honoring FSM ALLOWED_TRANSITIONS."""
+        if self._fsm is not None and not self._fsm.is_terminal:
+            if not self._fsm.can_transition(MissionState.COMPLETED_WITH_ERROR):
+                if self._fsm.can_transition(MissionState.INTERVENTION_REQUIRED):
+                    self._transition(MissionState.INTERVENTION_REQUIRED, reason)
+            self._transition(MissionState.COMPLETED_WITH_ERROR, reason)
+        else:
+            try:
+                self.db.update_mission(
+                    mission_id,
+                    status=MissionState.COMPLETED_WITH_ERROR.value,
+                    finished_at=utc_now_iso(),
+                )
+            except DatabaseWriteError:
+                pass
+
+    def _abort_mission_on_nav_failure(
+        self,
+        *,
+        mission_id: int,
+        nav_res: Any,
+        zone_id: str | None,
+        target_xy: tuple[float, float],
+        segment_range: tuple[int, int] | None,
+        planner: CoveragePlanner | None,
+        summary_base: dict[str, Any] | None = None,
+        collected_items: int = 0,
+        service_cycles_done: int = 0,
+    ) -> None:
+        """Stop robot, emit NAV_FAILED, persist strictly honest coverage, and end in COMPLETED_WITH_ERROR."""
+        self._stop_and_disable_deck_safe()
+
+        nav_status = str(getattr(nav_res, "status", "failed"))
+        err_code = str(getattr(nav_res, "error_code", None) or "NAV_FAILED")
+        err_msg = str(getattr(nav_res, "error_message", None) or f"Сбой навигации (status={nav_status})")
+        final_pose = getattr(nav_res, "final_pose", None)
+        payload: dict[str, Any] = {
+            "status": nav_status,
+            "error_code": err_code,
+            "error_message": err_msg,
+            "target_xy": [round(float(target_xy[0]), 3), round(float(target_xy[1]), 3)],
+            "final_pose": final_pose.to_dict() if final_pose is not None and hasattr(final_pose, "to_dict") else None,
+        }
+        if segment_range is not None:
+            payload["segment_start_index"] = int(segment_range[0])
+            payload["segment_end_index"] = int(segment_range[1])
+
+        zone_suffix = f" в зоне {zone_id}" if zone_id else ""
+        self._emit_event(
+            category="navigation",
+            severity="error",
+            code="NAV_FAILED",
+            message=f"Сбой навигации{zone_suffix} ({err_code}): {err_msg}",
+            mission_id=mission_id,
+            zone_id=zone_id,
+            payload=payload,
+        )
+
+        # Persist strictly honest metrics (never mark failed/pending segment cells as cleaned)
+        try:
+            tel_end = self.adapter.get_telemetry()
+            summary = dict(summary_base or {})
+            summary.update({
+                "nav_error_status": nav_status,
+                "nav_error_code": err_code,
+                "nav_error_message": err_msg,
+                "final_battery_pct": tel_end.resources.battery_pct,
+                "final_sensor_occlusion_pct": tel_end.resources.sensor_occlusion_pct,
+                "final_hopper_fill_pct": tel_end.resources.hopper_fill_pct,
+            })
+            if segment_range is not None:
+                summary["failed_segment_range"] = [int(segment_range[0]), int(segment_range[1])]
+            self._last_mission_summary = summary
+
+            upd: dict[str, Any] = {
+                "snow_cleared_m3": tel_end.resources.snow_cleared_m3,
+                "collected_items": collected_items,
+                "collected_kg": tel_end.resources.hopper_collected_kg
+                if tel_end.resources.uses_hopper
+                else tel_end.resources.snow_pushed_kg,
+                "service_cycles": service_cycles_done,
+                "summary": summary,
+            }
+            if planner is not None:
+                pstats = planner.stats()
+                upd.update({
+                    "cleaned_cells": pstats["cleaned_cells"],
+                    "skipped_cells": pstats["skipped_cells"],
+                    "cleaned_area_m2": pstats["cleaned_area_m2"],
+                    "coverage_pct": pstats["coverage_pct"],
+                })
+                if hasattr(self.adapter, "set_coverage_progress"):
+                    self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
+            self.db.update_mission(mission_id, **upd)
+        except Exception:
+            pass
+
+        self._transition_to_error_state(mission_id, f"{err_code}: {err_msg}")
+        if self.outbox.pending_count() > 0:
+            self.outbox.flush(self.db)
 
     def _get_lighting(self) -> str:
         return str(getattr(self.adapter, "get_lighting", lambda: "day")())
@@ -1407,9 +1647,11 @@ class MissionManager:
         self._transition(MissionState.RETURNING_TO_STATION, f"Причина: {reason}, запомним клетку #{resume_index}")
 
         dock = site_cfg["dock_station"]
+        dock_x = float(dock["x"])
+        dock_y = float(dock["y"])
         nav_dock = self.adapter.navigate_to(
-            float(dock["x"]),
-            float(dock["y"]),
+            dock_x,
+            dock_y,
             float(dock.get("yaw_deg", 0.0)),
             cleaning_mode=CleaningMode.IDLE,
             timeout_s=25.0,
@@ -1417,6 +1659,25 @@ class MissionManager:
         )
         if nav_dock.status == "cancelled":
             self._transition(MissionState.CANCELLED, "Отменена на пути к станции")
+            return None
+        if nav_dock.status not in ("reached", "blocked_rerouted"):
+            if nav_dock.status == "unreachable":
+                self._emit_event(
+                    category="navigation",
+                    severity="warning",
+                    code="WAYPOINT_UNREACHABLE",
+                    message=f"Станция ({dock_x:.2f}, {dock_y:.2f}) недостижима при возврате ({reason})",
+                    mission_id=mission_id,
+                    payload={"status": nav_dock.status, "error_code": nav_dock.error_code, "target_xy": [dock_x, dock_y]},
+                )
+            self._abort_mission_on_nav_failure(
+                mission_id=mission_id,
+                nav_res=nav_dock,
+                zone_id=None,
+                target_xy=(dock_x, dock_y),
+                segment_range=None,
+                planner=self._planner,
+            )
             return None
 
         self._transition(MissionState.SERVICING, f"Обслуживание на станции ({reason})")
@@ -1452,7 +1713,7 @@ class MissionManager:
         self._transition(MissionState.RESUMING_UNFINISHED, f"Возврат точно к неубранной клетке #{exact_idx}")
         resume_cell = self._planner.cells[exact_idx] if self._planner is not None else None
         if resume_cell is not None:
-            self.adapter.navigate_to(
+            nav_resume = self.adapter.navigate_to(
                 resume_cell.x,
                 resume_cell.y,
                 0.0,
@@ -1461,6 +1722,19 @@ class MissionManager:
                 timeout_s=25.0,
                 cancel_check=self._cancel_check,
             )
+            if nav_resume.status == "cancelled":
+                self._transition(MissionState.CANCELLED, "Отменена при возврате к неубранной клетке")
+                return None
+            if nav_resume.status not in ("reached", "blocked_rerouted", "unreachable"):
+                self._abort_mission_on_nav_failure(
+                    mission_id=mission_id,
+                    nav_res=nav_resume,
+                    zone_id=resume_cell.zone_id,
+                    target_xy=(resume_cell.x, resume_cell.y),
+                    segment_range=(exact_idx, exact_idx),
+                    planner=self._planner,
+                )
+                return None
 
         self._emit_event(
             category="mission",
