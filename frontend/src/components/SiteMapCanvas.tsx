@@ -774,8 +774,8 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
         ctx.restore();
       }
 
-      // 11. Live CleanBot S1 (3-Module Silhouette + FOV Cone + Violet Chute Throw Sector)
-      drawCleanBotRobot(ctx, telemetry, toScreen, scale, lighting, compact, now, pulse);
+      // 11. Live CleanBot S1 (3-Module Silhouette + FOV Cone + Conditional Animated Snow Ejection Stream)
+      drawCleanBotRobot(ctx, telemetry, toScreen, scale, lighting, compact, now, pulse, placer);
 
       ctx.restore();
       rafId = window.requestAnimationFrame(draw);

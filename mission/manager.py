@@ -37,6 +37,23 @@ from mission.fsm import (
 from mission.outbox import PersistentOutbox
 
 
+def _point_to_segment_distance(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    dx = bx - ax
+    dy = by - ay
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
 class MissionManager:
     """Orchestrates autonomous snow-clearing & indoor campus vacuum missions."""
 
@@ -69,6 +86,7 @@ class MissionManager:
         self._cancel_requested = False
         self._return_dock_requested = False
         self._resume_cell_index: int | None = None
+        self._active_stripe_plan: list[dict[str, Any]] = []
         self._current_zone_id: str | None = None
         self._recent_cleaned_xy: list[list[float]] = []
         self._cleared_targets_count: int = 0
@@ -371,15 +389,15 @@ class MissionManager:
             self._pause_event.set()
 
         eff_zones = zone_ids if zone_ids is not None else mission.get("summary", {}).get("zone_ids")
-        eff_budget = waypoint_budget or mission.get("summary", {}).get("waypoint_budget") or self.default_waypoint_budget
+        explicit_budget = waypoint_budget if waypoint_budget is not None else mission.get("summary", {}).get("waypoint_budget")
 
         if blocking:
-            self._run_mission_worker(mission_id, eff_zones, eff_budget)
+            self._run_mission_worker(mission_id, eff_zones, explicit_budget)
             return self.db.get_mission(mission_id) or mission
 
         t = threading.Thread(
             target=self._run_mission_worker,
-            args=(mission_id, eff_zones, eff_budget),
+            args=(mission_id, eff_zones, explicit_budget),
             name=f"cleanbot-mission-{mission_id}",
             daemon=True,
         )
@@ -588,6 +606,7 @@ class MissionManager:
         with self._lock:
             self._planner = None
             self._resume_cell_index = None
+            self._active_stripe_plan = []
             self._recent_cleaned_xy = []
             self._cleared_targets_count = 0
         self._emit_event(
@@ -607,11 +626,188 @@ class MissionManager:
             return "paused"
         return None
 
+    def _compute_nav_timeout_s(
+        self,
+        target_x: float,
+        target_y: float,
+        *,
+        start_pose: Any | None = None,
+    ) -> float:
+        """Compute distance-adaptive navigation timeout (generous for 3D Isaac Sim, fast for mock)."""
+        pose = start_pose if start_pose is not None else self.adapter.get_telemetry().pose
+        dist_m = math.hypot(float(target_x) - float(pose.x), float(target_y) - float(pose.y))
+        if getattr(self.adapter, "mode_name", "mock") in ("isaac", "real_cleanbot"):
+            return round(max(75.0, dist_m / 0.25 + 35.0), 2)
+        return round(max(25.0, dist_m / 0.65 + 15.0), 2)
+
+    def _build_zone_stripe_plan(
+        self,
+        cells: list[Any],
+        budget: int | None,
+        start_xy: tuple[float, float],
+    ) -> list[dict[str, Any]]:
+        """Partition CoveragePlanner cells into ordered sequential boustrophedon stripes per zone.
+
+        Guarantees:
+          - Every zone is swept row-by-row in alternating +X / -X snake passes (zero diagonal jumps).
+          - Zone entry side (bottom vs top, left vs right) is chosen from the nearest corner to the
+            robot's exit position from the prior zone, eliminating cross-plaza ping-ponging.
+          - Each stripe owns a contiguous slice [start_idx .. end_idx] of ``cells`` and a disjoint
+            Y-band covering the zone's entire Y span so every target is visited on its own stripe.
+        """
+        if not cells:
+            return []
+
+        # 1. Extract contiguous zone spans in exact planner order
+        zone_spans: list[tuple[str, int, int]] = []
+        i = 0
+        n_cells = len(cells)
+        while i < n_cells:
+            zid = str(cells[i].zone_id)
+            j = i + 1
+            while j < n_cells and str(cells[j].zone_id) == zid:
+                j += 1
+            zone_spans.append((zid, i, j - 1))
+            i = j
+
+        # Resolve effective segment budget (honoring explicit budget; denser stripes for 3D Isaac default)
+        if budget is not None:
+            total_budget = max(len(zone_spans), int(budget))
+        elif getattr(self.adapter, "mode_name", "mock") in ("isaac", "real_cleanbot"):
+            total_budget = max(self.default_waypoint_budget, len(zone_spans) * 5)
+        else:
+            total_budget = max(len(zone_spans), self.default_waypoint_budget)
+
+        # Count unique horizontal rows (gy) per zone so vertical stripe spacing is uniform across zones
+        zone_rows_info: list[tuple[str, int, int, dict[int, list[Any]], list[int]]] = []
+        for zid, z_start, z_end in zone_spans:
+            rows_by_gy: dict[int, list[Any]] = {}
+            for ci in range(z_start, z_end + 1):
+                c = cells[ci]
+                rows_by_gy.setdefault(int(c.gy), []).append(c)
+            for gy_k in rows_by_gy:
+                rows_by_gy[gy_k].sort(key=lambda c: float(c.x))
+            gys = sorted(rows_by_gy.keys())
+            zone_rows_info.append((zid, z_start, z_end, rows_by_gy, gys))
+
+        # Allocate K_z stripes per zone proportionally to unique row count, strictly sum(K_z) <= total_budget
+        alloc: list[int] = [1] * len(zone_rows_info)
+        max_caps: list[int] = [max(1, min(len(info[4]), info[2] - info[1] + 1)) for info in zone_rows_info]
+        remaining = max(0, total_budget - len(zone_rows_info))
+        if remaining > 0:
+            weights = [float(max(1, len(info[4]))) for info in zone_rows_info]
+            total_w = sum(weights)
+            extras = [0] * len(zone_rows_info)
+            fracs: list[tuple[float, int]] = []
+            for idx_z, w in enumerate(weights):
+                raw = remaining * (w / total_w)
+                whole = min(int(math.floor(raw)), max(0, max_caps[idx_z] - 1))
+                extras[idx_z] = whole
+                fracs.append((raw - whole, idx_z))
+            leftover = remaining - sum(extras)
+            fracs.sort(key=lambda pair: (-pair[0], pair[1]))
+            for _ in range(leftover):
+                placed = False
+                for _, idx_z in fracs:
+                    if alloc[idx_z] + extras[idx_z] < max_caps[idx_z]:
+                        extras[idx_z] += 1
+                        placed = True
+                        break
+                if not placed:
+                    break
+            alloc = [alloc[idx_z] + extras[idx_z] for idx_z in range(len(zone_rows_info))]
+
+        plan: list[dict[str, Any]] = []
+        cur_x, cur_y = float(start_xy[0]), float(start_xy[1])
+
+        for (zid, z_start, z_end, rows_by_gy, gys), k_stripes in zip(zone_rows_info, alloc):
+            z_count = z_end - z_start + 1
+            k = max(1, min(k_stripes, len(gys), z_count))
+
+            y_bot = float(rows_by_gy[gys[0]][0].y)
+            y_top = float(rows_by_gy[gys[-1]][0].y)
+            # Enter from whichever Y edge (bottom or top) is closest to current robot position
+            if abs(cur_y - y_top) + 0.5 < abs(cur_y - y_bot):
+                ordered_gys = list(reversed(gys))
+            else:
+                ordered_gys = list(gys)
+
+            # Partition ordered_gys into k non-empty contiguous row bands
+            bands: list[list[int]] = []
+            for b in range(k):
+                r0 = (b * len(ordered_gys)) // k
+                r1 = ((b + 1) * len(ordered_gys)) // k
+                if r1 <= r0:
+                    r1 = min(len(ordered_gys), r0 + 1)
+                bands.append(ordered_gys[r0:r1])
+
+            # Precompute representative row center Y for each band to build Voronoi Y-ownership intervals
+            rep_rows: list[list[Any]] = []
+            band_center_ys: list[float] = []
+            for band in bands:
+                rep_gy = band[len(band) // 2]
+                rcells = rows_by_gy[rep_gy]
+                rep_rows.append(rcells)
+                band_center_ys.append(float(rcells[0].y))
+
+            sorted_pos_by_y = sorted(range(k), key=lambda idx_b: band_center_ys[idx_b])
+            y_bounds_by_band: dict[int, tuple[float, float]] = {}
+            for rank, idx_b in enumerate(sorted_pos_by_y):
+                y_lo = -1e9 if rank == 0 else 0.5 * (band_center_ys[sorted_pos_by_y[rank - 1]] + band_center_ys[idx_b])
+                y_hi = 1e9 if rank == k - 1 else 0.5 * (band_center_ys[idx_b] + band_center_ys[sorted_pos_by_y[rank + 1]])
+                y_bounds_by_band[idx_b] = (y_lo, y_hi)
+
+            going_east = True
+            for b in range(k):
+                c0 = z_start + (b * z_count) // k
+                c1 = z_start + ((b + 1) * z_count) // k - 1
+                if b == k - 1:
+                    c1 = z_end
+                if c1 < c0:
+                    c1 = c0
+
+                rcells = rep_rows[b]
+                left_cell = rcells[0]
+                right_cell = rcells[-1]
+                mid_cell = rcells[len(rcells) // 2]
+
+                if b == 0:
+                    going_east = abs(cur_x - float(left_cell.x)) <= abs(cur_x - float(right_cell.x))
+                else:
+                    going_east = not going_east
+
+                start_cell = left_cell if going_east else right_cell
+                end_cell = right_cell if going_east else left_cell
+                y_lo, y_hi = y_bounds_by_band[b]
+
+                plan.append(
+                    {
+                        "zone_id": zid,
+                        "stripe_index": b,
+                        "start_idx": c0,
+                        "end_idx": c1,
+                        "start_x": float(start_cell.x),
+                        "start_y": float(start_cell.y),
+                        "end_x": float(end_cell.x),
+                        "end_y": float(end_cell.y),
+                        "mid_x": float(mid_cell.x),
+                        "mid_y": float(mid_cell.y),
+                        "mid_cell": mid_cell,
+                        "end_cell": end_cell,
+                        "y_band_lo": y_lo,
+                        "y_band_hi": y_hi,
+                        "going_east": going_east,
+                    }
+                )
+                cur_x, cur_y = float(end_cell.x), float(end_cell.y)
+
+        return plan
+
     def _run_mission_worker(
         self,
         mission_id: int,
         zone_ids: list[str] | None,
-        waypoint_budget: int,
+        waypoint_budget: int | None,
     ) -> None:
         mission = self.db.get_mission(mission_id)
         if mission is None:
@@ -679,14 +875,20 @@ class MissionManager:
             )
             self.db.update_mission(mission_id, total_cells=len(cells), started_at=utc_now_iso())
 
-            # Determine segment stride so demo missions stay fast while preserving 100% cell tracking
-            budget = max(4, int(waypoint_budget))
-            stride = max(1, math.ceil(len(cells) / budget))
+            # Build sequential boustrophedon stripe plan per zone (no diagonal cross-plaza jumps)
+            stripe_plan = self._build_zone_stripe_plan(
+                cells,
+                waypoint_budget,
+                (float(tel0.pose.x), float(tel0.pose.y)),
+            )
+            with self._lock:
+                self._active_stripe_plan = stripe_plan
             settings = self.db.get_settings()
             resume_bat_pct = float(settings.get("battery_resume_pct", 85.0))
 
-            self._transition(MissionState.RUNNING, f"Старт уборки ({len(cells)} клеток)")
+            self._transition(MissionState.RUNNING, f"Старт уборки ({len(cells)} клеток, {len(stripe_plan)} полос)")
             step_counter = 0
+            prev_zone_id: str | None = None
 
             while True:
                 if self._cancel_requested:
@@ -704,13 +906,37 @@ class MissionManager:
                 if next_idx is None:
                     break
 
-                # Determine the cell segment [next_idx .. end_idx]
-                end_idx = min(len(cells) - 1, next_idx + stride - 1)
-                # Keep segments inside same zone
-                seg_zone = cells[next_idx].zone_id
-                while end_idx > next_idx and cells[end_idx].zone_id != seg_zone:
-                    end_idx -= 1
-                target_cell = cells[end_idx]
+                # Locate the planned stripe segment covering next_idx
+                seg = next(
+                    (s for s in stripe_plan if s["start_idx"] <= next_idx <= s["end_idx"]),
+                    None,
+                )
+                if seg is None:
+                    seg_zone = cells[next_idx].zone_id
+                    end_idx = next_idx
+                    while end_idx + 1 < len(cells) and cells[end_idx + 1].zone_id == seg_zone:
+                        end_idx += 1
+                    seg = {
+                        "zone_id": seg_zone,
+                        "stripe_index": 0,
+                        "start_idx": next_idx,
+                        "end_idx": end_idx,
+                        "start_x": float(cells[next_idx].x),
+                        "start_y": float(cells[next_idx].y),
+                        "end_x": float(cells[end_idx].x),
+                        "end_y": float(cells[end_idx].y),
+                        "mid_x": float(cells[(next_idx + end_idx) // 2].x),
+                        "mid_y": float(cells[(next_idx + end_idx) // 2].y),
+                        "mid_cell": cells[(next_idx + end_idx) // 2],
+                        "end_cell": cells[end_idx],
+                        "y_band_lo": -1e9,
+                        "y_band_hi": 1e9,
+                        "going_east": True,
+                    }
+
+                seg_zone = str(seg["zone_id"])
+                end_idx = int(seg["end_idx"])
+                target_cell = seg["mid_cell"]
                 with self._lock:
                     self._current_zone_id = seg_zone
 
@@ -740,10 +966,16 @@ class MissionManager:
                     resumed_indices.append(next_idx)
                     continue
 
-                # Check targets near this segment BEFORE moving over them
-                near_targets = self._find_nearby_targets(cells[next_idx : end_idx + 1], seg_zone, scenario_name, step_counter)
-                # Process hazards (large_obstacle, wet_hazard, ice_patch) via CV
-                for tgt in near_targets:
+                # Find targets strictly belonging to THIS stripe band (never jump across the plaza!)
+                stripe_targets = self._find_nearby_targets(
+                    cells[next_idx : end_idx + 1],
+                    seg_zone,
+                    scenario_name,
+                    step_counter,
+                    stripe=seg,
+                )
+                # Process hazards (large_obstacle, wet_hazard, ice_patch) on this stripe via CV
+                for tgt in stripe_targets:
                     tkind = str(tgt.get("kind", ""))
                     if tkind in ("large_obstacle", "wet_hazard", "ice_patch") and not (tgt.get("bypassed") or tgt.get("flagged")):
                         warnings_count += 1
@@ -756,242 +988,288 @@ class MissionManager:
                             cell_index=next_idx,
                         )
 
-                # Choose mode & chute angle
+                # Choose base cleaning mode & directional chute angle for this stripe
                 zone_mode = zone_mode_map.get(seg_zone, default_mode)
                 if att_type == AttachmentType.SNOW_PLOW_AUGER.value and zone_mode.startswith("vacuum_"):
                     zone_mode = default_mode
                 elif att_type == AttachmentType.INDOOR_VACUUM.value and zone_mode.startswith("snow_"):
                     zone_mode = default_mode
 
-                cleanable_tgt = next(
-                    (t for t in near_targets if (not t.get("cleared")) and t.get("kind") in ("dry_snow", "wet_snow", "dry_trash")),
-                    None,
-                )
-                spot_mode = False
-                if cleanable_tgt is not None and cleanable_tgt.get("kind") == "wet_snow":
-                    zone_mode = CleaningMode.TURBO.value
-                    spot_mode = True
-                elif cleanable_tgt is not None and cleanable_tgt.get("kind") == "dry_trash" and att_type == AttachmentType.INDOOR_VACUUM.value:
-                    zone_mode = CleaningMode.VACUUM_TURBO.value
-                    spot_mode = True
+                seg_sx, seg_sy = float(seg["start_x"]), float(seg["start_y"])
+                seg_ex, seg_ey = float(seg["end_x"]), float(seg["end_y"])
+                sdx, sdy = seg_ex - seg_sx, seg_ey - seg_sy
+                slen = max(1e-6, math.hypot(sdx, sdy))
+                ux, uy = sdx / slen, sdy / slen
+                stripe_heading_deg = math.degrees(math.atan2(uy, ux))
 
-                # Capture "before" frame if clearing a target
-                before_rgb: np.ndarray | None = None
-                if cleanable_tgt is not None:
-                    cap_fn = self.adapter.capture_frame
-                    if self.adapter.mode_name == "mock":
-                        before_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting(), override_targets=[cleanable_tgt], cleaned=False)  # type: ignore[call-arg]
-                    else:
-                        before_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting())
-                    before_rgb = before_frame.image_rgb
-                    self._run_live_cv_update(before_rgb, site_id=site_id)
-
-                if spot_mode and self._fsm is not None and self._fsm.state == MissionState.RUNNING:
-                    self._transition(MissionState.SPOT_CLEANING, f"Усиленный проход: {cleanable_tgt['kind']}")
-
-                chute_deg = planner.compute_chute_angle_deg(target_cell.x, target_cell.y, 0.0)
-                self.adapter.set_cleaning_mode(zone_mode, chute_angle_deg=chute_deg)
-
-                # Drive to cleanable target (if present) or cell endpoint
-                nav_x = float(cleanable_tgt["x"]) if cleanable_tgt is not None else target_cell.x
-                nav_y = float(cleanable_tgt["y"]) if cleanable_tgt is not None else target_cell.y
-                nav_yaw = math.degrees(
-                    math.atan2(
-                        nav_y - self.adapter.get_telemetry().pose.y,
-                        nav_x - self.adapter.get_telemetry().pose.x,
-                    )
+                # Collect uncleared cleanable targets on this stripe, sorted strictly FORWARD along the stripe
+                cleanable_tgts = [
+                    t
+                    for t in stripe_targets
+                    if (not t.get("cleared")) and t.get("kind") in ("dry_snow", "wet_snow", "dry_trash")
+                ]
+                cleanable_tgts.sort(
+                    key=lambda t: (float(t["x"]) - seg_sx) * ux + (float(t["y"]) - seg_sy) * uy
                 )
 
-                # If pedestrian fault is armed on adapter, transition to waiting_for_clear_path around navigation
-                had_ped_fault = bool(getattr(self.adapter, "_pedestrian_active", False))
-                if had_ped_fault and self._fsm is not None and self._fsm.can_transition(MissionState.WAITING_FOR_CLEAR_PATH):
-                    pedestrian_events += 1
-                    self._transition(MissionState.WAITING_FOR_CLEAR_PATH, "Обнаружен пешеход на маршруте (<1.2 м)")
-                    self._emit_event(
-                        category="safety",
-                        severity="warning",
-                        code="PEDESTRIAN_STOP",
-                        message="Безопасный стоп перед пешеходом (<1.2 м); шнек/щётки отключены по interlock",
-                        mission_id=mission_id,
+                # Build ordered forward legs: optional zone-entry approach -> cleanable targets -> stripe end
+                legs: list[tuple[float, float, dict[str, Any] | None, str, bool]] = []
+                cur_pose_entry = self.adapter.get_telemetry().pose
+                if (
+                    prev_zone_id is not None
+                    and seg_zone != prev_zone_id
+                    and math.hypot(cur_pose_entry.x - seg_sx, cur_pose_entry.y - seg_sy) > 4.5
+                ):
+                    legs.append((seg_sx, seg_sy, None, CleaningMode.IDLE.value, False))
+
+                any_spot_mode = False
+                for ctgt in cleanable_tgts:
+                    ct_mode = zone_mode
+                    ct_spot = False
+                    if ctgt.get("kind") == "wet_snow":
+                        ct_mode = CleaningMode.TURBO.value
+                        ct_spot = True
+                    elif ctgt.get("kind") == "dry_trash" and att_type == AttachmentType.INDOOR_VACUUM.value:
+                        ct_mode = CleaningMode.VACUUM_TURBO.value
+                        ct_spot = True
+                    if ct_spot:
+                        any_spot_mode = True
+                    legs.append((float(ctgt["x"]), float(ctgt["y"]), ctgt, ct_mode, ct_spot))
+
+                if not cleanable_tgts:
+                    legs.append((seg_ex, seg_ey, None, zone_mode, False))
+                else:
+                    last_tx = float(cleanable_tgts[-1]["x"])
+                    last_ty = float(cleanable_tgts[-1]["y"])
+                    rem_fwd = (seg_ex - last_tx) * ux + (seg_ey - last_ty) * uy
+                    rem_dist = math.hypot(seg_ex - last_tx, seg_ey - last_ty)
+                    # Continue forward to the end of the stripe without turning back
+                    if rem_fwd > 0.8 and rem_dist > 1.2:
+                        legs.append((seg_ex, seg_ey, None, zone_mode, False))
+
+                chute_deg = planner.compute_chute_angle_deg(float(seg["mid_x"]), float(seg["mid_y"]), stripe_heading_deg)
+
+                seg_interrupted = False
+                seg_skipped = False
+                for leg_x, leg_y, leg_tgt, leg_mode, leg_spot in legs:
+                    before_rgb: np.ndarray | None = None
+                    if leg_tgt is not None:
+                        cap_fn = self.adapter.capture_frame
+                        if self.adapter.mode_name == "mock":
+                            before_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting(), override_targets=[leg_tgt], cleaned=False)  # type: ignore[call-arg]
+                        else:
+                            before_frame = cap_fn(camera_role="front", zone_id=seg_zone, lighting=self._get_lighting())
+                        before_rgb = before_frame.image_rgb
+                        self._run_live_cv_update(before_rgb, site_id=site_id)
+
+                    if leg_spot and self._fsm is not None and self._fsm.state == MissionState.RUNNING:
+                        self._transition(MissionState.SPOT_CLEANING, f"Усиленный проход: {leg_tgt['kind']}")  # type: ignore[index]
+
+                    self.adapter.set_cleaning_mode(leg_mode, chute_angle_deg=chute_deg)
+                    cur_pose = self.adapter.get_telemetry().pose
+                    nav_yaw = math.degrees(math.atan2(leg_y - cur_pose.y, leg_x - cur_pose.x))
+                    eff_timeout = self._compute_nav_timeout_s(leg_x, leg_y, start_pose=cur_pose)
+
+                    # If pedestrian fault is armed on adapter, transition to waiting_for_clear_path around navigation
+                    had_ped_fault = bool(getattr(self.adapter, "_pedestrian_active", False))
+                    if had_ped_fault and self._fsm is not None and self._fsm.can_transition(MissionState.WAITING_FOR_CLEAR_PATH):
+                        pedestrian_events += 1
+                        self._transition(MissionState.WAITING_FOR_CLEAR_PATH, "Обнаружен пешеход на маршруте (<1.2 м)")
+                        self._emit_event(
+                            category="safety",
+                            severity="warning",
+                            code="PEDESTRIAN_STOP",
+                            message="Безопасный стоп перед пешеходом (<1.2 м); шнек/щётки отключены по interlock",
+                            mission_id=mission_id,
+                        )
+
+                    nav_res = self.adapter.navigate_to(
+                        leg_x,
+                        leg_y,
+                        nav_yaw,
+                        zone_id=seg_zone,
+                        cleaning_mode=leg_mode,
+                        timeout_s=eff_timeout,
+                        cancel_check=self._cancel_check,
                     )
 
-                nav_res = self.adapter.navigate_to(
-                    nav_x,
-                    nav_y,
-                    nav_yaw,
-                    zone_id=seg_zone,
-                    cleaning_mode=zone_mode,
-                    timeout_s=25.0,
-                    cancel_check=self._cancel_check,
-                )
-
-                if nav_res.status == "cancelled":
-                    self._transition(MissionState.CANCELLED, "Отменена во время движения")
-                    return
-
-                if nav_res.status == "paused":
-                    continue
-
-                if nav_res.status == "estop":
-                    if self._fsm is not None and self._fsm.can_transition(MissionState.INTERVENTION_REQUIRED):
-                        self._transition(MissionState.INTERVENTION_REQUIRED, "Аварийный стоп E-STOP")
-                    self._pause_event.clear()
-                    continue
-
-                if nav_res.status == "sensor_fouled":
-                    # Handle wet-snow sensor occlusion via optical heater or warm dock
-                    deiced_ok, used_dock = self._handle_sensor_fouling(
-                        mission_id=mission_id,
-                        site_id=site_id,
-                        site_cfg=site_cfg,
-                        media_subdir=media_subdir,
-                        resume_index=next_idx,
-                        target_battery_pct=resume_bat_pct,
-                    )
-                    if not deiced_ok:
+                    if nav_res.status == "cancelled":
+                        self._transition(MissionState.CANCELLED, "Отменена во время движения")
                         return
-                    deicing_count += 1
-                    if used_dock:
+
+                    if nav_res.status == "paused":
+                        seg_interrupted = True
+                        break
+
+                    if nav_res.status == "estop":
+                        if self._fsm is not None and self._fsm.can_transition(MissionState.INTERVENTION_REQUIRED):
+                            self._transition(MissionState.INTERVENTION_REQUIRED, "Аварийный стоп E-STOP")
+                        self._pause_event.clear()
+                        seg_interrupted = True
+                        break
+
+                    if nav_res.status == "sensor_fouled":
+                        # Handle wet-snow sensor occlusion via optical heater or warm dock
+                        deiced_ok, used_dock = self._handle_sensor_fouling(
+                            mission_id=mission_id,
+                            site_id=site_id,
+                            site_cfg=site_cfg,
+                            media_subdir=media_subdir,
+                            resume_index=next_idx,
+                            target_battery_pct=resume_bat_pct,
+                        )
+                        if not deiced_ok:
+                            return
+                        deicing_count += 1
+                        if used_dock:
+                            service_cycles_done += 1
+                            resumed_indices.append(next_idx)
+                        seg_interrupted = True
+                        break
+
+                    if nav_res.status == "resource_low":
+                        reason = str(nav_res.error_code or "low_battery")
+                        res_cycle = self._execute_dock_service_and_resume(
+                            mission_id=mission_id,
+                            site_cfg=site_cfg,
+                            reason=reason,
+                            resume_index=next_idx,
+                            target_battery_pct=resume_bat_pct,
+                        )
+                        if res_cycle is None:
+                            return
                         service_cycles_done += 1
                         resumed_indices.append(next_idx)
-                    continue
+                        seg_interrupted = True
+                        break
 
-                if nav_res.status == "resource_low":
-                    reason = str(nav_res.error_code or "low_battery")
-                    res_cycle = self._execute_dock_service_and_resume(
-                        mission_id=mission_id,
-                        site_cfg=site_cfg,
-                        reason=reason,
-                        resume_index=next_idx,
-                        target_battery_pct=resume_bat_pct,
-                    )
-                    if res_cycle is None:
+                    if nav_res.status == "unreachable":
+                        if self._fsm is not None and self._fsm.state in (
+                            MissionState.WAITING_FOR_CLEAR_PATH,
+                            MissionState.SPOT_CLEANING,
+                        ):
+                            self._transition(MissionState.RUNNING, "Участок недостижим — переход к следующему сегменту")
+                        skipped_indices: list[int] = []
+                        for ci in range(next_idx, end_idx + 1):
+                            if planner.cells[ci].status == "pending":
+                                planner.mark_cell(ci, "skipped_obstacle")
+                                self.db.update_coverage_cell(mission_id, ci, "skipped_obstacle", passes=0)
+                                skipped_indices.append(ci)
+                        warnings_count += 1
+                        err_code = str(nav_res.error_code or "WAYPOINT_UNREACHABLE")
+                        err_msg = str(nav_res.error_message or f"Точка ({leg_x:.2f}, {leg_y:.2f}) недостижима")
+                        self._emit_event(
+                            category="navigation",
+                            severity="warning",
+                            code="WAYPOINT_UNREACHABLE",
+                            message=(
+                                f"Точка маршрута в зоне {seg_zone} недостижима ({err_code}): {err_msg}; "
+                                f"пропущено клеток: {len(skipped_indices)}"
+                            ),
+                            mission_id=mission_id,
+                            zone_id=seg_zone,
+                            payload={
+                                "status": nav_res.status,
+                                "error_code": err_code,
+                                "error_message": err_msg,
+                                "segment_start_index": next_idx,
+                                "segment_end_index": end_idx,
+                                "skipped_cell_indices": skipped_indices,
+                                "skipped_count": len(skipped_indices),
+                                "target_xy": [round(leg_x, 3), round(leg_y, 3)],
+                            },
+                        )
+                        pstats = planner.stats()
+                        tel = self.adapter.get_telemetry()
+                        if hasattr(self.adapter, "set_coverage_progress"):
+                            self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
+                        self.db.update_mission(
+                            mission_id,
+                            cleaned_cells=pstats["cleaned_cells"],
+                            skipped_cells=pstats["skipped_cells"],
+                            cleaned_area_m2=pstats["cleaned_area_m2"],
+                            coverage_pct=pstats["coverage_pct"],
+                            snow_cleared_m3=tel.resources.snow_cleared_m3,
+                            collected_items=collected_items,
+                            collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
+                            service_cycles=service_cycles_done,
+                        )
+                        step_counter += 1
+                        prev_zone_id = seg_zone
+                        seg_skipped = True
+                        break
+
+                    if nav_res.status not in ("reached", "blocked_rerouted"):
+                        self._abort_mission_on_nav_failure(
+                            mission_id=mission_id,
+                            nav_res=nav_res,
+                            zone_id=seg_zone,
+                            target_xy=(leg_x, leg_y),
+                            segment_range=(next_idx, end_idx),
+                            planner=planner,
+                            summary_base={
+                                "scenario_name": scenario_name,
+                                "warnings_count": warnings_count,
+                                "service_cycles_done": service_cycles_done,
+                                "resumed_cell_indices": resumed_indices,
+                                "deicing_count": deicing_count,
+                                "pedestrian_events": pedestrian_events,
+                                "estop_tested": estop_tested,
+                            },
+                            collected_items=collected_items,
+                            service_cycles_done=service_cycles_done,
+                        )
                         return
-                    service_cycles_done += 1
-                    resumed_indices.append(next_idx)
+
+                    if nav_res.rerouted:
+                        self._emit_event(
+                            category="navigation",
+                            severity="warning",
+                            code="PEDESTRIAN_REROUTED",
+                            message="Выполнен безопасный A* объезд пешехода",
+                            mission_id=mission_id,
+                        )
+                        if self._fsm is not None and self._fsm.state == MissionState.WAITING_FOR_CLEAR_PATH:
+                            self._transition(MissionState.RUNNING, "Путь свободен после объезда")
+                    elif self._fsm is not None and self._fsm.state in (MissionState.WAITING_FOR_CLEAR_PATH, MissionState.SPOT_CLEANING):
+                        self._transition(MissionState.RUNNING, "Возврат к штатному проходу")
+
+                    with self._lock:
+                        self._recent_cleaned_xy.append([round(leg_x, 3), round(leg_y, 3)])
+                        self._cleared_targets_count += len(nav_res.cleared_target_ids)
+
+                    # Before/After CV verification on cleared target right after driving over it
+                    if leg_tgt is not None and before_rgb is not None:
+                        if hasattr(self.adapter, "mark_target_status"):
+                            self.adapter.mark_target_status(leg_tgt["id"], cleared=True)  # type: ignore[attr-defined]
+                        if leg_tgt["id"] not in nav_res.cleared_target_ids:
+                            with self._lock:
+                                self._cleared_targets_count += 1
+                            if hasattr(self.adapter, "_res"):
+                                self.adapter._res.record_target_cleared(  # type: ignore[attr-defined]
+                                    str(leg_tgt["kind"]),
+                                    radius_m=float(leg_tgt.get("radius_m", 1.0)),
+                                    depth_cm=float(leg_tgt.get("depth_cm", 10.0)),
+                                )
+                        collected_items += 1
+                        self._verify_and_record_cleaned_target(
+                            mission_id=mission_id,
+                            site_id=site_id,
+                            target=leg_tgt,
+                            before_rgb=before_rgb,
+                            cleaning_mode=leg_mode,
+                            media_subdir=media_subdir,
+                        )
+
+                if seg_interrupted or seg_skipped:
                     continue
-
-                if nav_res.status == "unreachable":
-                    if self._fsm is not None and self._fsm.state in (
-                        MissionState.WAITING_FOR_CLEAR_PATH,
-                        MissionState.SPOT_CLEANING,
-                    ):
-                        self._transition(MissionState.RUNNING, "Участок недостижим — переход к следующему сегменту")
-                    skipped_indices: list[int] = []
-                    for ci in range(next_idx, end_idx + 1):
-                        if planner.cells[ci].status == "pending":
-                            planner.mark_cell(ci, "skipped_obstacle")
-                            self.db.update_coverage_cell(mission_id, ci, "skipped_obstacle", passes=0)
-                            skipped_indices.append(ci)
-                    warnings_count += 1
-                    err_code = str(nav_res.error_code or "WAYPOINT_UNREACHABLE")
-                    err_msg = str(nav_res.error_message or f"Точка ({nav_x:.2f}, {nav_y:.2f}) недостижима")
-                    self._emit_event(
-                        category="navigation",
-                        severity="warning",
-                        code="WAYPOINT_UNREACHABLE",
-                        message=(
-                            f"Точка маршрута в зоне {seg_zone} недостижима ({err_code}): {err_msg}; "
-                            f"пропущено клеток: {len(skipped_indices)}"
-                        ),
-                        mission_id=mission_id,
-                        zone_id=seg_zone,
-                        payload={
-                            "status": nav_res.status,
-                            "error_code": err_code,
-                            "error_message": err_msg,
-                            "segment_start_index": next_idx,
-                            "segment_end_index": end_idx,
-                            "skipped_cell_indices": skipped_indices,
-                            "skipped_count": len(skipped_indices),
-                            "target_xy": [round(nav_x, 3), round(nav_y, 3)],
-                        },
-                    )
-                    pstats = planner.stats()
-                    tel = self.adapter.get_telemetry()
-                    if hasattr(self.adapter, "set_coverage_progress"):
-                        self.adapter.set_coverage_progress(pstats["cleaned_area_m2"], pstats["coverage_pct"])  # type: ignore[attr-defined]
-                    self.db.update_mission(
-                        mission_id,
-                        cleaned_cells=pstats["cleaned_cells"],
-                        skipped_cells=pstats["skipped_cells"],
-                        cleaned_area_m2=pstats["cleaned_area_m2"],
-                        coverage_pct=pstats["coverage_pct"],
-                        snow_cleared_m3=tel.resources.snow_cleared_m3,
-                        collected_items=collected_items,
-                        collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
-                        service_cycles=service_cycles_done,
-                    )
-                    step_counter += 1
-                    continue
-
-                if nav_res.status not in ("reached", "blocked_rerouted"):
-                    self._abort_mission_on_nav_failure(
-                        mission_id=mission_id,
-                        nav_res=nav_res,
-                        zone_id=seg_zone,
-                        target_xy=(nav_x, nav_y),
-                        segment_range=(next_idx, end_idx),
-                        planner=planner,
-                        summary_base={
-                            "scenario_name": scenario_name,
-                            "warnings_count": warnings_count,
-                            "service_cycles_done": service_cycles_done,
-                            "resumed_cell_indices": resumed_indices,
-                            "deicing_count": deicing_count,
-                            "pedestrian_events": pedestrian_events,
-                            "estop_tested": estop_tested,
-                        },
-                        collected_items=collected_items,
-                        service_cycles_done=service_cycles_done,
-                    )
-                    return
-
-                if nav_res.rerouted:
-                    self._emit_event(
-                        category="navigation",
-                        severity="warning",
-                        code="PEDESTRIAN_REROUTED",
-                        message="Выполнен безопасный A* объезд пешехода",
-                        mission_id=mission_id,
-                    )
-                    if self._fsm is not None and self._fsm.state == MissionState.WAITING_FOR_CLEAR_PATH:
-                        self._transition(MissionState.RUNNING, "Путь свободен после объезда")
-                elif self._fsm is not None and self._fsm.state in (MissionState.WAITING_FOR_CLEAR_PATH, MissionState.SPOT_CLEANING):
-                    self._transition(MissionState.RUNNING, "Возврат к штатному проходу")
 
                 # Mark segment cells cleaned in planner & DB
-                cell_status = "spot_turbo" if spot_mode else "cleaned"
+                cell_status = "spot_turbo" if any_spot_mode else "cleaned"
                 for ci in range(next_idx, end_idx + 1):
                     if planner.cells[ci].status == "pending":
                         planner.mark_cell(ci, cell_status)
                         self.db.update_coverage_cell(mission_id, ci, cell_status, passes=1)
-                with self._lock:
-                    self._recent_cleaned_xy.append([target_cell.x, target_cell.y])
-                    self._cleared_targets_count += len(nav_res.cleared_target_ids)
-
-                # Before/After CV verification on cleared target
-                if cleanable_tgt is not None and before_rgb is not None:
-                    if hasattr(self.adapter, "mark_target_status"):
-                        self.adapter.mark_target_status(cleanable_tgt["id"], cleared=True)  # type: ignore[attr-defined]
-                    if cleanable_tgt["id"] not in nav_res.cleared_target_ids:
-                        with self._lock:
-                            self._cleared_targets_count += 1
-                        if hasattr(self.adapter, "_res"):
-                            self.adapter._res.record_target_cleared(  # type: ignore[attr-defined]
-                                str(cleanable_tgt["kind"]),
-                                radius_m=float(cleanable_tgt.get("radius_m", 1.0)),
-                                depth_cm=float(cleanable_tgt.get("depth_cm", 10.0)),
-                            )
-                    collected_items += 1
-                    self._verify_and_record_cleaned_target(
-                        mission_id=mission_id,
-                        site_id=site_id,
-                        target=cleanable_tgt,
-                        before_rgb=before_rgb,
-                        cleaning_mode=zone_mode,
-                        media_subdir=media_subdir,
-                    )
 
                 # Sync progress to DB and adapter telemetry
                 pstats = planner.stats()
@@ -1009,6 +1287,7 @@ class MissionManager:
                     collected_kg=tel.resources.hopper_collected_kg if tel.resources.uses_hopper else tel.resources.snow_pushed_kg,
                     service_cycles=service_cycles_done,
                 )
+                prev_zone_id = seg_zone
                 step_counter += 1
 
             # All planned cells complete -> return to dock for end-of-shift parking
@@ -1017,12 +1296,13 @@ class MissionManager:
             dock = site_cfg["dock_station"]
             dock_x = float(dock["x"])
             dock_y = float(dock["y"])
+            dock_end_timeout = self._compute_nav_timeout_s(dock_x, dock_y)
             nav_dock_end = self.adapter.navigate_to(
                 dock_x,
                 dock_y,
                 float(dock.get("yaw_deg", 0.0)),
                 cleaning_mode=CleaningMode.IDLE,
-                timeout_s=20.0,
+                timeout_s=dock_end_timeout,
                 cancel_check=self._cancel_check,
             )
             self._stop_and_disable_deck_safe()
@@ -1362,7 +1642,10 @@ class MissionManager:
         zone_id: str,
         scenario_name: str,
         step_counter: int,
+        *,
+        stripe: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        """Return active targets belonging strictly to the current stripe band (never distant zone targets)."""
         get_targets_fn = getattr(self.adapter, "get_targets", None)
         if not callable(get_targets_fn):
             return []
@@ -1375,12 +1658,31 @@ class MissionManager:
             tid = str(t["id"])
             if tid in seen:
                 continue
-            # Direct spatial proximity to any cell in segment
-            close = any(math.hypot(float(t["x"]) - c.x, float(t["y"]) - c.y) <= 2.2 for c in seg_cells)
-            # Also ensure zone targets in compact demos get visited deterministically
-            if close or (t.get("zone_id") == zone_id and step_counter % 2 == 0 and len(found) < 2):
-                found.append(t)
-                seen.add(tid)
+            tx = float(t["x"])
+            ty = float(t["y"])
+            if stripe is not None:
+                y_lo = float(stripe["y_band_lo"])
+                y_hi = float(stripe["y_band_hi"])
+                in_zone_band = (t.get("zone_id") == zone_id) and (y_lo <= ty <= y_hi)
+                on_stripe_line = (
+                    _point_to_segment_distance(
+                        tx,
+                        ty,
+                        float(stripe["start_x"]),
+                        float(stripe["start_y"]),
+                        float(stripe["end_x"]),
+                        float(stripe["end_y"]),
+                    )
+                    <= 1.35
+                )
+                if in_zone_band or on_stripe_line:
+                    found.append(t)
+                    seen.add(tid)
+            else:
+                close = any(math.hypot(tx - c.x, ty - c.y) <= 1.8 for c in seg_cells)
+                if close:
+                    found.append(t)
+                    seen.add(tid)
         return found
 
     def _inspect_and_handle_hazard(
@@ -1649,12 +1951,13 @@ class MissionManager:
         dock = site_cfg["dock_station"]
         dock_x = float(dock["x"])
         dock_y = float(dock["y"])
+        dock_timeout = self._compute_nav_timeout_s(dock_x, dock_y, start_pose=tel_before.pose)
         nav_dock = self.adapter.navigate_to(
             dock_x,
             dock_y,
             float(dock.get("yaw_deg", 0.0)),
             cleaning_mode=CleaningMode.IDLE,
-            timeout_s=25.0,
+            timeout_s=dock_timeout,
             cancel_check=self._cancel_check,
         )
         if nav_dock.status == "cancelled":
@@ -1713,13 +2016,20 @@ class MissionManager:
         self._transition(MissionState.RESUMING_UNFINISHED, f"Возврат точно к неубранной клетке #{exact_idx}")
         resume_cell = self._planner.cells[exact_idx] if self._planner is not None else None
         if resume_cell is not None:
+            resume_seg = next(
+                (s for s in self._active_stripe_plan if s["start_idx"] <= exact_idx <= s["end_idx"]),
+                None,
+            )
+            resume_x = float(resume_seg["start_x"]) if resume_seg is not None else float(resume_cell.x)
+            resume_y = float(resume_seg["start_y"]) if resume_seg is not None else float(resume_cell.y)
+            resume_timeout = self._compute_nav_timeout_s(resume_x, resume_y)
             nav_resume = self.adapter.navigate_to(
-                resume_cell.x,
-                resume_cell.y,
+                resume_x,
+                resume_y,
                 0.0,
                 zone_id=resume_cell.zone_id,
                 cleaning_mode=CleaningMode.IDLE,
-                timeout_s=25.0,
+                timeout_s=resume_timeout,
                 cancel_check=self._cancel_check,
             )
             if nav_resume.status == "cancelled":

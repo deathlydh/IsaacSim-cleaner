@@ -1923,7 +1923,7 @@ export function drawStandaloneIncidentPin(
 /**
  * Draws CleanBot S1:
  * - Forward FOV camera / headlight cone
- * - Distinct translucent violet discharge chute throw sector in winter snow mode (ALWAYS visible, animated when auger active)
+ * - Animated dashed snowflake ejection stream with compact "Выброс" label STRICTLY when robot.auger_active === true
  * - Crisp 3-module top-down silhouette (Black DriveBase + 4 wheels + E-STOP dot, Red PerceptionDeck + LiDAR puck, Violet Front CleaningAttachment)
  */
 export function drawCleanBotRobot(
@@ -1934,7 +1934,8 @@ export function drawCleanBotRobot(
   lighting: LightingPreset,
   compact: boolean,
   now: number,
-  pulse: number
+  pulse: number,
+  placer?: LabelPlacer
 ): void {
   const [rx, ry] = toScreen(telemetry.robot.pose.x, telemetry.robot.pose.y);
   const headingCanvasRad = (-telemetry.robot.pose.yaw_deg * Math.PI) / 180;
@@ -1942,6 +1943,14 @@ export function drawCleanBotRobot(
   const robotLen = Math.max(compact ? 16 : 24, 1.42 * scale);
   const robotW = Math.max(compact ? 11 : 16, 0.92 * scale);
   const isSnowModule = telemetry.attachment_type === 'snow_plow_auger';
+  const showSnowEjection =
+    isSnowModule &&
+    telemetry.robot.auger_active === true &&
+    !telemetry.robot.docked &&
+    !telemetry.robot.estop_active;
+  const chuteRad = (-telemetry.robot.chute_angle_deg * Math.PI) / 180;
+  const chuteOriginLocalX = robotLen * 0.32;
+  const throwLen = Math.max(compact ? 24 : 38, 3.3 * scale);
 
   ctx.save();
   ctx.translate(rx, ry);
@@ -1967,64 +1976,73 @@ export function drawCleanBotRobot(
   ctx.fillStyle = fovGrad;
   ctx.fill();
 
-  // 2. Winter Discharge Chute Throw Sector (ALWAYS visible in snow_plow_auger mode!)
-  if (isSnowModule) {
-    const chuteRad = (-telemetry.robot.chute_angle_deg * Math.PI) / 180;
-    const augerOn = telemetry.robot.auger_active;
-    const throwLen = Math.max(compact ? 22 : 34, (augerOn ? 3.5 : 2.3) * scale);
-    const halfSpread = ((augerOn ? 18 : 14) * Math.PI) / 180;
-
+  // 2. Animated Dashed Snowflake Ejection Stream (STRICTLY ONLY when robot.auger_active === true!)
+  if (showSnowEjection) {
     ctx.save();
-    ctx.translate(robotLen * 0.34, 0);
+    ctx.translate(chuteOriginLocalX, 0);
     ctx.rotate(chuteRad);
 
-    const coneGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, throwLen);
-    if (augerOn) {
-      coneGrad.addColorStop(0, 'rgba(224, 242, 254, 0.65)');
-      coneGrad.addColorStop(0.45, 'rgba(139, 92, 246, 0.38)');
-      coneGrad.addColorStop(1, 'rgba(139, 92, 246, 0.03)');
-    } else {
-      coneGrad.addColorStop(0, 'rgba(167, 139, 250, 0.26)');
-      coneGrad.addColorStop(0.7, 'rgba(139, 92, 246, 0.10)');
-      coneGrad.addColorStop(1, 'rgba(139, 92, 246, 0.0)');
-    }
+    const streamAngles = [-0.18, 0, 0.18];
+    const dashOffset = -(now / 26) % 18;
 
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.arc(0, 0, throwLen, -halfSpread, halfSpread);
-    ctx.closePath();
-    ctx.fillStyle = coneGrad;
-    ctx.fill();
-
-    // Crisp translucent violet sector boundary & throw arc
-    ctx.strokeStyle = augerOn ? 'rgba(196, 181, 253, 0.85)' : 'rgba(167, 139, 250, 0.45)';
-    ctx.lineWidth = augerOn ? 1.4 : 1;
-    ctx.setLineDash(augerOn ? [] : [3, 3]);
-    ctx.beginPath();
-    ctx.arc(0, 0, throwLen, -halfSpread, halfSpread);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(Math.cos(-halfSpread) * throwLen, Math.sin(-halfSpread) * throwLen);
-    ctx.moveTo(0, 0);
-    ctx.lineTo(Math.cos(halfSpread) * throwLen, Math.sin(halfSpread) * throwLen);
-    ctx.stroke();
+    // Three clean animated dashed streamlines (zero solid violet cone!)
+    ctx.lineCap = 'round';
+    streamAngles.forEach((ang, idx) => {
+      const isCenter = idx === 1;
+      const len = isCenter ? throwLen : throwLen * 0.88;
+      ctx.strokeStyle = isCenter ? 'rgba(224, 242, 254, 0.86)' : 'rgba(125, 211, 252, 0.46)';
+      ctx.lineWidth = isCenter ? (compact ? 1.2 : 1.55) : compact ? 0.85 : 1.05;
+      ctx.setLineDash(isCenter ? [4, 4] : [3, 5]);
+      ctx.lineDashOffset = isCenter ? dashOffset : dashOffset * 0.85;
+      ctx.beginPath();
+      ctx.moveTo(2, 0);
+      ctx.lineTo(Math.cos(ang) * len, Math.sin(ang) * len);
+      ctx.stroke();
+    });
     ctx.setLineDash([]);
 
-    // Animated snow ejection streaks when auger is spinning
-    if (augerOn) {
-      const phase = (now % 520) / 520;
-      ctx.strokeStyle = 'rgba(224, 242, 254, 0.78)';
-      ctx.lineWidth = 1.2;
-      for (const aOff of [-0.14, 0, 0.14]) {
-        const d0 = throwLen * (0.18 + phase * 0.55);
-        const d1 = Math.min(throwLen * 0.96, d0 + throwLen * 0.22);
-        ctx.beginPath();
-        ctx.moveTo(Math.cos(aOff) * d0, Math.sin(aOff) * d0);
-        ctx.lineTo(Math.cos(aOff) * d1, Math.sin(aOff) * d1);
-        ctx.stroke();
-      }
+    // Crisp direction chevron at the tip of the center ejection line
+    const tipX = throwLen;
+    ctx.strokeStyle = 'rgba(224, 242, 254, 0.90)';
+    ctx.lineWidth = compact ? 1.1 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(tipX - 5, -3.2);
+    ctx.lineTo(tipX, 0);
+    ctx.lineTo(tipX - 5, 3.2);
+    ctx.stroke();
+
+    // Animated flying snowflakes + fine ice crystals drifting outward along the ejection stream
+    const flakeCount = compact ? 3 : 5;
+    for (let i = 0; i < flakeCount; i++) {
+      const phase = ((now / 720) + i / flakeCount) % 1;
+      const dist = throwLen * (0.16 + phase * 0.80);
+      const spreadSign = i % 2 === 0 ? 1 : -1;
+      const spreadFactor = i === 0 ? 0 : (0.06 + (i % 3) * 0.05) * spreadSign;
+      const fx = Math.cos(spreadFactor) * dist;
+      const fy = Math.sin(spreadFactor) * dist + Math.sin(phase * Math.PI * 2 + i) * 1.4;
+      const alpha = Math.max(0.18, Math.sin(phase * Math.PI));
+      const flakeR = compact ? 2.1 : 2.8 + (1 - phase) * 1.3;
+
+      ctx.save();
+      ctx.globalAlpha = alpha * 0.92;
+      drawVectorSnowflake(ctx, fx, fy, flakeR, i % 2 === 0 ? '#F0F9FF' : '#BAE6FD', compact ? 0.85 : 1.05);
+      ctx.restore();
     }
+
+    // Fine flying snow spray dots interspersed along the dashed stream
+    const dotCount = compact ? 4 : 7;
+    for (let j = 0; j < dotCount; j++) {
+      const dp = ((now / 520) + j / dotCount + 0.13) % 1;
+      const dd = throwLen * (0.12 + dp * 0.84);
+      const da = ((j % 5) - 2) * 0.075;
+      const dx = Math.cos(da) * dd;
+      const dy = Math.sin(da) * dd;
+      ctx.fillStyle = `rgba(224, 242, 254, ${(Math.sin(dp * Math.PI) * 0.78).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(dx, dy, compact ? 0.9 : 1.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
     ctx.restore();
   }
 
@@ -2168,4 +2186,46 @@ export function drawCleanBotRobot(
   ctx.fill();
 
   ctx.restore();
+
+  // Compact upright "Выброс" label in screen space (STRICTLY ONLY when auger_active === true!)
+  if (showSnowEjection && !compact) {
+    const chuteScreenX = rx + Math.cos(headingCanvasRad) * chuteOriginLocalX;
+    const chuteScreenY = ry + Math.sin(headingCanvasRad) * chuteOriginLocalX;
+    const worldThrowRad = headingCanvasRad + chuteRad;
+    const labelAnchorX = chuteScreenX + Math.cos(worldThrowRad) * (throwLen + 11);
+    const labelAnchorY = chuteScreenY + Math.sin(worldThrowRad) * (throwLen + 11);
+
+    ctx.save();
+    const labelText = 'Выброс';
+    const font = '700 8.5px Inter, JetBrains Mono, sans-serif';
+    ctx.font = font;
+    const tw = ctx.measureText(labelText).width + 10;
+    const th = 14;
+    const idealRect: Rect2D = {
+      x: labelAnchorX - tw / 2,
+      y: labelAnchorY - th / 2,
+      w: tw,
+      h: th,
+    };
+    const placedRect = placer
+      ? (placer.placeFirst(
+          [
+            idealRect,
+            { x: chuteScreenX + Math.cos(worldThrowRad) * (throwLen * 0.65) - tw / 2, y: chuteScreenY + Math.sin(worldThrowRad) * (throwLen * 0.65) - th - 6, w: tw, h: th },
+            { x: chuteScreenX + Math.cos(worldThrowRad) * (throwLen * 0.65) - tw / 2, y: chuteScreenY + Math.sin(worldThrowRad) * (throwLen * 0.65) + 6, w: tw, h: th },
+          ],
+          2,
+          false
+        ) ?? idealRect)
+      : idealRect;
+
+    drawPill(ctx, placedRect, labelText, {
+      bg: 'rgba(8, 17, 27, 0.88)',
+      border: 'rgba(125, 211, 252, 0.55)',
+      textColor: '#E0F2FE',
+      font,
+      radius: 3,
+    });
+    ctx.restore();
+  }
 }

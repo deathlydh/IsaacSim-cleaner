@@ -61,7 +61,18 @@ LOCKED_KIT_COMMANDS = (
     "stop_pedestrian_patrol",
     "safe_stop",
     "clear_safe_stop",
+    "reset_snow_blanket",
 )
+
+# Stage 3 fast-kinematics floor defaults (works seamlessly before & after robots/cleanbot_s1.json merge)
+STAGE3_SPEED_DEFAULTS: dict[str, float] = {
+    "max_vx_mps": 1.85,
+    "snow_plow_vx_mps": 1.25,
+    "snow_blower_vx_mps": 1.15,
+    "vacuum_vx_mps": 1.35,
+    "transit_vx_mps": 1.80,
+    "max_wz_rps": 2.20,
+}
 
 
 def _utc_now_iso() -> str:
@@ -514,10 +525,64 @@ class SimCleanerAdapter(CleanerHAL):
         with self._lock:
             return [dict(t) for t in self._targets]
 
+    def _resolve_kinematic_speed(self, key: str) -> float:
+        kin = self.robot_cfg.get("modules", {}).get("drive_base", {}).get("kinematics", {})
+        default_val = STAGE3_SPEED_DEFAULTS[key]
+        raw = kin.get(key)
+        if raw is None:
+            return default_val
+        return max(float(raw), default_val)
+
+    def get_mode_speed_mps(self, mode: CleaningMode | str | None = None) -> float:
+        """Resolve Stage 3 cruise linear speed (m/s) for a cleaning/transit mode."""
+        mode_s = (
+            self._cleaning_mode
+            if mode is None
+            else (mode.value if isinstance(mode, CleaningMode) else str(mode))
+        )
+        if mode_s == CleaningMode.SNOW_PLOW.value:
+            speed = self._resolve_kinematic_speed("snow_plow_vx_mps")
+        elif mode_s in (CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value):
+            speed = self._resolve_kinematic_speed("snow_blower_vx_mps")
+        elif mode_s in (CleaningMode.VACUUM_ECO.value, CleaningMode.VACUUM_TURBO.value):
+            speed = self._resolve_kinematic_speed("vacuum_vx_mps")
+        else:
+            speed = self._resolve_kinematic_speed("transit_vx_mps")
+        return min(speed, self._resolve_kinematic_speed("max_vx_mps"))
+
+    def reset_site_state(self) -> None:
+        """Reset site targets, lighting, resources, robot pose, and 3D SnowBlanket on Kit :8227."""
+        with self._lock:
+            self.clear_safe_stop()
+            self.set_site(self._site_id)
+            self.set_lighting("day")
+            self.clear_faults()
+
     def set_coverage_progress(self, cleaned_area_m2: float, coverage_pct: float) -> None:
         with self._lock:
             self._cleaned_area_m2 = round(float(cleaned_area_m2), 2)
             self._coverage_pct = round(float(coverage_pct), 2)
+
+    def mark_target_status(
+        self,
+        target_id: str,
+        *,
+        cleared: bool | None = None,
+        flagged: bool | None = None,
+        bypassed: bool | None = None,
+    ) -> None:
+        with self._lock:
+            for t in self._targets:
+                if t.get("id") == target_id:
+                    if cleared is not None:
+                        t["cleared"] = bool(cleared)
+                    if flagged is not None:
+                        t["flagged"] = bool(flagged)
+                    if bypassed is not None:
+                        t["bypassed"] = bool(bypassed)
+                    break
+            if cleared is True and self._connected:
+                self.kit.send_command("clear_target", {"target_id": target_id})
 
     def clear_target(self, target_id: str) -> bool:
         with self._lock:
@@ -625,12 +690,16 @@ class SimCleanerAdapter(CleanerHAL):
         cleaning_mode: CleaningMode | str | None = None,
         timeout_s: float = 60.0,
         cancel_check: Any = None,
+        *,
+        align_yaw: bool | None = None,
     ) -> NavigationResult:
         """Closed-loop 3D navigation via Kit `drive_to_pose` + continuous `get_state` polling.
 
-        Never teleports in 1 call: follows A* waypoints while checking `cancel_check`,
-        E-STOP, live 360-degree LiDAR / pedestrian obstacles, real-time resource consumption,
-        and clearing snow/debris targets as the robot physically reaches them in 3D.
+        Never teleports in 1 call: follows A* waypoints smoothly with ``yaw_deg=None`` on
+        intermediate/coverage points (aligning final yaw only when parking at the dock station
+        or when ``align_yaw=True``), while checking ``cancel_check``, E-STOP, live 360-degree
+        LiDAR / pedestrian obstacles, real-time resource consumption, and clearing snow/debris
+        targets as the robot physically reaches them in 3D.
         """
         t0 = time.monotonic()
         cleared_ids: list[str] = []
@@ -667,16 +736,9 @@ class SimCleanerAdapter(CleanerHAL):
             self._obstacle_wait_elapsed_s = 0.0
             self._rerouting = False
 
-            kin = self.robot_cfg.get("modules", {}).get("drive_base", {}).get("kinematics", {})
-            mode_s = self._cleaning_mode
-            if mode_s == CleaningMode.SNOW_PLOW.value:
-                cruise_v = float(kin.get("snow_plow_vx_mps", 0.45))
-            elif mode_s in (CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value):
-                cruise_v = float(kin.get("snow_blower_vx_mps", 0.35))
-            elif mode_s in (CleaningMode.VACUUM_ECO.value, CleaningMode.VACUUM_TURBO.value):
-                cruise_v = float(kin.get("vacuum_vx_mps", 0.55))
-            else:
-                cruise_v = float(kin.get("transit_vx_mps", 0.85))
+            cruise_v = self.get_mode_speed_mps(self._cleaning_mode)
+            is_dock_goal = math.hypot(goal_xy[0] - self._dock_xy[0], goal_xy[1] - self._dock_xy[1]) <= 0.75
+            should_align_final_yaw = bool(is_dock_goal if align_yaw is None else align_yaw)
 
         wp_idx = 1 if len(waypoints) > 1 else 0
         reroute_count = 0
@@ -686,7 +748,7 @@ class SimCleanerAdapter(CleanerHAL):
         while wp_idx < len(waypoints):
             wx, wy = float(waypoints[wp_idx][0]), float(waypoints[wp_idx][1])
             is_final = wp_idx == len(waypoints) - 1
-            wp_yaw: float | None = goal_yaw if is_final else None
+            wp_yaw: float | None = goal_yaw if (is_final and should_align_final_yaw) else None
 
             with self._lock:
                 if self._estop_active:
@@ -711,11 +773,10 @@ class SimCleanerAdapter(CleanerHAL):
                 drive_params: dict[str, Any] = {
                     "x": wx,
                     "y": wy,
+                    "yaw_deg": wp_yaw,
                     "max_speed_mps": cruise_v,
-                    "pos_tol_m": 0.24,
+                    "pos_tol_m": 0.22 if (is_final and should_align_final_yaw) else 0.24,
                 }
-                if wp_yaw is not None:
-                    drive_params["yaw_deg"] = wp_yaw
                 resp = self.kit.send_command("drive_to_pose", drive_params)
                 if not resp.get("ok"):
                     self.stop()
@@ -780,6 +841,7 @@ class SimCleanerAdapter(CleanerHAL):
                             error_code="ESTOP_ACTIVE",
                         )
 
+                    prev_x, prev_y = self._pose.x, self._pose.y
                     st = self._refresh_state_from_kit_unlocked()
                     if st is None:
                         self._vx = 0.0
@@ -807,11 +869,13 @@ class SimCleanerAdapter(CleanerHAL):
                     now_t = time.monotonic()
                     dt_step = max(0.01, min(0.5, now_t - last_poll_t))
                     last_poll_t = now_t
+                    moved_m = math.hypot(self._pose.x - prev_x, self._pose.y - prev_y)
+                    dt_res = max(dt_step, min(1.5, moved_m / max(0.25, abs(self._vx), cruise_v)))
 
                     mods, _, _, _, _ = self._compute_modules_unlocked()
                     in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.75)
                     self._res.step(
-                        dt_step,
+                        dt_res,
                         vx=self._vx,
                         wz=self._wz,
                         cleaning_mode=self._cleaning_mode,
@@ -878,10 +942,10 @@ class SimCleanerAdapter(CleanerHAL):
                             error_message=f"Требуется возврат на станцию: {dock_reason}",
                         )
 
-                    # Waypoint arrival check (tol <= 0.25 m)
+                    # Waypoint arrival check (tol <= 0.25 m; skip yaw check when wp_yaw is None)
                     dist_wp = math.hypot(wx - self._pose.x, wy - self._pose.y)
                     drive_status = str(st.get("drive_status") or "")
-                    yaw_ok = (not is_final) or (abs(_wrap_angle_deg(goal_yaw - self._pose.yaw_deg)) <= 15.0) or (drive_status == "reached")
+                    yaw_ok = (wp_yaw is None) or (abs(_wrap_angle_deg(wp_yaw - self._pose.yaw_deg)) <= 15.0) or (drive_status == "reached")
                     if drive_status == "reached" or (dist_wp <= 0.25 and yaw_ok):
                         self._obstacle_wait_elapsed_s = 0.0
                         self._rerouting = False
@@ -974,9 +1038,11 @@ class SimCleanerAdapter(CleanerHAL):
         with self._lock:
             if self._estop_active:
                 return False
-            self._vx = max(-0.95, min(0.95, float(vx)))
+            max_vx = self._resolve_kinematic_speed("max_vx_mps")
+            max_wz = self._resolve_kinematic_speed("max_wz_rps")
+            self._vx = max(-max_vx, min(max_vx, float(vx)))
             self._vy = max(-0.4, min(0.4, float(vy)))
-            self._wz = max(-1.15, min(1.15, float(wz)))
+            self._wz = max(-max_wz, min(max_wz, float(wz)))
             self._docked = False
             if self._connected:
                 resp = self.kit.send_command("set_robot_velocity", {"vx": self._vx, "wz": self._wz})
@@ -1035,13 +1101,15 @@ class SimCleanerAdapter(CleanerHAL):
             connected = self._connected
 
         if connected and dist_dock > 0.65:
+            dock_timeout_s = max(75.0, dist_dock / 0.25 + 35.0)
             nav = self.navigate_to(
                 self._dock_xy[0],
                 self._dock_xy[1],
                 dock_yaw,
                 cleaning_mode=CleaningMode.IDLE,
-                timeout_s=90.0,
+                timeout_s=dock_timeout_s,
                 cancel_check=cancel_check,
+                align_yaw=True,
             )
             if nav.status in ("cancelled", "estop"):
                 snap = self._res.snapshot()
@@ -1122,6 +1190,7 @@ class SimCleanerAdapter(CleanerHAL):
         with self._lock:
             if self._connected:
                 self.kit.send_command("stop_pedestrian_patrol")
+                self.kit.send_command("reset_snow_blanket")
             self._res.set_drain_multiplier(1.0)
             self._res.set_sensor_occlusion(0.0, heater_blocked=False)
             self._res.set_sensor_heater(False)
