@@ -383,10 +383,9 @@ def _detect_street_plaza(
         sub_s = s_ch[y : y + bh, x : x + bw][m]
         if sub_v.size == 0:
             continue
-        # Reject defocused translucent lens-smudge halos when active lens fouling is present:
-        # in-focus 3D snow blankets have smooth bright tops (low median) yet crisp 3D seam/edge
-        # Laplacian energy (p90 >= 1000), whereas defocused lens-smudge rims stay globally soft.
-        if lap_sq is not None:
+        # Reject narrow defocused translucent lens-smudge halos when active lens fouling is present:
+        # broad seamless snow blankets (area_ratio >= 0.30) are genuine ground snow, not smudge rims.
+        if lap_sq is not None and (float(area) / float(_WORK_WIDTH * _WORK_HEIGHT)) < 0.30:
             sub_lap = lap_sq[y : y + bh, x : x + bw][m]
             sharpness_med = float(np.median(sub_lap))
             sharpness_p90 = float(np.percentile(sub_lap, 90))

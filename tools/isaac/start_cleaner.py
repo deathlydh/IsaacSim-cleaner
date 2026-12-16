@@ -75,6 +75,24 @@ def _sync_rtx_camera_exposure(stage: Any, prim_paths: tuple[str, ...]) -> None:
         pass
 
 
+def _tune_physx_realtime(stage: Any) -> None:
+    """Tune CPU PhysX scene timestep to 60 Hz on session layer for >=25 FPS live 4WD + heightfield sim."""
+    if stage is None:
+        return
+    try:
+        from pxr import Usd
+
+        ps = stage.GetPrimAtPath("/PhysicsScene")
+        if ps and ps.IsValid():
+            session = stage.GetSessionLayer() or stage.GetRootLayer()
+            with Usd.EditContext(stage, session):
+                attr = ps.GetAttribute("physxScene:timeStepsPerSecond")
+                if attr:
+                    attr.Set(60)
+    except Exception:
+        pass
+
+
 def _attach_cleanbot_cameras(stage: Any) -> dict[str, Any]:
     """Attach read-only RTX camera sensors for FrontCamera & FloorCamera (never closes render products)."""
     import carb
@@ -90,12 +108,12 @@ def _attach_cleanbot_cameras(stage: Any) -> dict[str, Any]:
     try:
         from isaacsim.sensors.camera import Camera
 
-        for role, prim_path in (
-            ("front", "/World/Robot/PerceptionDeck/Sensors/FrontCamera"),
-            ("floor", "/World/Robot/PerceptionDeck/Sensors/FloorCamera"),
+        for role, prim_path, res in (
+            ("front", "/World/Robot/PerceptionDeck/Sensors/FrontCamera", (1280, 720)),
+            ("floor", "/World/Robot/PerceptionDeck/Sensors/FloorCamera", (640, 360)),
         ):
             if stage and stage.GetPrimAtPath(prim_path).IsValid():
-                cam = Camera(prim_path=prim_path, resolution=(1280, 720), frequency=10)
+                cam = Camera(prim_path=prim_path, resolution=res, frequency=10)
                 cam.initialize()
                 cameras[role] = cam
     except Exception as exc:
@@ -175,14 +193,12 @@ async def switch_cleaner_scene(
             await app.next_update_async()
 
         new_stage = ctx.get_stage()
+        _tune_physx_realtime(new_stage)
 
-        # 3. Re-attach FrontCamera & FloorCamera RTX sensors read-only
-        cameras = _attach_cleanbot_cameras(new_stage)
-
-        # 4. Aim primary viewport to `/World/Review/Overview`
+        # 3. Aim primary viewport to `/World/Review/Overview`
         overview_ok = _aim_overview_camera(new_stage)
 
-        # 5. Extend timeline range, play physics, settle, then disable Kit fixed-dt manual_mode for true 1.0x real-time
+        # 4. Extend timeline range, play physics, settle, then disable Kit fixed-dt manual_mode for true 1.0x real-time
         try:
             timeline.set_end_time(max(3600.0, float(timeline.get_end_time())))
             timeline.set_looping(True)
@@ -195,6 +211,11 @@ async def switch_cleaner_scene(
             timeline.play()
             await app.next_update_async()
         _enable_realtime_stepping()
+
+        # 5. Re-attach FrontCamera & FloorCamera RTX sensors read-only AFTER timeline.play() so Replicator annotators stay bound
+        cameras = _attach_cleanbot_cameras(new_stage)
+        for _ in range(3):
+            await app.next_update_async()
 
         # 6. Update LiveCleanerController stage
         if ctrl is not None and callable(getattr(ctrl, "set_stage", None)):
@@ -253,14 +274,12 @@ async def safe_open_cleaner_scene(
         await app.next_update_async()
 
     stage = ctx.get_stage()
+    _tune_physx_realtime(stage)
 
-    # 3. Attach read-only RTX camera sensors for FrontCamera & FloorCamera (never pause/close render products)
-    cameras = _attach_cleanbot_cameras(stage)
-
-    # 4. Aim primary viewport to Overview camera
+    # 3. Aim primary viewport to Overview camera
     _aim_overview_camera(stage)
 
-    # 5. Extend timeline range, play physics, settle, then disable Kit fixed-dt manual_mode for true 1.0x real-time
+    # 4. Extend timeline range, play physics, settle, then disable Kit fixed-dt manual_mode for true 1.0x real-time
     try:
         timeline.set_end_time(max(3600.0, float(timeline.get_end_time())))
         timeline.set_looping(True)
@@ -273,6 +292,11 @@ async def safe_open_cleaner_scene(
         timeline.play()
         await app.next_update_async()
     _enable_realtime_stepping()
+
+    # 5. Attach read-only RTX camera sensors AFTER timeline.play() so Replicator annotators stay bound across stage reloads
+    cameras = _attach_cleanbot_cameras(stage)
+    for _ in range(3):
+        await app.next_update_async()
 
     services = start_live_services(
         tcp_port=tcp_port,

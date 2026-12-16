@@ -1095,10 +1095,18 @@ class MissionManager:
 
                 # Choose cleaning mode & smart directional chute angle (NEVER throws onto cleared lanes!)
                 zone_mode = zone_mode_map.get(seg_zone, default_mode)
-                if att_type == AttachmentType.SNOW_PLOW_AUGER.value and zone_mode.startswith("vacuum_"):
-                    zone_mode = default_mode
-                elif att_type == AttachmentType.INDOOR_VACUUM.value and zone_mode.startswith("snow_"):
-                    zone_mode = default_mode
+                if att_type == AttachmentType.SNOW_PLOW_AUGER.value:
+                    if zone_mode.startswith("vacuum_") or (
+                        zone_mode == CleaningMode.SNOW_PLOW.value
+                        and default_mode in (CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value)
+                    ):
+                        zone_mode = default_mode
+                elif att_type == AttachmentType.INDOOR_VACUUM.value:
+                    if zone_mode.startswith("snow_") or (
+                        zone_mode == CleaningMode.VACUUM_ECO.value
+                        and default_mode == CleaningMode.VACUUM_TURBO.value
+                    ):
+                        zone_mode = default_mode
 
                 cleanable_tgts = [
                     t

@@ -306,6 +306,10 @@ class CleanerCameraHttpServer:
             "floor": {"jpeg": None, "width": 0, "height": 0, "frames": 0, "ts": None},
         }
         self._last_poll_ts = 0.0
+        self._poll_toggle = 0
+        self._pending_rgb: dict[str, np.ndarray] = {}
+        self._enc_event = threading.Event()
+        self._enc_thread: threading.Thread | None = None
         self._running = False
         self._switching_stage = False
         self._httpd: _ReuseThreadingHTTPServer | None = None
@@ -372,15 +376,35 @@ class CleanerCameraHttpServer:
             "cameras": cams,
         }
 
+    def _encode_worker(self) -> None:
+        while self._running:
+            self._enc_event.wait(timeout=0.25)
+            self._enc_event.clear()
+            while self._running:
+                with self._lock:
+                    if not self._pending_rgb:
+                        break
+                    cam_key, arr = self._pending_rgb.popitem()
+                try:
+                    self.update_frame(arr, camera=cam_key)
+                except Exception:
+                    pass
+
     def poll_cameras_once(self, *, force: bool = False) -> None:
         if not self._running or self._switching_stage:
             return
         now = time.monotonic()
-        if not force and (now - self._last_poll_ts) < (1.0 / self.target_fps):
+        step_interval = (0.5 / self.target_fps) if not force else 0.0
+        if not force and (now - self._last_poll_ts) < step_interval:
             return
         self._last_poll_ts = now
         live_reg = getattr(sys, "_cleanbot_cameras", None)
-        for cam_key in ("front", "floor"):
+        if force:
+            keys: tuple[str, ...] = ("front", "floor")
+        else:
+            keys = ("front",) if (self._poll_toggle % 2 == 0) else ("floor",)
+            self._poll_toggle += 1
+        for cam_key in keys:
             cam = None
             if cam_key in self._providers:
                 try:
@@ -392,10 +416,29 @@ class CleanerCameraHttpServer:
             if cam is not None and callable(getattr(cam, "get_rgb", None)):
                 try:
                     rgb = cam.get_rgb()
-                    if rgb is not None:
-                        self.update_frame(rgb, camera=cam_key)
                 except Exception:
-                    pass
+                    # Self-heal if Replicator detached rgb annotator during async stage open (read-only, never closes RP)
+                    rgb = None
+                    try:
+                        rp = cam.get_render_product_path() if callable(getattr(cam, "get_render_product_path", None)) else None
+                        ann_map = getattr(cam, "_custom_annotators", None)
+                        if rp and isinstance(ann_map, dict) and "rgb" in ann_map:
+                            ann_map["rgb"].attach([rp])
+                    except Exception:
+                        pass
+                if rgb is not None:
+                    try:
+                        arr = np.asarray(rgb)
+                        if arr.ndim == 3 and arr.shape[2] >= 3 and arr.shape[0] > 0 and arr.shape[1] > 0:
+                            if force or self._enc_thread is None or not self._enc_thread.is_alive():
+                                self.update_frame(arr, camera=cam_key)
+                            else:
+                                arr_copy = np.ascontiguousarray(arr[:, :, :3], dtype=np.uint8)
+                                with self._lock:
+                                    self._pending_rgb[cam_key] = arr_copy
+                                self._enc_event.set()
+                    except Exception:
+                        pass
 
     def _make_handler(self):
         owner = self
@@ -522,6 +565,11 @@ class CleanerCameraHttpServer:
         self._httpd = httpd
         self.port = int(httpd.server_address[1])
         self._running = True
+        self._enc_event.clear()
+        self._enc_thread = threading.Thread(
+            target=self._encode_worker, name=f"cleanbot-cam-enc-{self.port}", daemon=True
+        )
+        self._enc_thread.start()
         self._thread = threading.Thread(
             target=httpd.serve_forever, kwargs={"poll_interval": 0.15}, name=f"cleanbot-cam-http-{self.port}", daemon=True
         )
@@ -536,8 +584,13 @@ class CleanerCameraHttpServer:
     def stop(self) -> dict[str, Any]:
         was_running = self._running or self._httpd is not None
         self._running = False
+        self._enc_event.set()
         self._update_sub = None
         self._stage_closing_sub = None
+        et = self._enc_thread
+        self._enc_thread = None
+        if et is not None and et.is_alive() and et is not threading.current_thread():
+            et.join(timeout=1.0)
         httpd = self._httpd
         self._httpd = None
         if httpd is not None:
@@ -581,26 +634,27 @@ class LiveCleanerController:
 
     WHEEL_RADIUS_M: float = 0.19
     WHEEL_HALF_TRACK_M: float = 0.34
-    # Skid-steer effective half-track accounts for lateral tire scrub on 4WD rovers
-    SKID_STEER_HALF_TRACK_M: float = 0.56
+    # Skid-steer effective half-track accounts for real PhysX 4WD lateral tire scrub (calibrated live at ~1.0x wz gain)
+    SKID_STEER_HALF_TRACK_M: float = 1.12
     MAX_VX_MPS: float = 1.85
     MAX_WZ_RPS: float = 2.40
     TURN_IN_PLACE_ERR_DEG: float = 72.0
-    TURN_IN_PLACE_NEAR_ERR_DEG: float = 50.0
+    TURN_IN_PLACE_NEAR_ERR_DEG: float = 32.0
     TURN_IN_PLACE_NEAR_DIST_M: float = 0.90
     TURN_IN_PLACE_EXIT_DEG: float = 25.0
+    TURN_IN_PLACE_NEAR_EXIT_DEG: float = 14.0
     MAX_WHEEL_JOINT_VEL_DEG_S: float = 1800.0
     SNOW_CUT_MIN_VX_MPS: float = 0.08
     SNOW_BUCKET_X_MIN_M: float = 0.45
     SNOW_BUCKET_X_MAX_M: float = 1.08
-    SNOW_BUCKET_HALF_WIDTH_M: float = 0.49
+    SNOW_BUCKET_HALF_WIDTH_M: float = 0.52
     SNOW_BUCKET_SHOULDER_WIDTH_M: float = 0.25
     SNOW_THROW_DIST_M: float = 3.20
     SNOW_THROW_SIGMA_M: float = 0.65
-    SNOW_THROW_FLUFF_FACTOR: float = 1.35
-    SNOW_PILE_MAX_Z_M: float = 0.55
+    SNOW_THROW_FLUFF_FACTOR: float = 1.45
+    SNOW_PILE_MAX_Z_M: float = 0.65
     SNOW_EJECTA_TAIL_S: float = 0.25
-    SNOW_FLUSH_INTERVAL_S: float = 0.11
+    SNOW_FLUSH_INTERVAL_S: float = 0.14
     CHUTE_MOUNT_LOCAL_XYZ: tuple[float, float, float] = (0.68, -0.22, 0.48)
     CHUTE_NOZZLE_OFFSET_LOCAL_XYZ: tuple[float, float, float] = (0.12, 0.0, 0.52)
     LIDAR_NUM_RAYS: int = 90
@@ -683,6 +737,11 @@ class LiveCleanerController:
         self._last_snow_cut_elapsed_s: float = 999.0
         self._ejecta_count: int = 72
         self._ejecta_visible: bool = False
+        self._ejecta_usd_accum_s: float = 999.0
+        self._deck_usd_accum_s: float = 999.0
+        self._last_wheel_vel_lr: tuple[float, float] | None = None
+        self._last_chute_usd: float | None = None
+        self._last_blade_z_usd: float | None = None
         self._ejecta_phase_s: float = 0.0
         self._ejecta_last_land_xyz: tuple[float, float, float] | None = None
         self._init_ejecta_seeds(self._ejecta_count)
@@ -695,6 +754,7 @@ class LiveCleanerController:
         self._drive_yaw_tol_deg: float = 10.0
         self._drive_pass_through: bool = False
         self._drive_pivoting: bool = False
+        self._drive_aligning_yaw: bool = False
         self._pass_through_coast_s: float = 0.0
         self._pass_through_coast_vx: float = 0.0
         self._drive_prev_heading_err: float | None = None
@@ -773,6 +833,11 @@ class LiveCleanerController:
         self._snow_flush_accum_s = 0.0
         self._last_snow_cut_elapsed_s = 999.0
         self._ejecta_visible = False
+        self._ejecta_usd_accum_s = 999.0
+        self._deck_usd_accum_s = 999.0
+        self._last_wheel_vel_lr = None
+        self._last_chute_usd = None
+        self._last_blade_z_usd = None
         self._ejecta_last_land_xyz = None
 
     def set_site_switch_callback(self, callback: Callable[[str], Any] | None) -> None:
@@ -787,6 +852,7 @@ class LiveCleanerController:
             self._drive_status = "idle"
             self._drive_pass_through = False
             self._drive_pivoting = False
+            self._drive_aligning_yaw = False
             self._pass_through_coast_s = 0.0
             self._pass_through_coast_vx = 0.0
             self._cmd_vx = 0.0
@@ -829,6 +895,7 @@ class LiveCleanerController:
             self._drive_status = "idle"
             self._drive_pass_through = False
             self._drive_pivoting = False
+            self._drive_aligning_yaw = False
             self._pass_through_coast_s = 0.0
             self._pass_through_coast_vx = 0.0
             self._cmd_vx = 0.0
@@ -1205,6 +1272,11 @@ class LiveCleanerController:
 
         jet_freq = 2.35 if self.cleaning_mode == "turbo" else 1.85
         self._ejecta_phase_s = (self._ejecta_phase_s + max(0.0, float(dt)) * jet_freq) % 1000.0
+        self._ejecta_usd_accum_s += max(0.0, float(dt))
+        # Throttle PointInstancer USD mutations to ~18 Hz once visible (preserves smooth 3D arc & high RTX FPS)
+        if self._ejecta_visible and self._ejecta_usd_accum_s < 0.055 and dt > 0.0:
+            return
+        self._ejecta_usd_accum_s = 0.0
         u = np.mod(self._ejecta_u0 + self._ejecta_phase_s * self._ejecta_speed_mul, 1.0).astype(np.float32)
 
         p0 = np.asarray(nozzle_xyz, dtype=np.float32)
@@ -1229,8 +1301,8 @@ class LiveCleanerController:
         pos[:, 1] += side_y * lat + fwd_y * lon
         pos[:, 2] = np.maximum(0.02, pos[:, 2] + vert)
 
-        # Clump scales in [0.028, 0.062] m (larger as the snow jet disperses)
-        r_clump = np.clip(0.028 + 0.024 * (u ** 0.75) + 0.010 * self._ejecta_size_seed, 0.028, 0.062).astype(np.float32)
+        # Clump scales in [0.036, 0.062] m (crisp 7-12 cm diameter snow clumps within contract <= 0.062 m)
+        r_clump = np.clip(0.036 + 0.018 * (u ** 0.75) + 0.008 * self._ejecta_size_seed, 0.036, 0.062).astype(np.float32)
         scales = np.empty((self._ejecta_count, 3), dtype=np.float32)
         scales[:, 0] = r_clump
         scales[:, 1] = r_clump * 0.92
@@ -1440,11 +1512,12 @@ class LiveCleanerController:
                 self._piles_m3 += added_m3
                 self._ejecta_last_land_xyz = (x_land, y_land, max(0.05, h_land))
             elif self.cleaning_mode == "snow_plow":
-                # Push cut snow into real lateral berms alongside the plow track (y_local ~ ±0.78 m)
+                # Push cut snow into real lateral berms alongside the plow track (y_local ~ ±0.82 m)
                 total_berm_vol = dV * 1.30
                 if abs(self.chute_angle_deg) > 10.0:
+                    # Directional sidecast: push 100% toward the uncleared side (never re-bury cleared lanes!)
                     pref_sign = 1.0 if self.chute_angle_deg > 0.0 else -1.0
-                    sides = ((pref_sign * 0.78, 0.70), (-pref_sign * 0.78, 0.30))
+                    sides = ((pref_sign * 0.82, 1.0),)
                 else:
                     sides = ((0.78, 0.50), (-0.78, 0.50))
                 track_guard = (rx, ry, cos_y, sin_y, self.SNOW_BUCKET_HALF_WIDTH_M + 0.03)
@@ -1550,6 +1623,13 @@ class LiveCleanerController:
         max_vel = self.MAX_WHEEL_JOINT_VEL_DEG_S
         deg_l = max(-max_vel, min(max_vel, math.degrees(v_left)))
         deg_r = max(-max_vel, min(max_vel, math.degrees(v_right)))
+        if (
+            self._last_wheel_vel_lr is not None
+            and abs(deg_l - self._last_wheel_vel_lr[0]) < 0.4
+            and abs(deg_r - self._last_wheel_vel_lr[1]) < 0.4
+        ):
+            return
+        self._last_wheel_vel_lr = (deg_l, deg_r)
         mapping = {
             "FrontLeftWheelJoint": deg_l,
             "RearLeftWheelJoint": deg_l,
@@ -1608,6 +1688,7 @@ class LiveCleanerController:
             self._drive_status = "idle"
             self._drive_pass_through = False
             self._drive_pivoting = False
+            self._drive_aligning_yaw = False
             self._pass_through_coast_s = 0.0
             self._pass_through_coast_vx = 0.0
             self._cmd_vx = 0.0
@@ -1615,6 +1696,9 @@ class LiveCleanerController:
             self.vx = 0.0
             self.wz = 0.0
             self._prev_physx_pose = (float(x), float(y), _wrap_angle_deg(yaw_deg))
+            self._last_lidar_pose = None
+            self._last_lidar_ts = 0.0
+            self._last_wheel_vel_lr = None
             if stage is not None:
                 self._apply_wheel_drives(stage, 0.0, 0.0)
                 self._apply_robot_pose_kinematic(stage, x, y, yaw_deg)
@@ -1622,43 +1706,63 @@ class LiveCleanerController:
             else:
                 self.pose = [round(float(x), 4), round(float(y), 4), round(_wrap_angle_deg(yaw_deg), 2)]
 
-    def _apply_cleaning_deck_visuals(self, stage: Any, *, attachment_active: bool | None = None) -> None:
+    def _apply_cleaning_deck_visuals(
+        self,
+        stage: Any,
+        *,
+        attachment_active: bool | None = None,
+        dt: float = 0.0,
+        force: bool = False,
+    ) -> None:
         Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
         att_path = f"{self.robot_path}/CleaningAttachment"
         eff_active = self._compute_module_status()["attachment_active"] if attachment_active is None else bool(attachment_active)
-        with Usd.EditContext(stage, self._session_layer(stage)):
-            # Rotate DischargeChute to chute_angle_deg
-            chute = stage.GetPrimAtPath(f"{att_path}/DischargeChute")
-            if chute and chute.IsValid():
-                xf = UsdGeom.Xformable(chute)
-                ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
-                op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
-                op.Set(float(self.chute_angle_deg))
+        blade_z = 0.016 if (eff_active and self.cleaning_mode in ("snow_plow", "snow_blower", "turbo")) else 0.056
+        chute_changed = self._last_chute_usd is None or abs(float(self.chute_angle_deg) - self._last_chute_usd) > 0.25
+        blade_changed = self._last_blade_z_usd is None or abs(blade_z - self._last_blade_z_usd) > 1e-4
+        self._deck_usd_accum_s += max(0.0, float(dt))
+        spin_due = force or dt <= 0.0 or (eff_active and self._deck_usd_accum_s >= 0.065)
 
-            # Raise/lower PlowBlade strictly gated by hardware interlock (attachment_active)
-            blade = stage.GetPrimAtPath(f"{att_path}/PlowBlade")
-            if blade and blade.IsValid():
-                blade_z = 0.016 if (eff_active and self.cleaning_mode in ("snow_plow", "snow_blower", "turbo")) else 0.056
-                xf = UsdGeom.Xformable(blade)
-                ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeTranslate]
-                op = ops[0] if ops else xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble)
-                op.Set(Gf.Vec3d(0.72, 0.0, blade_z))
+        if force or chute_changed or blade_changed or spin_due:
+            if spin_due:
+                self._deck_usd_accum_s = 0.0
+            with Usd.EditContext(stage, self._session_layer(stage)):
+                # Rotate DischargeChute only when chute_angle_deg changed
+                if force or chute_changed:
+                    chute = stage.GetPrimAtPath(f"{att_path}/DischargeChute")
+                    if chute and chute.IsValid():
+                        xf = UsdGeom.Xformable(chute)
+                        ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
+                        op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
+                        op.Set(float(self.chute_angle_deg))
+                    self._last_chute_usd = float(self.chute_angle_deg)
 
-            # Auger & Side brush rotations
-            auger = stage.GetPrimAtPath(f"{att_path}/SnowAuger")
-            if auger and auger.IsValid():
-                xf = UsdGeom.Xformable(auger)
-                ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateY]
-                op = ops[0] if ops else xf.AddRotateYOp(UsdGeom.XformOp.PrecisionDouble)
-                op.Set(float(self._auger_angle_deg % 360.0))
+                # Raise/lower PlowBlade only when interlock state changed
+                if force or blade_changed:
+                    blade = stage.GetPrimAtPath(f"{att_path}/PlowBlade")
+                    if blade and blade.IsValid():
+                        xf = UsdGeom.Xformable(blade)
+                        ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeTranslate]
+                        op = ops[0] if ops else xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble)
+                        op.Set(Gf.Vec3d(0.72, 0.0, blade_z))
+                    self._last_blade_z_usd = blade_z
 
-            for b_name, sign in (("LeftSideBrush", 1.0), ("RightSideBrush", -1.0)):
-                br = stage.GetPrimAtPath(f"{att_path}/{b_name}")
-                if br and br.IsValid():
-                    xf = UsdGeom.Xformable(br)
-                    ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
-                    op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
-                    op.Set(float((sign * self._brush_angle_deg) % 360.0))
+                # Auger & Side brush rotations (~15 Hz throttled USD writes when spinning)
+                if spin_due:
+                    auger = stage.GetPrimAtPath(f"{att_path}/SnowAuger")
+                    if auger and auger.IsValid():
+                        xf = UsdGeom.Xformable(auger)
+                        ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateY]
+                        op = ops[0] if ops else xf.AddRotateYOp(UsdGeom.XformOp.PrecisionDouble)
+                        op.Set(float(self._auger_angle_deg % 360.0))
+
+                    for b_name, sign in (("LeftSideBrush", 1.0), ("RightSideBrush", -1.0)):
+                        br = stage.GetPrimAtPath(f"{att_path}/{b_name}")
+                        if br and br.IsValid():
+                            xf = UsdGeom.Xformable(br)
+                            ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
+                            op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
+                            op.Set(float((sign * self._brush_angle_deg) % 360.0))
 
         # Immediately extinguish ballistic ejecta if forward-motion snow blower interlock is broken
         can_eject = bool(
@@ -1695,11 +1799,17 @@ class LiveCleanerController:
         """
         now = time.monotonic()
         cur_pose = (self.pose[0], self.pose[1], self.pose[2])
+        # In live Kit mode, throttle 180-ray PhysX LiDAR to ~10 Hz (0.095 s) for >=25 FPS;
+        # offline geometric fallback refreshes immediately whenever pose changes.
+        cache_hit = (
+            (now - self._last_lidar_ts) < 0.095
+            if self._kit_attached
+            else (self._last_lidar_pose == cur_pose and (now - self._last_lidar_ts) < 0.08)
+        )
         if (
             not force
             and len(self._last_lidar_scan.get("lidar_points", [])) == self.LIDAR_NUM_RAYS
-            and self._last_lidar_pose == cur_pose
-            and (now - self._last_lidar_ts) < 0.08
+            and cache_hit
             and not self._ped_running
         ):
             return self._last_lidar_scan
@@ -2001,6 +2111,7 @@ class LiveCleanerController:
                 self._drive_goal = None
                 self._drive_pass_through = False
                 self._drive_pivoting = False
+                self._drive_aligning_yaw = False
                 self._pass_through_coast_s = 0.0
                 self._pass_through_coast_vx = 0.0
                 self._drive_status = "estop"
@@ -2015,35 +2126,40 @@ class LiveCleanerController:
                 wz_cmd = 0.0
                 eff_pos_tol = max(self._drive_pos_tol_m, 0.42) if self._drive_pass_through else self._drive_pos_tol_m
 
-                if dist > eff_pos_tol:
+                if dist > eff_pos_tol and not (self._drive_aligning_yaw and dist <= eff_pos_tol + 0.22):
+                    self._drive_aligning_yaw = False
                     target_yaw = math.degrees(math.atan2(dy, dx))
                     err_deg = _wrap_angle_deg(target_yaw - self.pose[2])
                     err_rad = math.radians(err_deg)
                     self._drive_prev_heading_err = err_rad
 
-                    # Pivot-in-place ONLY on sharp heading divergence (>72 deg far, >50 deg within 0.9 m)
-                    # with soft hysteresis exiting back into smooth Pure Pursuit once |err_deg| < 25 deg
+                    # Pivot-in-place ONLY on sharp heading divergence (>72 deg far, >32 deg within 0.9 m)
+                    # with soft hysteresis exiting back into smooth Pure Pursuit once aligned
+                    is_near = dist < self.TURN_IN_PLACE_NEAR_DIST_M
                     pivot_enter_deg = (
-                        self.TURN_IN_PLACE_NEAR_ERR_DEG
-                        if dist < self.TURN_IN_PLACE_NEAR_DIST_M
-                        else self.TURN_IN_PLACE_ERR_DEG
+                        self.TURN_IN_PLACE_NEAR_ERR_DEG if is_near else self.TURN_IN_PLACE_ERR_DEG
+                    )
+                    pivot_exit_deg = (
+                        self.TURN_IN_PLACE_NEAR_EXIT_DEG if is_near else self.TURN_IN_PLACE_EXIT_DEG
                     )
                     if self._drive_pivoting:
-                        if abs(err_deg) < self.TURN_IN_PLACE_EXIT_DEG:
+                        if abs(err_deg) < pivot_exit_deg:
                             self._drive_pivoting = False
                     elif abs(err_deg) > pivot_enter_deg:
                         self._drive_pivoting = True
 
                     if self._drive_pivoting:
                         vx_cmd = 0.0
-                        wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.20 * err_rad))
-                        if abs(wz_cmd) < 0.45:
-                            wz_cmd = math.copysign(0.45, err_rad)
+                        wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.35 * err_rad))
+                        if abs(wz_cmd) < 0.50:
+                            wz_cmd = math.copysign(0.50, err_rad)
                     else:
-                        # Smooth Pure Pursuit curvature steering (zero jerky stops or waypoint waltzing)
-                        lookahead_m = max(0.75, min(1.80, dist))
+                        # Smooth Pure Pursuit curvature steering (zero jerky stops or close-range orbiting)
+                        min_la = 0.65 if self._drive_pass_through else 0.40
+                        lookahead_m = max(min_la, min(1.80, dist))
                         curvature = 2.0 * math.sin(err_rad) / lookahead_m
-                        align = max(0.30, math.cos(err_rad))
+                        cos_e = max(0.0, math.cos(err_rad))
+                        align = max(0.15, cos_e * cos_e) if is_near else max(0.30, cos_e)
                         if self._drive_pass_through:
                             approach_v = self._drive_max_speed_mps
                         else:
@@ -2053,7 +2169,7 @@ class LiveCleanerController:
                                 else self._drive_max_speed_mps
                             )
                         vx_cmd = max(0.14, min(self._drive_max_speed_mps, approach_v * align))
-                        kp_yaw = 0.90
+                        kp_yaw = 1.45
                         wz_cmd = max(
                             -self.MAX_WZ_RPS,
                             min(self.MAX_WZ_RPS, vx_cmd * curvature + kp_yaw * err_rad),
@@ -2079,6 +2195,7 @@ class LiveCleanerController:
                     self._drive_pivoting = False
                     # Within position tolerance: smooth pass-through, immediate finish (yaw=None), or final yaw align
                     if self._drive_pass_through and gyaw_opt is None:
+                        self._drive_aligning_yaw = False
                         self._drive_goal = None
                         self._drive_status = "reached"
                         coast_v = min(self._drive_max_speed_mps, max(0.35, self.vx * 0.85))
@@ -2087,13 +2204,16 @@ class LiveCleanerController:
                         self._pass_through_coast_s = 0.22
                         self._pass_through_coast_vx = coast_v
                     elif gyaw_opt is None:
+                        self._drive_aligning_yaw = False
                         self._drive_goal = None
                         self._drive_status = "reached"
                         vx_cmd = 0.0
                         wz_cmd = 0.0
                     else:
+                        self._drive_aligning_yaw = True
                         yaw_err_deg = _wrap_angle_deg(gyaw_opt - self.pose[2])
                         if abs(yaw_err_deg) <= self._drive_yaw_tol_deg:
+                            self._drive_aligning_yaw = False
                             self._drive_goal = None
                             self._drive_status = "reached"
                             vx_cmd = 0.0
@@ -2101,9 +2221,9 @@ class LiveCleanerController:
                         else:
                             yaw_err_rad = math.radians(yaw_err_deg)
                             max_align_wz = min(1.80, self.MAX_WZ_RPS)
-                            wz_cmd = max(-max_align_wz, min(max_align_wz, 2.10 * yaw_err_rad))
-                            if abs(wz_cmd) < 0.32:
-                                wz_cmd = math.copysign(0.32, yaw_err_rad)
+                            wz_cmd = max(-max_align_wz, min(max_align_wz, 2.20 * yaw_err_rad))
+                            if abs(wz_cmd) < 0.42:
+                                wz_cmd = math.copysign(0.42, yaw_err_rad)
                             if not physx_active and dt > 0.0:
                                 max_step_wz = abs(yaw_err_rad) / dt
                                 if abs(wz_cmd) > max_step_wz:
@@ -2164,10 +2284,10 @@ class LiveCleanerController:
                     if self.cleaning_mode in ("vacuum_eco", "vacuum_turbo", "turbo"):
                         rpm = 145.0 if self.cleaning_mode in ("vacuum_turbo", "turbo") else 95.0
                         self._brush_angle_deg = (self._brush_angle_deg + rpm * 6.0 * dt) % 360.0
-                self._apply_cleaning_deck_visuals(st, attachment_active=True)
+                self._apply_cleaning_deck_visuals(st, attachment_active=True, dt=dt)
             elif self._last_attachment_active:
                 # Immediately lift blade and freeze auger/brushes when DriveBase stops!
-                self._apply_cleaning_deck_visuals(st, attachment_active=False)
+                self._apply_cleaning_deck_visuals(st, attachment_active=False, force=True)
             self._last_attachment_active = att_active
 
             # Physical snow cutting, 3D pile/berm growth, ballistic ejecta stream, and batched USD flush
@@ -2350,6 +2470,7 @@ class LiveCleanerController:
                 self._drive_goal = None
                 self._drive_pass_through = False
                 self._drive_pivoting = False
+                self._drive_aligning_yaw = False
                 self._pass_through_coast_s = 0.0
                 self._pass_through_coast_vx = 0.0
                 if self.estop_active:
@@ -2399,6 +2520,7 @@ class LiveCleanerController:
                     self._drive_goal = None
                     self._drive_pass_through = pass_through
                     self._drive_pivoting = False
+                    self._drive_aligning_yaw = False
                     self._drive_status = "reached"
                     if not pass_through:
                         self._cmd_vx = 0.0
@@ -2416,6 +2538,7 @@ class LiveCleanerController:
                     self._drive_yaw_tol_deg = yaw_tol
                     self._drive_pass_through = pass_through
                     self._drive_pivoting = False
+                    self._drive_aligning_yaw = False
                     self._drive_prev_heading_err = None
                     self._drive_status = "driving"
                 return {
@@ -2449,6 +2572,7 @@ class LiveCleanerController:
                 self._drive_status = "idle"
                 self._drive_pass_through = False
                 self._drive_pivoting = False
+                self._drive_aligning_yaw = False
                 self._pass_through_coast_s = 0.0
                 self._pass_through_coast_vx = 0.0
                 self._cmd_vx = 0.0
@@ -2737,6 +2861,7 @@ class LiveCleanerController:
                 self._drive_status = "estop"
                 self._drive_pass_through = False
                 self._drive_pivoting = False
+                self._drive_aligning_yaw = False
                 self._pass_through_coast_s = 0.0
                 self._pass_through_coast_vx = 0.0
                 self._cmd_vx = 0.0

@@ -190,12 +190,30 @@ class TestCleanBotS1Usd(unittest.TestCase):
             sp = stage.GetPrimAtPath(f"/World/Robot/PerceptionDeck/{rel}")
             self.assertTrue(sp and sp.IsValid(), f"Missing sensor prim: {rel}")
 
+        sensors_cfg = cfg["modules"]["perception_deck"]["sensors"]
         expected_cams = {
-            "FrontCamera": ((0.46, 0.26, 0.86), 0.0, -20.0),
-            "FloorCamera": ((0.94, 0.24, 0.56), 0.0, -42.0),
-            "LeftCamera": ((0.12, 0.34, 0.72), 90.0, -15.0),
-            "RightCamera": ((0.12, -0.34, 0.72), -90.0, -15.0),
+            "FrontCamera": (
+                tuple(float(v) for v in sensors_cfg["front_camera"]["mount_xyz_m"]),
+                float(sensors_cfg["front_camera"]["yaw_deg"]),
+                float(sensors_cfg["front_camera"]["pitch_deg"]),
+            ),
+            "FloorCamera": (
+                tuple(float(v) for v in sensors_cfg["floor_camera"]["mount_xyz_m"]),
+                float(sensors_cfg["floor_camera"]["yaw_deg"]),
+                float(sensors_cfg["floor_camera"]["pitch_deg"]),
+            ),
+            "LeftCamera": (
+                tuple(float(v) for v in sensors_cfg["left_camera"]["mount_xyz_m"]),
+                float(sensors_cfg["left_camera"]["yaw_deg"]),
+                float(sensors_cfg["left_camera"]["pitch_deg"]),
+            ),
+            "RightCamera": (
+                tuple(float(v) for v in sensors_cfg["right_camera"]["mount_xyz_m"]),
+                float(sensors_cfg["right_camera"]["yaw_deg"]),
+                float(sensors_cfg["right_camera"]["pitch_deg"]),
+            ),
         }
+        self.assertEqual(expected_cams["FrontCamera"], ((0.46, 0.25, 0.725), 0.0, -18.0))
         for cam_name, (exp_xyz, exp_yaw, exp_pitch) in expected_cams.items():
             c_prim = stage.GetPrimAtPath(f"/World/Robot/PerceptionDeck/Sensors/{cam_name}")
             self.assertEqual(c_prim.GetTypeName(), "Camera")
@@ -208,7 +226,7 @@ class TestCleanBotS1Usd(unittest.TestCase):
                 self.assertAlmostEqual(float(tr[idx_axis]), exp_xyz[idx_axis], places=3)
 
         # Verify camera orientation math for front, floor, and outward left/right side cameras
-        for pitch_deg, yaw_deg in ((-20.0, 0.0), (-42.0, 0.0), (-15.0, 90.0), (-15.0, -90.0)):
+        for pitch_deg, yaw_deg in ((-18.0, 0.0), (-42.0, 0.0), (-15.0, 90.0), (-15.0, -90.0)):
             qw, qx, qy, qz = camera_orientation_wxyz(pitch_deg, yaw_deg)
             q = Gf.Quatd(qw, Gf.Vec3d(qx, qy, qz))
             fwd = q.Transform(Gf.Vec3d(0.0, 0.0, -1.0))
@@ -217,7 +235,7 @@ class TestCleanBotS1Usd(unittest.TestCase):
             self.assertAlmostEqual(fwd[1], math.cos(pr) * math.sin(yr), places=5)
             self.assertAlmostEqual(fwd[2], math.sin(pr), places=5)
 
-        # Verify off-center DischargeChute at y = -0.22 m (clear of FrontCamera at y = +0.26 m)
+        # Verify off-center DischargeChute at y = -0.22 m (clear of FrontCamera at y = +0.25 m)
         chute_prim = stage.GetPrimAtPath("/World/Robot/CleaningAttachment/DischargeChute")
         chute_t_op = next(
             op for op in UsdGeom.Xformable(chute_prim).GetOrderedXformOps()
