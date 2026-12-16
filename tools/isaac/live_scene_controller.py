@@ -49,11 +49,17 @@ for _p in (str(ROOT), str(ISAAC_DIR)):
 
 from build_cleanbot import LED_COLOR_PALETTE, VALID_ATTACHMENTS, set_robot_attachment
 from humanoid_actor import (
+    CROWD_ACTOR_IDS,
     DEFAULT_PEDESTRIAN_PRIM_PATH,
+    MAX_CROWD_SIZE,
     SKELETON_REL_PATH,
+    STREET_PLAZA_CROWD_PARK_POSES,
     WaypointPatrolAnimator,
+    add_pedestrian_actor,
+    build_crowd_patrol_routes,
     load_retargeted_anims,
     set_pedestrian_animation,
+    set_pedestrian_visibility_and_collision,
 )
 from usd_env import import_pxr
 from usd_helpers import textured_disc_mesh, uv_box_mesh
@@ -81,6 +87,10 @@ LOCKED_COMMANDS = (
     "set_lighting",
     "start_pedestrian_patrol",
     "stop_pedestrian_patrol",
+    "spawn_crowd",
+    "clear_crowd",
+    "spawn_deep_snow",
+    "clear_deep_snow",
     "safe_stop",
     "clear_safe_stop",
 )
@@ -645,10 +655,10 @@ class LiveCleanerController:
     TURN_IN_PLACE_NEAR_EXIT_DEG: float = 14.0
     MAX_WHEEL_JOINT_VEL_DEG_S: float = 1800.0
     SNOW_CUT_MIN_VX_MPS: float = 0.08
-    SNOW_BUCKET_X_MIN_M: float = 0.45
-    SNOW_BUCKET_X_MAX_M: float = 1.08
-    SNOW_BUCKET_HALF_WIDTH_M: float = 0.52
-    SNOW_BUCKET_SHOULDER_WIDTH_M: float = 0.25
+    SNOW_BUCKET_X_MIN_M: float = -0.68
+    SNOW_BUCKET_X_MAX_M: float = 1.12
+    SNOW_BUCKET_HALF_WIDTH_M: float = 0.58
+    SNOW_BUCKET_SHOULDER_WIDTH_M: float = 0.18
     SNOW_THROW_DIST_M: float = 3.20
     SNOW_THROW_SIGMA_M: float = 0.65
     SNOW_THROW_FLUFF_FACTOR: float = 1.45
@@ -661,6 +671,7 @@ class LiveCleanerController:
     LIDAR_MIN_RANGE_M: float = 0.25
     LIDAR_MAX_RANGE_M: float = 20.0
     OBSTACLE_STOP_DIST_M: float = 1.20
+    PEDESTRIAN_STOP_DIST_M: float = 1.40
     FORWARD_CONE_HALF_DEG: float = 42.0
 
     def __init__(
@@ -783,6 +794,10 @@ class LiveCleanerController:
         self._ped_yaw_deg: float = STREET_PLAZA_PED_PARK_YAW_DEG
         self._ped_animator: WaypointPatrolAnimator | None = None
         self._ped_sampler: _PedestrianSkelSampler | None = None
+        # Multi-pedestrian crowd (1..5 actors: Pedestrian01..Pedestrian05) & deep snow hazards
+        self._crowd: dict[str, dict[str, Any]] = {}
+        self._deep_snow_hazards: dict[str, dict[str, Any]] = {}
+        self._deep_snow_seq: int = 0
 
         # TCP server & Kit hooks
         self._tcp_server: _ReuseThreadingTCPServer | None = None
@@ -839,6 +854,7 @@ class LiveCleanerController:
         self._last_chute_usd = None
         self._last_blade_z_usd = None
         self._ejecta_last_land_xyz = None
+        self._deep_snow_hazards = {}
 
     def set_site_switch_callback(self, callback: Callable[[str], Any] | None) -> None:
         with self._lock:
@@ -862,6 +878,7 @@ class LiveCleanerController:
             self._prev_physx_pose = None
             self._ped_running = False
             self._ped_sampler = None
+            self._crowd = {}
             self._clear_snow_field_buffers()
             self._explicit_stage = None
 
@@ -903,6 +920,7 @@ class LiveCleanerController:
             self.vx = 0.0
             self.wz = 0.0
             self._last_lidar_pose = None
+            self._crowd = {}
             self._clear_snow_field_buffers()
             if stage is not None:
                 self._sync_from_stage(stage)
@@ -1146,7 +1164,8 @@ class LiveCleanerController:
             delta = 0.22 * excess
             # Very mild smoothing on raised piles (>0.16 m) for sculpted rounded crests
             smooth_delta = np.where(sub > 0.16, 0.05 * (nb_avg - sub), 0.0)
-            updated = np.clip(sub - delta + smooth_delta, self._snow_cleared_z, self.SNOW_PILE_MAX_Z_M)
+            max_z = max(self.SNOW_PILE_MAX_Z_M, float(np.max(sub)))
+            updated = np.clip(sub - delta + smooth_delta, self._snow_cleared_z, max_z)
             preserve = sub < 0.0
             if no_dep is not None:
                 preserve = preserve | no_dep[r0 : r1 + 1, c0 : c1 + 1]
@@ -1185,6 +1204,8 @@ class LiveCleanerController:
 
         r2 = (sub_X - float(cx)) ** 2 + (sub_Y - float(cy)) ** 2
         K = np.exp(-r2 / (2.0 * float(sigma_m) * float(sigma_m))).astype(np.float32)
+        # Prevent far Gaussian-tail overspray from re-coating already-cleared cobblestone along zone edges
+        K = np.where((sub_H <= -0.015) & (K < 0.30), 0.0, K)
         if self._snow_no_deposit_mask is not None:
             K = np.where(self._snow_no_deposit_mask[iy0 : iy1 + 1, ix0 : ix1 + 1], 0.0, K)
         if keep_clear_track is not None:
@@ -1216,14 +1237,14 @@ class LiveCleanerController:
         return (added_m3, max(0.05, h_center))
 
     def _compute_chute_nozzle_world_xyz(self, stage: Any) -> tuple[float, float, float]:
-        """Return world `(x, y, z)` of `ChuteNozzle` via XformCache, or exact kinematic fallback."""
+        """Return world `(x, y, z)` of `ChuteNozzle` via Xformable.ComputeLocalToWorldTransform."""
         _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
         if stage is not None:
             nozzle_prim = stage.GetPrimAtPath(f"{self.robot_path}/CleaningAttachment/DischargeChute/ChuteNozzle")
             if nozzle_prim and nozzle_prim.IsValid():
                 try:
-                    xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
-                    tr = xform_cache.GetLocalToWorldTransform(nozzle_prim).ExtractTranslation()
+                    mat = UsdGeom.Xformable(nozzle_prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+                    tr = mat.ExtractTranslation()
                     return (float(tr[0]), float(tr[1]), float(tr[2]))
                 except Exception:
                     pass
@@ -1438,10 +1459,10 @@ class LiveCleanerController:
         x_min, y_min = self._snow_x_min, self._snow_y_min
         cleared_z = self._snow_cleared_z
 
-        # Local grid sub-window covering front bucket [0.45..1.08] x [-0.74..0.74]
-        bx = rx + 0.765 * cos_y
-        by = ry + 0.765 * sin_y
-        r_win = 1.25
+        # Local grid sub-window covering robot+bucket [-0.58..1.12] x [-0.76..0.76]
+        bx = rx + 0.27 * cos_y
+        by = ry + 0.27 * sin_y
+        r_win = 1.45
         ix0 = max(0, int(math.floor((bx - r_win - x_min) / step)))
         ix1 = min(nx - 1, int(math.ceil((bx + r_win - x_min) / step)))
         iy0 = max(0, int(math.floor((by - r_win - y_min) / step)))
@@ -1461,6 +1482,13 @@ class LiveCleanerController:
 
             in_x = (x_loc >= self.SNOW_BUCKET_X_MIN_M) & (x_loc <= self.SNOW_BUCKET_X_MAX_M)
             has_snow = sub_H > 0.0
+            # Never accidentally carve impassable snow walls (> 0.65 m)
+            wall_guard = np.zeros_like(has_snow, dtype=bool)
+            for haz in self._deep_snow_hazards.values():
+                if haz.get("kind") == "wall" or float(haz.get("depth_m", 0.0)) > 0.65:
+                    hr = float(haz.get("radius_m", 1.35))
+                    wall_guard |= ((sub_X - float(haz["x"])) ** 2 + (sub_Y - float(haz["y"])) ** 2) <= (hr * hr)
+            has_snow = has_snow & (~wall_guard)
             hw = self.SNOW_BUCKET_HALF_WIDTH_M
             sh_w = self.SNOW_BUCKET_SHOULDER_WIDTH_M
             center_mask = in_x & (abs_y <= hw) & has_snow
@@ -1558,6 +1586,206 @@ class LiveCleanerController:
         if self._snow_dirty and self._snow_flush_accum_s >= self._snow_flush_interval_s:
             self._flush_snow_heightfield_to_usd(stage)
         return dV
+
+    # ------------------------------------------------------------------
+    # Stage 5: Deep Snow Hazards (drift 0.50m / wall 0.95m) & Crowd (1..5)
+    # ------------------------------------------------------------------
+    def _deep_snow_hazards_list(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": str(h["id"]),
+                "x": round(float(h["x"]), 3),
+                "y": round(float(h["y"]), 3),
+                "radius_m": round(float(h["radius_m"]), 3),
+                "depth_m": round(float(h["depth_m"]), 3),
+                "kind": str(h["kind"]),
+            }
+            for h in self._deep_snow_hazards.values()
+        ]
+
+    def _apply_deep_snow_hazard_to_grid(self, hazard: dict[str, Any]) -> bool:
+        """Raise snow directly on the 161x113 heightfield for a drift (0.50m) or wall (0.95m)."""
+        if self._snow_H is None or self._snow_X is None or self._snow_Y is None:
+            return False
+        cx = float(hazard["x"])
+        cy = float(hazard["y"])
+        rad = max(0.55, float(hazard["radius_m"]))
+        depth = max(0.18, min(1.80, float(hazard["depth_m"])))
+        kind = str(hazard.get("kind", "drift"))
+        step = self._snow_step_m
+        nx, ny = self._snow_nx, self._snow_ny
+        x_min, y_min = self._snow_x_min, self._snow_y_min
+
+        r_ext = rad * 1.45
+        ix0 = max(0, int(math.floor((cx - r_ext - x_min) / step)))
+        ix1 = min(nx - 1, int(math.ceil((cx + r_ext - x_min) / step)))
+        iy0 = max(0, int(math.floor((cy - r_ext - y_min) / step)))
+        iy1 = min(ny - 1, int(math.ceil((cy + r_ext - y_min) / step)))
+        if ix0 > ix1 or iy0 > iy1:
+            return False
+
+        sub_X = self._snow_X[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        sub_Y = self._snow_Y[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        sub_H = self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        r = np.hypot(sub_X - cx, sub_Y - cy)
+
+        if kind == "wall" or depth > 0.65:
+            # Steep flat-topped snow wall / embankment exceeding robot height
+            u = r / max(0.25, rad * 0.82)
+            profile = np.exp(-np.power(u, 4.0)).astype(np.float32)
+        else:
+            # Sculpted wind-packed deep snow drift (0.30..0.65 m)
+            sigma = max(0.30, rad * 0.65)
+            profile = np.exp(-(r * r) / (2.0 * sigma * sigma)).astype(np.float32)
+
+        target_h = np.maximum(sub_H, (self._snow_cleared_z + profile * (depth - self._snow_cleared_z)).astype(np.float32))
+        if self._snow_no_deposit_mask is not None:
+            # Protect heated dock pad & entrance stairs while still raising plaza snow
+            target_h = np.where(self._snow_no_deposit_mask[iy0 : iy1 + 1, ix0 : ix1 + 1], sub_H, target_h)
+        self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1] = target_h
+        self._mark_snow_dirty(iy0, iy1, ix0, ix1)
+        return True
+
+    def _sync_deep_snow_wall_collider(self, stage: Any, hazard: dict[str, Any], *, remove: bool = False) -> None:
+        if stage is None:
+            return
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        hid = str(hazard["id"])
+        col_path = f"/World/SnowField/DeepSnowColliders/{hid}"
+        session = self._session_layer(stage)
+        with Usd.EditContext(stage, session):
+            if remove:
+                if session.GetPrimAtPath(col_path):
+                    stage.RemovePrim(col_path)
+                return
+            if hazard.get("kind") == "wall" or float(hazard.get("depth_m", 0.0)) > 0.65:
+                stage.DefinePrim("/World/SnowField/DeepSnowColliders", "Scope")
+                rad = max(0.5, float(hazard.get("radius_m", 1.35)))
+                depth = max(0.70, float(hazard.get("depth_m", 0.95)))
+                col = uv_box_mesh(
+                    stage,
+                    col_path,
+                    (float(hazard["x"]), float(hazard["y"]), depth * 0.5),
+                    (rad * 1.45, rad * 1.45, depth),
+                    None,
+                    solid=True,
+                )
+                UsdGeom.Imageable(col).MakeInvisible()
+
+    def _ensure_crowd_actor_prim(self, stage: Any, actor_id: str) -> Any:
+        prim_path = f"/World/Actors/{actor_id}"
+        prim = stage.GetPrimAtPath(prim_path)
+        if prim and prim.IsValid():
+            return prim
+        _Gf, Sdf, Usd, *_ = import_pxr()
+        park_pos, park_yaw = STREET_PLAZA_CROWD_PARK_POSES.get(actor_id, ((-7.2, 12.2, 0.0), -90.0))
+        shared_anims = f"{self.pedestrian_path}/Animations"
+        with Usd.EditContext(stage, self._session_layer(stage)):
+            stage.DefinePrim("/World/Actors", "Scope")
+            prim = add_pedestrian_actor(
+                stage,
+                prim_path=prim_path,
+                position=park_pos,
+                yaw_deg=park_yaw,
+                active=False,
+                animation="idle",
+                shared_anims_scope=shared_anims,
+                visible=False,
+                collision_enabled=False,
+            )
+            prim.CreateAttribute("cleaner:parkPosition", Sdf.ValueTypeNames.Double3, custom=True).Set(
+                import_pxr()[0].Vec3d(*park_pos)
+            )
+            prim.CreateAttribute("cleaner:parkYawDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(park_yaw))
+        return prim
+
+    def _crowd_pedestrians_snapshot(self) -> list[dict[str, Any]]:
+        rx, ry = float(self.pose[0]), float(self.pose[1])
+        out: list[dict[str, Any]] = []
+        if self._crowd:
+            for actor_id in sorted(self._crowd.keys()):
+                rec = self._crowd[actor_id]
+                pos = rec["pos"]
+                px, py = float(pos[0]), float(pos[1])
+                active = bool(rec.get("active", True))
+                dist = round(math.hypot(px - rx, py - ry), 3) if active else None
+                out.append({
+                    "id": actor_id,
+                    "x": round(px, 3),
+                    "y": round(py, 3),
+                    "yaw_deg": round(float(rec.get("yaw_deg", 0.0)), 2),
+                    "distance_m": dist,
+                    "active": active,
+                })
+            return out
+        if self._ped_running:
+            px, py = float(self._ped_pos[0]), float(self._ped_pos[1])
+            out.append({
+                "id": Path(self.pedestrian_path).name or "Pedestrian01",
+                "x": round(px, 3),
+                "y": round(py, 3),
+                "yaw_deg": round(float(self._ped_yaw_deg), 2),
+                "distance_m": round(math.hypot(px - rx, py - ry), 3),
+                "active": True,
+            })
+        return out
+
+    def _min_active_pedestrian_distance(self) -> float | None:
+        rx, ry = float(self.pose[0]), float(self.pose[1])
+        best: float | None = None
+        if self._crowd:
+            for rec in self._crowd.values():
+                if not rec.get("active", True):
+                    continue
+                d = math.hypot(float(rec["pos"][0]) - rx, float(rec["pos"][1]) - ry)
+                if best is None or d < best:
+                    best = d
+        elif self._ped_running:
+            best = math.hypot(float(self._ped_pos[0]) - rx, float(self._ped_pos[1]) - ry)
+        return best
+
+    def _clear_crowd_unlocked(self, stage: Any | None) -> None:
+        Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        self._crowd = {}
+        self._ped_running = False
+        self._ped_phase = "parked"
+        self._ped_clip = "Idle"
+        self._ped_pos = list(self._ped_park_pos)
+        self._ped_yaw_deg = float(self._ped_park_yaw_deg)
+        if stage is not None:
+            session = self._session_layer(stage)
+            with Usd.EditContext(stage, session):
+                for idx, actor_id in enumerate(CROWD_ACTOR_IDS):
+                    p_path = f"/World/Actors/{actor_id}"
+                    ped = stage.GetPrimAtPath(p_path)
+                    if not ped or not ped.IsValid():
+                        continue
+                    live_anim_path = f"{p_path}/Animations/LivePose"
+                    skel_path = f"{p_path}/{SKELETON_REL_PATH}"
+                    if session.GetPrimAtPath(live_anim_path):
+                        stage.RemovePrim(live_anim_path)
+                    skel_spec = session.GetPrimAtPath(skel_path)
+                    if skel_spec is not None and "skel:animationSource" in skel_spec.properties:
+                        skel_spec.RemoveProperty(skel_spec.properties["skel:animationSource"])
+                    if idx == 0:
+                        park_pos = tuple(self._ped_park_pos)
+                        park_yaw = float(self._ped_park_yaw_deg)
+                        vis, col = True, True
+                    else:
+                        park_pos, park_yaw = STREET_PLAZA_CROWD_PARK_POSES.get(actor_id, ((-8.2, 12.2, 0.0), -90.0))
+                        vis, col = False, False
+                    xf = UsdGeom.XformCommonAPI(ped)
+                    xf.SetTranslate(Gf.Vec3d(float(park_pos[0]), float(park_pos[1]), 0.0))
+                    xf.SetRotate(Gf.Vec3f(0.0, 0.0, park_yaw))
+                    a_attr = ped.GetAttribute("cleaner:active")
+                    if a_attr:
+                        a_attr.Set(False)
+                    set_pedestrian_visibility_and_collision(stage, p_path, visible=vis, collision_enabled=col)
+                    try:
+                        set_pedestrian_animation(stage, "idle", prim_path=p_path)
+                    except Exception:
+                        pass
+        self._last_lidar_pose = None
 
     def _session_layer(self, stage: Any) -> Any:
         return stage.GetSessionLayer() or stage.GetRootLayer()
@@ -1811,6 +2039,7 @@ class LiveCleanerController:
             and len(self._last_lidar_scan.get("lidar_points", [])) == self.LIDAR_NUM_RAYS
             and cache_hit
             and not self._ped_running
+            and not self._crowd
         ):
             return self._last_lidar_scan
 
@@ -1925,9 +2154,17 @@ class LiveCleanerController:
                             r_attr = child.GetAttribute("cleaner:radiusM")
                             cr = max(0.35, float(r_attr.Get())) if r_attr and r_attr.Get() else 0.40
                             circles.append((float(tr[0]), float(tr[1]), cr))
-            # Include Pedestrian01 collider footprint
-            if self._ped_pos is not None and len(self._ped_pos) >= 2:
+            # Include active crowd pedestrians (or parked Pedestrian01) and impassable snow walls
+            if self._crowd:
+                for rec in self._crowd.values():
+                    if rec.get("active", True):
+                        p = rec["pos"]
+                        circles.append((float(p[0]), float(p[1]), 0.42))
+            elif self._ped_pos is not None and len(self._ped_pos) >= 2:
                 circles.append((float(self._ped_pos[0]), float(self._ped_pos[1]), 0.42))
+            for haz in self._deep_snow_hazards.values():
+                if haz.get("kind") == "wall" or float(haz.get("depth_m", 0.0)) > 0.65:
+                    circles.append((float(haz["x"]), float(haz["y"]), max(0.55, float(haz.get("radius_m", 1.35)))))
 
             for i in range(num_rays):
                 rel_rad = (2.0 * math.pi * i) / num_rays
@@ -2063,8 +2300,51 @@ class LiveCleanerController:
                                 self.wz = 0.0
                     self._prev_physx_pose = wp
 
-            # 2. Step 101-joint pedestrian patrol BEFORE LiDAR scan so scan sees latest pedestrian pose
-            if self._ped_running and self._ped_animator is not None:
+            # 2. Step 101-joint pedestrian(s) (crowd or single patrol) BEFORE LiDAR scan
+            if self._crowd:
+                if self._ped_sampler is None:
+                    self._ped_sampler = _PedestrianSkelSampler(st, self.pedestrian_path)
+                with Usd.EditContext(st, self._session_layer(st)):
+                    for actor_id, rec in self._crowd.items():
+                        if not rec.get("active", True):
+                            continue
+                        p_path = rec["prim_path"]
+                        ped = st.GetPrimAtPath(p_path)
+                        if not ped or not ped.IsValid():
+                            continue
+                        rec["elapsed_s"] = float(rec["elapsed_s"]) + dt
+                        prev_clip = str(rec.get("clip", "Idle"))
+                        sample = rec["animator"].sample_pose(rec["elapsed_s"])
+                        rec["phase"] = sample.phase
+                        rec["clip"] = sample.clip
+                        rec["pos"] = [sample.x, sample.y, 0.0]
+                        rec["yaw_deg"] = sample.yaw_deg
+                        if sample.clip != prev_clip:
+                            rec["clip_time_s"] = 0.0
+                        else:
+                            rec["clip_time_s"] = float(rec.get("clip_time_s", 0.0)) + dt
+                        if actor_id == Path(self.pedestrian_path).name:
+                            self._ped_pos = list(rec["pos"])
+                            self._ped_yaw_deg = float(rec["yaw_deg"])
+                            self._ped_phase = sample.phase
+                            self._ped_clip = sample.clip
+                        tr_arr, rq_arr = self._ped_sampler.sample(rec["clip"], rec["clip_time_s"])
+                        live_anim_path = f"{p_path}/Animations/LivePose"
+                        skel_path = f"{p_path}/{SKELETON_REL_PATH}"
+                        xf = UsdGeom.XformCommonAPI(ped)
+                        xf.SetTranslate(Gf.Vec3d(sample.x, sample.y, 0.0))
+                        xf.SetRotate(Gf.Vec3f(0.0, 0.0, sample.yaw_deg))
+                        a_attr = ped.GetAttribute("cleaner:active")
+                        if a_attr:
+                            a_attr.Set(True)
+                        live_anim = UsdSkel.Animation.Define(st, live_anim_path)
+                        live_anim.CreateJointsAttr().Set(self._ped_sampler.joints)
+                        live_anim.CreateScalesAttr().Set(self._ped_sampler.unit_scales)
+                        live_anim.CreateTranslationsAttr().Set(tr_arr)
+                        live_anim.CreateRotationsAttr().Set(rq_arr)
+                        skel_over = st.OverridePrim(skel_path)
+                        UsdSkel.BindingAPI.Apply(skel_over).CreateAnimationSourceRel().SetTargets([Sdf.Path(live_anim_path)])
+            elif self._ped_running and self._ped_animator is not None:
                 ped = st.GetPrimAtPath(self.pedestrian_path)
                 if ped and ped.IsValid():
                     self._ped_elapsed_s += dt
@@ -2182,10 +2462,12 @@ class LiveCleanerController:
                         if abs(wz_cmd) > max_step_wz:
                             wz_cmd = math.copysign(max_step_wz, err_rad)
 
-                    # Forward obstacle safety hold during forward driving (allows turning away)
+                    # Forward obstacle & pedestrian (< 1.4 m) safety hold during driving
                     front_obs = bool(scan.get("obstacle_detected"))
                     front_dist = scan.get("obstacle_distance_m")
-                    if vx_cmd > 0.05 and front_obs and front_dist is not None and float(front_dist) < 1.15:
+                    ped_min_d = self._min_active_pedestrian_distance()
+                    ped_too_close = ped_min_d is not None and ped_min_d < self.PEDESTRIAN_STOP_DIST_M
+                    if ped_too_close or (vx_cmd > 0.05 and front_obs and front_dist is not None and float(front_dist) < 1.15):
                         vx_cmd = 0.0
                         wz_cmd = 0.0
                         self._drive_status = "obstacle_waiting"
@@ -2250,6 +2532,14 @@ class LiveCleanerController:
                         self._apply_wheel_visuals_kinematic(st, dt, vx_cmd, wz_cmd)
             else:
                 # Direct velocity command mode (teleop / idle / brief pass-through coast grace window)
+                ped_min_d_direct = self._min_active_pedestrian_distance()
+                if ped_min_d_direct is not None and ped_min_d_direct < self.PEDESTRIAN_STOP_DIST_M and abs(self._cmd_vx) > 0.01:
+                    self._cmd_vx = 0.0
+                    self._cmd_wz = 0.0
+                    self.vx = 0.0
+                    self.wz = 0.0
+                    self._drive_status = "obstacle_waiting"
+                    self._apply_wheel_drives(st, 0.0, 0.0, use_skid_steer_scale=physx_active)
                 if self._pass_through_coast_s > 0.0:
                     self._pass_through_coast_s = max(0.0, self._pass_through_coast_s - dt)
                     if self._pass_through_coast_s <= 0.0:
@@ -2274,7 +2564,9 @@ class LiveCleanerController:
 
             # 5. Strict 3-Module Hardware Interlock: spin auger/brushes & physical snow heightfield + ejecta!
             modules = self._compute_module_status()
-            att_active = bool(modules["attachment_active"])
+            ped_min_d_interlock = self._min_active_pedestrian_distance()
+            ped_interlock_blocked = ped_min_d_interlock is not None and ped_min_d_interlock < self.PEDESTRIAN_STOP_DIST_M
+            att_active = bool(modules["attachment_active"]) and (not ped_interlock_blocked)
             if att_active:
                 if self.attachment_type == "snow_plow_auger":
                     if self.cleaning_mode in ("snow_blower", "turbo"):
@@ -2454,12 +2746,15 @@ class LiveCleanerController:
                     "obstacle_distance_m": scan["obstacle_distance_m"],
                     "obstacle_xy": scan["obstacle_xy"],
                     "pedestrian": {
-                        "running": self._ped_running,
+                        "running": self._ped_running or bool(self._crowd),
                         "position": list(self._ped_pos),
                         "yaw_deg": self._ped_yaw_deg,
                         "phase": self._ped_phase,
                         "clip": self._ped_clip,
                     },
+                    "crowd_count": len([p for p in self._crowd_pedestrians_snapshot() if p.get("active", True)]),
+                    "pedestrians": self._crowd_pedestrians_snapshot(),
+                    "deep_snow_hazards": self._deep_snow_hazards_list(),
                     "targets": self._target_summary(stage),
                     "snow_blanket": self._snow_blanket_summary(),
                 }
@@ -2745,6 +3040,9 @@ class LiveCleanerController:
                 if self._snow_H0 is None and stage.GetPrimAtPath("/World/SnowField/Surface").IsValid():
                     self._load_snow_heightfield(stage)
                 if self._snow_H0 is not None:
+                    for haz in list(self._deep_snow_hazards.values()):
+                        self._sync_deep_snow_wall_collider(stage, haz, remove=True)
+                    self._deep_snow_hazards = {}
                     self._snow_H = self._snow_H0.copy()
                     self._snow_cut_m3 = 0.0
                     self._piles_m3 = 0.0
@@ -2803,6 +3101,7 @@ class LiveCleanerController:
                 speed_mps = float(params.get("speed_mps", 1.0))
                 hold_s = float(params.get("hold_s", 2.5))
                 loop = bool(params.get("loop", True))
+                self._crowd = {}
                 self._ped_loop = loop
                 self._ped_animator = WaypointPatrolAnimator(waypoints, speed_mps=speed_mps, hold_s=hold_s, loop=loop)
                 self._ped_sampler = _PedestrianSkelSampler(stage, self.pedestrian_path)
@@ -2820,6 +3119,8 @@ class LiveCleanerController:
                 }
 
             if cmd == "stop_pedestrian_patrol":
+                if self._crowd:
+                    self._clear_crowd_unlocked(stage)
                 self._ped_running = False
                 self._ped_phase = "parked"
                 self._ped_clip = "Idle"
@@ -2853,6 +3154,153 @@ class LiveCleanerController:
                     "clip": "Idle",
                     "position": list(self._ped_pos),
                     "yaw_deg": self._ped_yaw_deg,
+                }
+
+            if cmd == "spawn_crowd":
+                if stage is None:
+                    return {"ok": False, "cmd": cmd, "error": "no_stage"}
+                count = max(1, min(MAX_CROWD_SIZE, int(params.get("count", 4))))
+                zone_id = params.get("zone_id", "E1")
+                speed_mps = float(params.get("speed_mps", 0.9))
+                hold_s = float(params.get("hold_s", 2.0))
+                loop = bool(params.get("loop", True))
+                self._clear_crowd_unlocked(stage)
+                site_cfg = self._load_site_cfg(self.site_id)
+                routes = build_crowd_patrol_routes(
+                    site_cfg,
+                    count=count,
+                    zone_id=str(zone_id) if zone_id is not None else None,
+                    speed_mps=speed_mps,
+                    hold_s=hold_s,
+                    loop=loop,
+                )
+                custom_wps = params.get("waypoints_list")
+                if isinstance(custom_wps, list):
+                    for idx_w, r in enumerate(routes):
+                        if idx_w < len(custom_wps) and isinstance(custom_wps[idx_w], list) and len(custom_wps[idx_w]) >= 2:
+                            r["waypoints"] = [[float(pt[0]), float(pt[1])] for pt in custom_wps[idx_w]]
+                self._ped_sampler = _PedestrianSkelSampler(stage, self.pedestrian_path)
+                with Usd.EditContext(stage, self._session_layer(stage)):
+                    for r in routes:
+                        actor_id = str(r["id"])
+                        p_path = str(r["prim_path"])
+                        self._ensure_crowd_actor_prim(stage, actor_id)
+                        set_pedestrian_visibility_and_collision(stage, p_path, visible=True, collision_enabled=True)
+                        anim = WaypointPatrolAnimator(
+                            r["waypoints"],
+                            speed_mps=float(r["speed_mps"]),
+                            hold_s=float(r["hold_s"]),
+                            loop=bool(r["loop"]),
+                        )
+                        t0_off = float(r.get("t_offset_s", 0.0))
+                        sample0 = anim.sample_pose(t0_off)
+                        self._crowd[actor_id] = {
+                            "id": actor_id,
+                            "prim_path": p_path,
+                            "zone_id": r["zone_id"],
+                            "animator": anim,
+                            "elapsed_s": t0_off,
+                            "clip_time_s": 0.0,
+                            "pos": [sample0.x, sample0.y, 0.0],
+                            "yaw_deg": sample0.yaw_deg,
+                            "phase": sample0.phase,
+                            "clip": sample0.clip,
+                            "active": True,
+                        }
+                self._ped_running = True
+                self._last_lidar_pose = None
+                self.step(0.0, stage=stage)
+                peds = self._crowd_pedestrians_snapshot()
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "crowd_count": len(peds),
+                    "pedestrians": peds,
+                }
+
+            if cmd == "clear_crowd":
+                self._clear_crowd_unlocked(stage)
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "crowd_count": 0,
+                    "pedestrians": [],
+                }
+
+            if cmd == "spawn_deep_snow":
+                if stage is None:
+                    return {"ok": False, "cmd": cmd, "error": "no_stage"}
+                kind = str(params.get("kind", "drift")).strip().lower()
+                if kind not in ("drift", "wall"):
+                    return {"ok": False, "cmd": cmd, "error": f"Unknown deep snow kind {kind!r}; expected 'drift' or 'wall'"}
+                if self._snow_H is None and stage.GetPrimAtPath("/World/SnowField/Surface").IsValid():
+                    self._load_snow_heightfield(stage)
+                default_depth = 0.95 if kind == "wall" else 0.50
+                default_radius = 1.45 if kind == "wall" else 1.25
+                default_x, default_y = (-10.0, -1.5) if kind == "wall" else (-12.5, -4.5)
+                depth_m = max(0.18, min(1.80, float(params.get("depth_m") if params.get("depth_m") is not None else default_depth)))
+                radius_m = max(0.55, min(3.50, float(params.get("radius_m") if params.get("radius_m") is not None else default_radius)))
+                x = float(params.get("x") if params.get("x") is not None else default_x)
+                y = float(params.get("y") if params.get("y") is not None else default_y)
+                self._deep_snow_seq += 1
+                hid = str(params.get("hazard_id") or f"deep_snow_{kind}_{self._deep_snow_seq}").strip()
+                hazard = {
+                    "id": hid,
+                    "kind": kind,
+                    "x": round(x, 3),
+                    "y": round(y, 3),
+                    "depth_m": round(depth_m, 3),
+                    "radius_m": round(radius_m, 3),
+                }
+                self._deep_snow_hazards[hid] = hazard
+                self._apply_deep_snow_hazard_to_grid(hazard)
+                self._sync_deep_snow_wall_collider(stage, hazard, remove=False)
+                self._flush_snow_heightfield_to_usd(stage, full_normals=False)
+                self._last_lidar_pose = None
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "hazard_id": hid,
+                    "kind": kind,
+                    "x": hazard["x"],
+                    "y": hazard["y"],
+                    "depth_m": hazard["depth_m"],
+                    "radius_m": hazard["radius_m"],
+                    "hazards": self._deep_snow_hazards_list(),
+                }
+
+            if cmd == "clear_deep_snow":
+                if stage is None:
+                    return {"ok": False, "cmd": cmd, "error": "no_stage"}
+                hid_opt = params.get("hazard_id")
+                removed_list: list[dict[str, Any]] = []
+                if hid_opt is None or str(hid_opt).strip() == "":
+                    removed_list = list(self._deep_snow_hazards.values())
+                    self._deep_snow_hazards = {}
+                else:
+                    hid_key = str(hid_opt).strip()
+                    rem = self._deep_snow_hazards.pop(hid_key, None)
+                    if rem is not None:
+                        removed_list.append(rem)
+                for rem_h in removed_list:
+                    self._sync_deep_snow_wall_collider(stage, rem_h, remove=True)
+                    if self._snow_H is not None and self._snow_H0 is not None and self._snow_X is not None and self._snow_Y is not None:
+                        r_clr = max(0.75, float(rem_h["radius_m"]) * 1.55)
+                        mask_clr = np.hypot(self._snow_X - float(rem_h["x"]), self._snow_Y - float(rem_h["y"])) <= r_clr
+                        self._snow_H = np.where(mask_clr, self._snow_H0, self._snow_H)
+                        self._snow_dirty = True
+                        self._snow_dirty_bbox = None
+                # Re-apply any remaining hazards
+                for keep_h in self._deep_snow_hazards.values():
+                    self._apply_deep_snow_hazard_to_grid(keep_h)
+                if self._snow_dirty:
+                    self._flush_snow_heightfield_to_usd(stage, full_normals=True)
+                self._last_lidar_pose = None
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "remaining": len(self._deep_snow_hazards),
+                    "hazards": self._deep_snow_hazards_list(),
                 }
 
             if cmd == "safe_stop":

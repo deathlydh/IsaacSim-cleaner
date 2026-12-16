@@ -397,8 +397,8 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
             error_code="NAV_TIMEOUT",
             error_message="Все участки перекрыты",
         )
-        # Return unreachable for every dense E1 stripe (14 stripes), leaving final dock return as reached
-        ad = _ScriptedNavAdapter([unreach_res] * 14, site_id="street_plaza", step_sleep_s=0.0)
+        # Return unreachable for every dense E1 stripe (15 stripes at 0.74 m), leaving final dock return as reached
+        ad = _ScriptedNavAdapter([unreach_res] * 15, site_id="street_plaza", step_sleep_s=0.0)
         mm = MissionManager(
             data_service=self.db,
             adapter=ad,
@@ -472,18 +472,18 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
             default_waypoint_budget=12,
         )
 
-        # 1. Single-zone E1 dense boustrophedon (0.80 m lane spacing -> 14 stripes, NO fake thinning!)
+        # 1. Single-zone E1 dense boustrophedon (0.74 m lane spacing -> 15 stripes, NO fake thinning!)
         m_e1 = mm.create_mission(name="Змейка E1", site_id="street_plaza", zone_ids=["E1"], auto_start=False)
         fin_e1 = mm.start_mission(m_e1["id"], zone_ids=["E1"], waypoint_budget=6, blocking=True)
         self.assertIn(fin_e1["status"], ("completed_success", "completed_with_warnings"))
         self.assertGreaterEqual(fin_e1["coverage_pct"], 95.0)
 
         plan_e1 = mm._active_stripe_plan
-        self.assertEqual(len(plan_e1), 14, "E1 (10.5x11.0 m) at 0.80 m spacing must generate 14 dense parallel stripes")
+        self.assertEqual(len(plan_e1), 15, "E1 (10.5x11.0 m) at 0.74 m spacing must generate 15 dense parallel stripes")
         stripe_ys = [round(float(s["mid_y"]), 3) for s in plan_e1]
         self.assertEqual(stripe_ys, sorted(stripe_ys), "E1 stripes must progress monotonically bottom-to-top")
         for i in range(1, len(plan_e1)):
-            self.assertAlmostEqual(stripe_ys[i] - stripe_ys[i - 1], 0.80, places=3)
+            self.assertAlmostEqual(stripe_ys[i] - stripe_ys[i - 1], 0.74, places=3)
             self.assertNotEqual(
                 plan_e1[i]["going_east"],
                 plan_e1[i - 1]["going_east"],
@@ -602,6 +602,50 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
         self.assertGreaterEqual(fin_full_e1["coverage_pct"], 95.0)
         full_cells = self.db.list_coverage_cells(m_full_e1["id"])
         self.assertEqual(sum(1 for c in full_cells if c["status"] == "pending"), 0)
+
+    def test_stage5_telemetry_payload_and_zone_deferred_revisit(self) -> None:
+        ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        mm = MissionManager(
+            data_service=self.db,
+            adapter=ad,
+            outbox=PersistentOutbox(self.outbox_path),
+        )
+        # Check Stage 5 telemetry keys in MissionManager.get_telemetry_payload()
+        payload = mm.get_telemetry_payload()
+        robot = payload["robot"]
+        for key in (
+            "auger_load_pct",
+            "deep_snow_mode",
+            "crowd_count",
+            "chute_safety_override",
+            "nav_engine",
+            "nav2_wsl_connected",
+            "pedestrians",
+            "deep_snow_hazards",
+        ):
+            self.assertIn(key, robot)
+
+        # Script a zone_deferred status on stripe 0 of E1 -> must leave for S1 and return to finish E1
+        def_res = NavigationResult(
+            status="zone_deferred",
+            final_pose=RobotPose(-14.0, -6.5, 0.0),
+            error_code="CROWD_ZONE_DEFERRED",
+            error_message="Толпа >=3 пешеходов >6 с",
+        )
+        ad_def = _ScriptedNavAdapter([None, def_res], site_id="street_plaza", step_sleep_s=0.0)
+        mm_def = MissionManager(
+            data_service=self.db,
+            adapter=ad_def,
+            outbox=PersistentOutbox(self.outbox_path),
+        )
+        m = mm_def.create_mission(name="Отложенная зона E1", site_id="street_plaza", zone_ids=["E1", "S1"], auto_start=False)
+        fin = mm_def.start_mission(m["id"], zone_ids=["E1", "S1"], blocking=True)
+        self.assertEqual(fin["status"], MissionState.COMPLETED_WITH_WARNINGS.value)
+        self.assertIn("E1", fin["summary"]["deferred_zones"])
+        self.assertGreaterEqual(fin["coverage_pct"], 95.0)
+        codes = {e["code"] for e in self.db.list_events(mission_id=m["id"], limit=300)}
+        self.assertIn("ZONE_DEFERRED", codes)
+        self.assertIn("ZONE_DEFERRED_REVISIT", codes)
 
 
 if __name__ == "__main__":

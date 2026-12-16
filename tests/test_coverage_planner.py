@@ -6,7 +6,12 @@ import unittest
 
 from planner.coverage_planner import CoverageCell, CoveragePlanner, load_robot_config, load_site_config
 from planner.obstacle_avoidance import ObstacleAvoider
-from planner.safety_supervisor import SafetySupervisor
+from planner.safety_supervisor import (
+    DEEP_SNOW_WALL_CRITICAL_MSG_RU,
+    SafetySupervisor,
+    SocialSafetySupervisor,
+    classify_deep_snow,
+)
 
 
 class CoveragePlannerTest(unittest.TestCase):
@@ -125,17 +130,17 @@ class CoveragePlannerTest(unittest.TestCase):
             self.assertLessEqual(ang, 75.0)
 
     def test_dense_lane_spacing_snow_and_vacuum_and_obstacle_splitting(self) -> None:
-        # Snow module: exact 0.80 m lane spacing (0.92 m blade -> ~13% overlap)
+        # Snow module: Stage 5 tightened 0.74 m lane spacing (0.92 m blade -> ~19.6% overlap, zero snow slivers)
         snow_e1 = CoveragePlanner(self.street_cfg, self.robot_cfg, enabled_zone_ids=["E1"])
-        self.assertAlmostEqual(snow_e1.lane_spacing_m, 0.80, places=3)
+        self.assertAlmostEqual(snow_e1.lane_spacing_m, 0.74, places=3)
         self.assertAlmostEqual(snow_e1.clearing_width_m, 0.92, places=3)
         self.assertAlmostEqual(snow_e1.honest_sweep_radius_m, 0.92 * 0.58, places=4)
         snow_e1.plan()
         e1_stripes = snow_e1.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
-        self.assertIn(len(e1_stripes), (13, 14))
+        self.assertEqual(len(e1_stripes), 15)
         e1_ys = [round(float(s["y"]), 3) for s in e1_stripes]
         for y0, y1 in zip(e1_ys, e1_ys[1:]):
-            self.assertAlmostEqual(y1 - y0, 0.80, places=3)
+            self.assertAlmostEqual(y1 - y0, 0.74, places=3)
 
         # Indoor vacuum module: exact 0.65 m lane spacing (0.76 m deck -> ~14.5% overlap)
         vac_v1 = CoveragePlanner(self.campus_cfg, self.robot_cfg, enabled_zone_ids=["V1"])
@@ -318,6 +323,94 @@ class CoveragePlannerTest(unittest.TestCase):
         self.assertEqual(r_estop["action"], "estop")
         self.assertFalse(r_estop["allow_motion"])
         self.assertFalse(r_estop["allow_attachment"])
+
+    def test_social_safety_supervisor_and_deep_snow_tiers(self) -> None:
+        soc = SocialSafetySupervisor()
+        self.assertIsInstance(soc, SafetySupervisor)
+
+        # 1. Pedestrian at 2.5..4.0 m on the LEFT (+Y when heading East yaw=0):
+        #    -> slow_deflect <= 0.45 m/s AND auto-deflect chute RIGHT (< 0) away from pedestrian!
+        ped_left = [{"id": "Pedestrian01", "x": 1.5, "y": 2.6, "yaw_deg": 0.0, "active": True}]
+        res_l = soc.evaluate_social(
+            robot_pose=(0.0, 0.0, 0.0),
+            pedestrians=ped_left,
+            nominal_chute_angle_deg=60.0,
+            zone_rect=(-5.0, -5.0, 5.0, 5.0),
+            crowd_block_elapsed_s=0.0,
+        )
+        self.assertEqual(res_l["action"], "slow_deflect")
+        self.assertLessEqual(float(res_l["max_speed_mps"]), 0.45)
+        self.assertTrue(res_l["chute_safety_override"])
+        self.assertLess(float(res_l["safe_chute_angle_deg"]), -45.0)
+
+        # Pedestrian on the RIGHT (-Y when heading East yaw=0) -> chute deflects LEFT (> 0)
+        ped_right = [{"id": "Pedestrian01", "x": 1.5, "y": -2.6, "yaw_deg": 0.0, "active": True}]
+        res_r = soc.evaluate_social(
+            robot_pose=(0.0, 0.0, 0.0),
+            pedestrians=ped_right,
+            nominal_chute_angle_deg=-60.0,
+            zone_rect=(-5.0, -5.0, 5.0, 5.0),
+            crowd_block_elapsed_s=0.0,
+        )
+        self.assertEqual(res_r["action"], "slow_deflect")
+        self.assertTrue(res_r["chute_safety_override"])
+        self.assertGreater(float(res_r["safe_chute_angle_deg"]), 45.0)
+
+        # 2. Pedestrian < 1.4 m -> immediate stop_wait + interlock OFF
+        ped_close = [{"id": "Pedestrian01", "x": 1.1, "y": 0.2, "yaw_deg": 0.0, "active": True}]
+        res_stop = soc.evaluate_social(
+            robot_pose=(0.0, 0.0, 0.0),
+            pedestrians=ped_close,
+            nominal_chute_angle_deg=60.0,
+            zone_rect=(-5.0, -5.0, 5.0, 5.0),
+            crowd_block_elapsed_s=1.0,
+        )
+        self.assertEqual(res_stop["action"], "stop_wait")
+        self.assertFalse(res_stop["allow_motion"])
+        self.assertFalse(res_stop["allow_attachment"])
+
+        # 3. >= 3 pedestrians in active zone for > 6.0 s -> zone_deferred
+        crowd3 = [
+            {"id": "Pedestrian01", "x": 1.2, "y": 0.0, "yaw_deg": 0.0, "active": True},
+            {"id": "Pedestrian02", "x": 2.0, "y": 1.5, "yaw_deg": 0.0, "active": True},
+            {"id": "Pedestrian03", "x": -1.0, "y": 2.0, "yaw_deg": 0.0, "active": True},
+        ]
+        res_def = soc.evaluate_social(
+            robot_pose=(0.0, 0.0, 0.0),
+            pedestrians=crowd3,
+            nominal_chute_angle_deg=60.0,
+            zone_rect=(-5.0, -5.0, 5.0, 5.0),
+            crowd_block_elapsed_s=6.5,
+        )
+        self.assertEqual(res_def["action"], "zone_deferred")
+        self.assertTrue(res_def["zone_deferred"])
+        self.assertGreaterEqual(int(res_def["crowd_in_zone"]), 3)
+
+        # 4. 3-tier deep snow classification
+        t1 = classify_deep_snow(0.18, auger_load_pct=40.0)
+        self.assertEqual(t1["mode"], "normal")
+        self.assertTrue(t1["allow_ram"])
+        self.assertFalse(t1["bypass_required"])
+        self.assertFalse(t1["auger_unload_required"])
+
+        t2 = classify_deep_snow(0.50, auger_load_pct=65.0)
+        self.assertEqual(t2["mode"], "deep_snow_bite")
+        self.assertAlmostEqual(float(t2["max_speed_mps"]), 0.25, places=2)
+        self.assertEqual(t2["recommended_mode"], "turbo")
+        self.assertAlmostEqual(float(t2["advance_m"]), 0.45, places=2)
+        self.assertAlmostEqual(float(t2["retract_m"]), 0.35, places=2)
+        self.assertFalse(t2["auger_unload_required"])
+
+        t2_ov = classify_deep_snow(0.50, auger_load_pct=91.0)
+        self.assertEqual(t2_ov["mode"], "deep_snow_bite")
+        self.assertTrue(t2_ov["auger_unload_required"])
+
+        t3 = classify_deep_snow(0.95, auger_load_pct=0.0)
+        self.assertEqual(t3["mode"], "deep_snow_wall")
+        self.assertFalse(t3["allow_ram"])
+        self.assertTrue(t3["bypass_required"])
+        self.assertEqual(t3["reason"], DEEP_SNOW_WALL_CRITICAL_MSG_RU)
+        self.assertIn("Снежный завал > 0.8 м", str(t3["reason"]))
 
 
 if __name__ == "__main__":

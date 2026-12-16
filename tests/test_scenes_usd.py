@@ -667,8 +667,15 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
             self.assertTrue(r_site["ok"])
             self.assertEqual(r_site["attachment_type"], "indoor_vacuum")
 
-            self.assertEqual(len(LOCKED_COMMANDS), 15)
-            self.assertIn("reset_snow_blanket", LOCKED_COMMANDS)
+            self.assertEqual(len(LOCKED_COMMANDS), 19)
+            for req_cmd in (
+                "reset_snow_blanket",
+                "spawn_crowd",
+                "clear_crowd",
+                "spawn_deep_snow",
+                "clear_deep_snow",
+            ):
+                self.assertIn(req_cmd, LOCKED_COMMANDS)
         finally:
             ctrl.stop_tcp_server()
 
@@ -769,11 +776,14 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         self.assertGreaterEqual(float(ej_sc[:, 0].min()), 0.027)
         self.assertLessEqual(float(ej_sc[:, 0].max()), 0.063)
 
-        # Verify ChuteNozzle prim is respected via XformCache when present (post-merge Yarbo robot)
+        # Verify ChuteNozzle prim is respected via ComputeLocalToWorldTransform (zero XformCommonAPI warnings!)
         nozzle_path = "/World/Robot/CleaningAttachment/DischargeChute/ChuteNozzle"
-        with Usd.EditContext(stage, stage.GetSessionLayer()):
-            nz = UsdGeom.Xform.Define(stage, nozzle_path)
-            UsdGeom.XformCommonAPI(nz).SetTranslate(Gf.Vec3d(0.14, 0.0, 0.56))
+        nz_prim = stage.GetPrimAtPath(nozzle_path)
+        if not nz_prim.IsValid():
+            with Usd.EditContext(stage, stage.GetSessionLayer()):
+                nz = UsdGeom.Xform.Define(stage, nozzle_path)
+                nz.AddTranslateOp().Set(Gf.Vec3d(0.14, 0.0, 0.56))
+                nz.AddRotateYOp().Set(12.0)
         nz_world = ctrl._compute_chute_nozzle_world_xyz(stage)
         self.assertGreater(nz_world[2], 0.90)
         ctrl.step(0.08, stage=stage)
@@ -1347,6 +1357,164 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+    def test_stage5_zero_e1_snow_slivers_and_zero_chute_nozzle_xform_warning(self) -> None:
+        import os
+        import tempfile
+        from planner.coverage_planner import CoveragePlanner, load_robot_config, load_site_config
+
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=ROOT)
+
+        # 1. Verify ZERO C++ USD stderr warnings from ChuteNozzle incompatible xform ops during stepping
+        ctrl.teleport_to_pose(stage, -16.0, -4.0, 0.0)
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True, "chute_angle_deg": 62.0})
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.15, "wz": 0.0})
+        sys.stderr.flush()
+        saved_fd2 = os.dup(2)
+        with tempfile.TemporaryFile() as tmp_err:
+            os.dup2(tmp_err.fileno(), 2)
+            try:
+                for _ in range(6):
+                    nz_xyz = ctrl._compute_chute_nozzle_world_xyz(stage)
+                    self.assertGreater(nz_xyz[2], 0.80)
+                    ctrl.step(0.08, stage=stage)
+                sys.stderr.flush()
+            finally:
+                os.dup2(saved_fd2, 2)
+                os.close(saved_fd2)
+            tmp_err.seek(0)
+            captured_c_stderr = tmp_err.read().decode("utf-8", errors="replace")
+        self.assertNotIn("incompatible xformable", captured_c_stderr)
+        self.assertNotIn("ChuteNozzle", captured_c_stderr)
+
+        # 2. Reset snow & run full 15-stripe 0.74 m E1 boustrophedon snake -> ZERO uncarved grid vertices inside E1!
+        ctrl.handle_command({"cmd": "reset_snow_blanket"})
+        site_cfg = load_site_config("street_plaza")
+        robot_cfg = load_robot_config()
+        planner = CoveragePlanner(site_cfg, robot_cfg, enabled_zone_ids=["E1"])
+        planner.plan()
+        stripes = planner.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
+        self.assertEqual(len(stripes), 15)
+
+        for seg in stripes:
+            sx, sy = float(seg["start_x"]), float(seg["start_y"])
+            ex, ey = float(seg["end_x"]), float(seg["end_y"])
+            heading = float(seg["heading_deg"])
+            chute = float(seg["chute_angle_deg"])
+            ctrl.teleport_to_pose(stage, sx, sy, heading)
+            ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True, "chute_angle_deg": chute})
+            ctrl.handle_command({"cmd": "drive_to_pose", "x": ex, "y": ey, "yaw_deg": None, "max_speed_mps": 1.85})
+            for _ in range(120):
+                ctrl.step(0.08, stage=stage)
+                if ctrl._drive_status == "reached":
+                    break
+
+        xs = ctrl._snow_x_min + np.arange(ctrl._snow_nx) * ctrl._snow_step_m
+        ys = ctrl._snow_y_min + np.arange(ctrl._snow_ny) * ctrl._snow_step_m
+        X, Y = np.meshgrid(xs, ys)
+        e1_mask = (X >= -18.0) & (X <= -7.5) & (Y >= -8.0) & (Y <= 3.0)
+        uncarved = int(np.sum(e1_mask & (ctrl._snow_H > 0.005)))
+        self.assertEqual(uncarved, 0, f"Found {uncarved} uncarved snow sliver vertices inside E1!")
+
+    def test_stage5_crowd_five_pedestrians_flat_pavement_and_deep_snow_heightfield(self) -> None:
+        import tempfile
+        from build_street_plaza import build_street_plaza_stage
+        from humanoid_actor import CROWD_ACTOR_IDS
+
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+
+        # 1. Build fresh street_plaza.usda in temp dir -> verify Pedestrian01..Pedestrian05 authored flat at z=0.0
+        with tempfile.TemporaryDirectory() as td:
+            out_usda = Path(td) / "street_plaza_stage5.usda"
+            build_street_plaza_stage(out_path=out_usda)
+            stage_built = Usd.Stage.Open(str(out_usda))
+            for aid in CROWD_ACTOR_IDS:
+                prim = stage_built.GetPrimAtPath(f"/World/Actors/{aid}")
+                self.assertTrue(prim.IsValid(), f"Missing crowd actor prim {aid}")
+                tr, *_ = UsdGeom.XformCommonAPI(prim).GetXformVectors(0)
+                self.assertAlmostEqual(float(tr[2]), 0.0, places=3, msg=f"{aid} must stand flat at z=0.0")
+                # Never inside north building/stairs (y >= 12.6) or dock (x < -15.2, y < -8.8)
+                self.assertLess(float(tr[1]), 12.6)
+
+            # 2. Test TCP :8227 commands spawn_crowd / clear_crowd / spawn_deep_snow / clear_deep_snow
+            ctrl = LiveCleanerController(stage=stage_built, root=ROOT)
+            tcp_info = ctrl.start_tcp_server(host="127.0.0.1", port=0, attach_kit_stream=False)
+            port = int(tcp_info["port"])
+            try:
+                r_crowd = send_tcp_command(
+                    {"cmd": "spawn_crowd", "count": 5, "zone_id": "E1", "speed_mps": 0.9, "hold_s": 2.0, "loop": True},
+                    port=port,
+                )
+                self.assertTrue(r_crowd["ok"])
+                self.assertEqual(r_crowd["crowd_count"], 5)
+                self.assertEqual(len(r_crowd["pedestrians"]), 5)
+
+                # Step crowd 30 frames -> all 5 pedestrians stay strictly on flat pavement z=0.0 and inside valid bounds
+                for _ in range(30):
+                    ctrl.step(0.12, stage=stage_built)
+                st_c = send_tcp_command({"cmd": "get_state"}, port=port)
+                self.assertEqual(st_c["crowd_count"], 5)
+                self.assertEqual(len(st_c["pedestrians"]), 5)
+                for aid in CROWD_ACTOR_IDS:
+                    prim = stage_built.GetPrimAtPath(f"/World/Actors/{aid}")
+                    tr, *_ = UsdGeom.XformCommonAPI(prim).GetXformVectors(0)
+                    self.assertAlmostEqual(float(tr[2]), 0.0, places=3)
+                    self.assertGreaterEqual(float(tr[0]), -18.5)
+                    self.assertLessEqual(float(tr[0]), 18.5)
+                    self.assertGreaterEqual(float(tr[1]), -11.0)
+                    self.assertLessEqual(float(tr[1]), 12.4)
+
+                # 3. Pedestrian < 1.4 m triggers immediate stop + hardware interlock disables auger AND EjectaParticles!
+                p0 = st_c["pedestrians"][0]
+                px0, py0 = float(p0["x"]), float(p0["y"])
+                ctrl.teleport_to_pose(stage_built, px0 - 1.15, py0, 0.0)
+                ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True, "chute_angle_deg": 60.0})
+                ctrl.handle_command({"cmd": "drive_to_pose", "x": px0 + 2.0, "y": py0, "yaw_deg": None, "max_speed_mps": 1.15})
+                ctrl.step(0.08, stage=stage_built)
+                ctrl.step(0.08, stage=stage_built)
+                ej_img = UsdGeom.Imageable(stage_built.GetPrimAtPath("/World/SnowField/EjectaParticles"))
+                self.assertAlmostEqual(ctrl.vx, 0.0, places=3, msg="Robot must stop immediately at < 1.4 m from pedestrian")
+                self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible, "Interlock must disable EjectaParticles")
+
+                r_clr_c = send_tcp_command({"cmd": "clear_crowd"}, port=port)
+                self.assertTrue(r_clr_c["ok"])
+                self.assertEqual(r_clr_c["crowd_count"], 0)
+                self.assertEqual(r_clr_c["pedestrians"], [])
+
+                # 4. spawn_deep_snow directly raises 161x113 heightfield (0.50 m drift & 0.95 m wall)
+                H0_copy = ctrl._snow_H0.copy()
+                r_drift = send_tcp_command(
+                    {"cmd": "spawn_deep_snow", "kind": "drift", "x": -12.5, "y": -4.5, "depth_m": 0.50, "radius_m": 1.25},
+                    port=port,
+                )
+                self.assertTrue(r_drift["ok"])
+                self.assertAlmostEqual(float(r_drift["depth_m"]), 0.50, places=2)
+                ix_d = int(round((-12.5 - ctrl._snow_x_min) / ctrl._snow_step_m))
+                iy_d = int(round((-4.5 - ctrl._snow_y_min) / ctrl._snow_step_m))
+                self.assertGreaterEqual(float(ctrl._snow_H[iy_d, ix_d]), 0.48)
+
+                r_wall = send_tcp_command(
+                    {"cmd": "spawn_deep_snow", "kind": "wall", "x": -10.0, "y": -1.5, "depth_m": 0.95, "radius_m": 1.40},
+                    port=port,
+                )
+                self.assertTrue(r_wall["ok"])
+                self.assertAlmostEqual(float(r_wall["depth_m"]), 0.95, places=2)
+                ix_w = int(round((-10.0 - ctrl._snow_x_min) / ctrl._snow_step_m))
+                iy_w = int(round((-1.5 - ctrl._snow_y_min) / ctrl._snow_step_m))
+                self.assertGreaterEqual(float(ctrl._snow_H[iy_w, ix_w]), 0.90)
+
+                st_ds = send_tcp_command({"cmd": "get_state"}, port=port)
+                self.assertEqual(len(st_ds["deep_snow_hazards"]), 2)
+
+                # clear_deep_snow restores heightfield cleanly
+                r_clr_ds = send_tcp_command({"cmd": "clear_deep_snow"}, port=port)
+                self.assertTrue(r_clr_ds["ok"])
+                self.assertEqual(r_clr_ds["remaining"], 0)
+                self.assertTrue(np.allclose(ctrl._snow_H, H0_copy, atol=1e-5))
+            finally:
+                ctrl.stop_tcp_server()
 
 
 if __name__ == "__main__":

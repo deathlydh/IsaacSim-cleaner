@@ -559,6 +559,97 @@ class TestRealAndSimAdapters(unittest.TestCase):
             tcp_server.shutdown()
             tcp_server.server_close()
 
+    def test_stage5_telemetry_fields_nav_engine_crowd_and_deep_snow(self) -> None:
+        class _FakeNav2Bridge:
+            def __init__(self, connected: bool) -> None:
+                self._connected = connected
+                self.calls = 0
+
+            def is_connected(self) -> bool:
+                return self._connected
+
+            def compute_cmd_vel(self, pose, goal, lidar_points, fallback_fn=None):
+                self.calls += 1
+                return {"vx": 0.42, "wz": 0.05, "source": "ros2_nav2"}
+
+        ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        tel0 = ad.get_telemetry()
+        self.assertEqual(tel0.auger_load_pct, 0.0)
+        self.assertEqual(tel0.deep_snow_mode, "normal")
+        self.assertEqual(tel0.crowd_count, 0)
+        self.assertFalse(tel0.chute_safety_override)
+        self.assertEqual(tel0.nav_engine, "python_a_star")
+        self.assertFalse(tel0.nav2_wsl_connected)
+        self.assertEqual(tel0.pedestrians, [])
+        self.assertEqual(tel0.deep_snow_hazards, [])
+
+        # Nav engine switch: connected bridge consulted, disconnected falls back cleanly
+        bridge_ok = _FakeNav2Bridge(connected=True)
+        r_eng = ad.set_nav_engine("ros2_nav2", nav2_bridge=bridge_ok)
+        self.assertTrue(r_eng["ok"])
+        self.assertEqual(r_eng["nav_engine"], "ros2_nav2")
+        self.assertTrue(r_eng["nav2_wsl_connected"])
+        self.assertFalse(r_eng["fallback_active"])
+        nav1 = ad.navigate_to(-15.0, -10.8, 0.0, cleaning_mode=CleaningMode.IDLE)
+        self.assertEqual(nav1.status, "reached")
+        self.assertGreaterEqual(bridge_ok.calls, 1)
+
+        bridge_off = _FakeNav2Bridge(connected=False)
+        r_fb = ad.set_nav_engine("ros2_nav2", nav2_bridge=bridge_off)
+        self.assertFalse(r_fb["nav2_wsl_connected"])
+        self.assertTrue(r_fb["fallback_active"])
+        nav2 = ad.navigate_to(-14.0, -10.8, 0.0, cleaning_mode=CleaningMode.IDLE)
+        self.assertEqual(nav2.status, "reached")
+        self.assertEqual(bridge_off.calls, 0)
+
+        # Crowd spawn & clear
+        rc = ad.spawn_crowd(count=4, zone_id="E1", speed_mps=0.9)
+        self.assertTrue(rc["ok"])
+        self.assertEqual(rc["crowd_count"], 4)
+        tel_c = ad.get_telemetry()
+        self.assertEqual(tel_c.crowd_count, 4)
+        self.assertEqual(len(tel_c.pedestrians), 4)
+        for p in tel_c.pedestrians:
+            self.assertIn("id", p)
+            self.assertIn("distance_m", p)
+            self.assertTrue(p["active"])
+        r_cc = ad.clear_crowd()
+        self.assertEqual(r_cc["crowd_count"], 0)
+        self.assertEqual(ad.get_telemetry().crowd_count, 0)
+
+        # Deep snow drift (Bite & Retract with >85% unload relief) & wall (refused)
+        rd = ad.spawn_deep_snow(kind="drift", x=-12.5, y=-4.5, depth_m=0.50, hazard_id="d_test")
+        rw = ad.spawn_deep_snow(kind="wall", x=-10.0, y=-1.5, depth_m=0.95, hazard_id="w_test")
+        self.assertTrue(rd["ok"] and rw["ok"])
+        self.assertEqual(len(ad.get_telemetry().deep_snow_hazards), 2)
+
+        bite_wall = ad.execute_bite_and_retract("w_test")
+        self.assertFalse(bite_wall["ok"])
+        self.assertTrue(bite_wall.get("wall_refused"))
+
+        bite_drift = ad.execute_bite_and_retract("d_test")
+        self.assertTrue(bite_drift["ok"])
+        self.assertGreaterEqual(bite_drift["bites"], 1)
+        self.assertGreaterEqual(bite_drift["unload_reliefs"], 1)
+        self.assertGreater(bite_drift["peak_auger_load_pct"], 85.0)
+
+        r_clr_ds = ad.clear_deep_snow()
+        self.assertEqual(r_clr_ds["remaining"], 0)
+        self.assertEqual(ad.get_telemetry().deep_snow_hazards, [])
+
+        # SimCleanerAdapter offline contract helpers & LOCKED_KIT_COMMANDS check
+        from adapters.sim_cleaner import LOCKED_KIT_COMMANDS
+
+        sim_off = SimCleanerAdapter(site_id="street_plaza")
+        for cmd in ("spawn_crowd", "clear_crowd", "spawn_deep_snow", "clear_deep_snow"):
+            self.assertIn(cmd, LOCKED_KIT_COMMANDS)
+        r_se = sim_off.set_nav_engine("ros2_nav2", nav2_bridge=bridge_off)
+        self.assertTrue(r_se["ok"] and r_se["fallback_active"])
+        self.assertEqual(sim_off.spawn_crowd(count=3, zone_id="E1")["crowd_count"], 3)
+        self.assertEqual(sim_off.clear_crowd()["crowd_count"], 0)
+        self.assertTrue(sim_off.spawn_deep_snow(kind="wall", depth_m=0.95)["ok"])
+        self.assertEqual(sim_off.clear_deep_snow()["remaining"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ DEFAULT_CELL_SIZES_M: dict[str, float] = {
 }
 
 DEFAULT_LANE_SPACING_M: dict[str, float] = {
-    "snow_plow_auger": 0.80,  # 0.92 m clearing width -> ~13% overlap (zero uncleaned strips)
+    "snow_plow_auger": 0.74,  # 0.92 m clearing width (1.12 m carve) -> generous overlap, zero snow slivers
     "indoor_vacuum": 0.65,    # 0.76 m clearing width -> ~14.5% overlap
 }
 
@@ -435,20 +435,32 @@ class CoveragePlanner:
             zone_id = str(zone["id"])
             zone_rect = (x0, y0, x1, y1)
 
-            gx_start = math.floor((x0 - origin_x) / dx)
-            gx_end = math.ceil((x1 - origin_x) / dx)
-            gy_start = math.floor((y0 - origin_y) / dy)
-            gy_end = math.ceil((y1 - origin_y) / dy)
+            x_span = max(0.0, x1 - x0)
+            y_span = max(0.0, y1 - y0)
+            n_cols = max(1, int(math.ceil(x_span / dx - 1e-6)))
+            n_rows = max(1, int(math.ceil(y_span / dy - 1e-6)))
+            x_margin = max(0.0, 0.5 * (x_span - (n_cols - 1) * dx))
+            y_margin = max(0.0, 0.5 * (y_span - (n_rows - 1) * dy))
+            if n_cols > 1 and x_margin < 0.08:
+                n_cols = max(1, int(math.floor(x_span / dx + 1e-6)))
+                x_margin = max(0.0, 0.5 * (x_span - (n_cols - 1) * dx))
+            if n_rows > 1 and y_margin < 0.08:
+                n_rows = max(1, int(math.floor(y_span / dy + 1e-6)))
+                y_margin = max(0.0, 0.5 * (y_span - (n_rows - 1) * dy))
 
             valid_coords: list[tuple[int, int, float, float]] = []
-            for gy in range(gy_start, gy_end + 1):
-                cy = origin_y + (gy + 0.5) * dy
+            gy_base = math.floor((y0 + y_margin - origin_y) / dy + 0.5)
+            gx_base = math.floor((x0 + x_margin - origin_x) / dx + 0.5)
+            for r_idx in range(n_rows):
+                cy = (0.5 * (y0 + y1)) if n_rows == 1 else (y0 + y_margin + r_idx * dy)
                 if cy < y0 - 1e-6 or cy > y1 + 1e-6:
                     continue
-                for gx in range(gx_start, gx_end + 1):
-                    cx = origin_x + (gx + 0.5) * dx
+                gy = gy_base + r_idx
+                for c_idx in range(n_cols):
+                    cx = (0.5 * (x0 + x1)) if n_cols == 1 else (x0 + x_margin + c_idx * dx)
                     if cx < x0 - 1e-6 or cx > x1 + 1e-6:
                         continue
+                    gx = gx_base + c_idx
                     if (gx, gy) in used_grid:
                         continue
                     if self._collides_static_obstacle(cx, cy):
@@ -506,7 +518,7 @@ class CoveragePlanner:
         *,
         reorder_cells: bool = False,
     ) -> list[dict[str, Any]]:
-        """Build full dense boustrophedon stripes (0.80 m snow / 0.65 m vacuum) with obstacle splitting.
+        """Build full dense boustrophedon stripes (0.74 m snow / 0.65 m vacuum) with obstacle splitting.
 
         Every free contiguous run of each lane row becomes one continuous straight stripe from
         zone edge to zone edge (automatically split wherever a static obstacle intersects a row).

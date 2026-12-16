@@ -1,4 +1,4 @@
-"""7 1-Click Demo Scenarios for CleanBot S1 (Contract 3 exact IDs & winter-first priority)."""
+"""9 1-Click Demo Scenarios for CleanBot S1 (Contract 3 + Stage 5 crowd & deep-snow scenarios)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -39,7 +39,7 @@ DEMO_SCENARIOS: tuple[DemoScenarioSpec, ...] = (
         scenario_id="winter_snow_clear",
         title_ru="Штатная снегоуборка (Отвал + Шнек)",
         description_ru=(
-            "100% плотная змейка входной группы E1 (шаг полосы 0.80 м, ~14 полос) с динамическим углом "
+            "100% плотная змейка входной группы E1 (шаг полосы 0.74 м, ~15 полос) с динамическим углом "
             "желоба выброса на неубранную сторону/обочину, расчисткой снега до брусчатки и возвратом на базу."
         ),
         site_id="street_plaza",
@@ -146,6 +146,56 @@ DEMO_SCENARIOS: tuple[DemoScenarioSpec, ...] = (
         recommended_zones=("E1",),
         faults={"night_lighting": {"trigger_step": 0}, "estop": {"trigger_step": 2, "auto_recover_demo": True}},
         fast_cell_budget=8,
+    ),
+    DemoScenarioSpec(
+        scenario_id="crowd_campus_break",
+        title_ru="Толпа студентов на перемене (4–5 чел.)",
+        description_ru=(
+            "В зоне E1 появляется 4–5 пешеходов: при 2.5–4.0 м робот замедляется до 0.45 м/с и автоматически "
+            "отворачивает жёлоб выброса от людей, при <1.4 м останавливается с отключением шнека и частиц, "
+            "при блокировке >6 с откладывает зону (zone_deferred), убирает свободную S1 и возвращается в E1."
+        ),
+        site_id="street_plaza",
+        attachment_type="snow_plow_auger",
+        cleaning_mode="snow_blower",
+        lighting="day",
+        category="safety",
+        recommended_zones=("E1", "S1"),
+        faults={
+            "crowd_campus_break": {
+                "trigger_step": 1,
+                "count": 4,
+                "zone_id": "E1",
+                "speed_mps": 0.9,
+                "hold_s": 2.0,
+                "loop": True,
+            }
+        },
+        fast_cell_budget=14,
+    ),
+    DemoScenarioSpec(
+        scenario_id="deep_snow_drift",
+        title_ru="Глубокий сугроб (0.5 м) и снежный завал (> 0.85 м)",
+        description_ru=(
+            "Трёхуровневый алгоритм уборки глубокого снега: сугроб 0.50 м проходится в режиме "
+            "«Надкусывание и откат» (0.25 м/с, turbo, +0.45/-0.35 м, разгрузка шнека при >85%); "
+            "стена снега 0.95 м НЕ таранится — строится A* объезд, убирается доступный снег вокруг, "
+            "фиксируется фотоинцидент."
+        ),
+        site_id="street_plaza",
+        attachment_type="snow_plow_auger",
+        cleaning_mode="snow_blower",
+        lighting="day",
+        category="winter",
+        recommended_zones=("E1",),
+        faults={
+            "deep_snow_drift": {
+                "trigger_step": 1,
+                "drift_depth_m": 0.50,
+                "wall_depth_m": 0.95,
+            }
+        },
+        fast_cell_budget=14,
     ),
 )
 

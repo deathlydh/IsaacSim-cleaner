@@ -26,9 +26,37 @@ from usd_env import import_pxr
 from usd_helpers import uv_box_mesh
 
 DEFAULT_PEDESTRIAN_PRIM_PATH = "/World/Actors/Pedestrian01"
+CROWD_ACTOR_IDS: tuple[str, ...] = (
+    "Pedestrian01",
+    "Pedestrian02",
+    "Pedestrian03",
+    "Pedestrian04",
+    "Pedestrian05",
+)
+MAX_CROWD_SIZE: int = len(CROWD_ACTOR_IDS)
 PEDESTRIAN_HEIGHT_M = 1.75
 LIDAR_COLLIDER_Z_MIN = 0.16
 LIDAR_COLLIDER_Z_MAX = 1.72
+
+# Strictly flat-pavement (z = 0.0) parked sidewalk poses for street_plaza (zero overlap with
+# P1 roadway, EntranceLanding/EntranceStep, bench_s3, curbs, or DUMP_NORTH snow banks).
+STREET_PLAZA_CROWD_PARK_POSES: dict[str, tuple[tuple[float, float, float], float]] = {
+    "Pedestrian01": ((-7.2, 12.2, 0.0), -90.0),
+    "Pedestrian02": ((-8.2, 12.2, 0.0), -90.0),
+    "Pedestrian03": ((2.25, 12.05, 0.0), -90.0),
+    "Pedestrian04": ((-18.1, 11.9, 0.0), -90.0),
+    "Pedestrian05": ((18.1, 11.9, 0.0), -90.0),
+}
+
+# Verified flat-cobblestone (z = 0.0) crowd loops inside street_plaza zone E1
+# (x in [-18.0, -7.5], y in [-8.0, 3.0], zero static obstacles, far from curbs & stairs).
+_STREET_PLAZA_E1_CROWD_ROUTES: tuple[list[list[float]], ...] = (
+    [[-14.2, -5.8], [-10.2, -5.8], [-10.2, -4.2], [-14.2, -4.2]],
+    [[-11.4, -4.4], [-15.2, -4.4], [-15.2, -2.4], [-11.4, -2.4]],
+    [[-13.0, -2.1], [-9.2, -2.1], [-9.2, -0.4], [-13.0, -0.4]],
+    [[-15.4, -0.8], [-10.4, -0.8], [-10.4, 1.1], [-15.4, 1.1]],
+    [[-9.6, 1.6], [-14.8, 1.6], [-14.8, -0.1], [-9.6, -0.1]],
+)
 
 NVIDIA_ISAAC_PEOPLE_ROOT = (
     "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.1/Isaac/People"
@@ -201,6 +229,139 @@ def _author_skel_animation(stage: Any, anim_path: str, joints: list[str], clip: 
     return anim
 
 
+def _point_clear_of_obstacles(
+    x: float,
+    y: float,
+    site_cfg: dict[str, Any],
+    *,
+    margin_m: float = 0.85,
+) -> bool:
+    bounds = site_cfg.get("bounds_m", {})
+    x_min = float(bounds.get("x_min", -20.0)) + 1.0
+    x_max = float(bounds.get("x_max", 20.0)) - 1.0
+    y_min = float(bounds.get("y_min", -14.0)) + 1.0
+    y_max = float(bounds.get("y_max", 14.0)) - 1.0
+    if site_cfg.get("site_id") == "street_plaza":
+        # Stay strictly south of north snow dumps, EntranceLanding & EntranceStep (y >= 12.0)
+        y_max = min(y_max, 11.2)
+    if not (x_min <= x <= x_max and y_min <= y <= y_max):
+        return False
+    dock = site_cfg.get("dock_station", {})
+    if "x" in dock and "y" in dock:
+        if math.hypot(x - float(dock["x"]), y - float(dock["y"])) < 3.1:
+            return False
+    for obs in site_cfg.get("static_obstacles", []):
+        ox, oy = float(obs["x"]), float(obs["y"])
+        hw = float(obs.get("w", 0.6)) * 0.5 + margin_m
+        hh = float(obs.get("h", 0.6)) * 0.5 + margin_m
+        if abs(x - ox) < hw and abs(y - oy) < hh:
+            return False
+    return True
+
+
+def build_crowd_patrol_routes(
+    site_cfg: dict[str, Any],
+    *,
+    count: int = 4,
+    zone_id: str | None = "E1",
+    speed_mps: float = 0.9,
+    hold_s: float = 2.0,
+    loop: bool = True,
+) -> list[dict[str, Any]]:
+    """Build 1..5 deterministic flat-pavement (z=0.0) pedestrian patrol routes for ``spawn_crowd``."""
+    n = max(1, min(MAX_CROWD_SIZE, int(count)))
+    eff_speed = max(0.3, min(2.0, float(speed_mps)))
+    eff_hold = max(0.0, float(hold_s))
+    site_id = str(site_cfg.get("site_id", "street_plaza"))
+
+    # Curated verified routes for street_plaza E1 (guaranteed flat cobblestone z=0.0, zero clipping)
+    if site_id == "street_plaza" and (zone_id is None or str(zone_id) == "E1"):
+        specs: list[dict[str, Any]] = []
+        for idx in range(n):
+            actor_id = CROWD_ACTOR_IDS[idx]
+            wps = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in _STREET_PLAZA_E1_CROWD_ROUTES[idx]]
+            specs.append({
+                "id": actor_id,
+                "prim_path": f"/World/Actors/{actor_id}",
+                "zone_id": "E1",
+                "waypoints": wps,
+                "speed_mps": round(eff_speed * (0.92 + 0.04 * idx), 3),
+                "hold_s": eff_hold,
+                "loop": bool(loop),
+                "t_offset_s": round(idx * 1.15, 2),
+            })
+        return specs
+
+    # General obstacle-checked flat-pavement route generator for any zone on street_plaza or campus_hall
+    zones = list(site_cfg.get("zones", []))
+    target_zone = None
+    if zone_id is not None:
+        for z in zones:
+            if str(z.get("id")) == str(zone_id):
+                target_zone = z
+                break
+    if target_zone is None and zones:
+        target_zone = zones[0]
+
+    if target_zone is not None and len(target_zone.get("rect_m", [])) == 4:
+        x0, y0, x1, y1 = [float(v) for v in target_zone["rect_m"]]
+        eff_zone = str(target_zone["id"])
+    else:
+        b = site_cfg.get("bounds_m", {})
+        x0, x1 = float(b.get("x_min", -12.0)) + 2.5, float(b.get("x_max", 12.0)) - 2.5
+        y0, y1 = float(b.get("y_min", -8.0)) + 2.5, float(b.get("y_max", 8.0)) - 2.5
+        eff_zone = zone_id or "plaza"
+
+    if site_id == "street_plaza":
+        y1 = min(y1, 10.8)
+
+    pad_x = min(1.2, max(0.4, (x1 - x0) * 0.14))
+    pad_y = min(1.0, max(0.4, (y1 - y0) * 0.12))
+    rx0, rx1 = x0 + pad_x, x1 - pad_x
+    ry0, ry1 = y0 + pad_y, y1 - pad_y
+    if rx1 <= rx0 + 1.0:
+        rx0, rx1 = x0 + 0.4, x1 - 0.4
+    if ry1 <= ry0 + 1.0:
+        ry0, ry1 = y0 + 0.4, y1 - 0.4
+
+    specs = []
+    for idx in range(n):
+        actor_id = CROWD_ACTOR_IDS[idx]
+        frac_a = (idx + 0.5) / float(n + 0.5)
+        frac_b = min(0.95, frac_a + 0.16)
+        ya = ry0 + (ry1 - ry0) * frac_a
+        yb = ry0 + (ry1 - ry0) * frac_b
+        xa = rx0 + (rx1 - rx0) * (0.12 if idx % 2 == 0 else 0.88)
+        xb = rx0 + (rx1 - rx0) * (0.86 if idx % 2 == 0 else 0.14)
+
+        raw_pts = [(xa, ya), (xb, ya), (xb, yb), (xa, yb)]
+        safe_pts: list[list[float]] = []
+        for px, py in raw_pts:
+            cx, cy = px, py
+            if not _point_clear_of_obstacles(cx, cy, site_cfg):
+                for dy_try in (0.0, 0.9, -0.9, 1.8, -1.8):
+                    for dx_try in (0.0, 0.9, -0.9, 1.8, -1.8):
+                        if _point_clear_of_obstacles(px + dx_try, py + dy_try, site_cfg):
+                            cx, cy = px + dx_try, py + dy_try
+                            break
+                    else:
+                        continue
+                    break
+            safe_pts.append([round(cx, 3), round(cy, 3)])
+
+        specs.append({
+            "id": actor_id,
+            "prim_path": f"/World/Actors/{actor_id}",
+            "zone_id": eff_zone,
+            "waypoints": safe_pts,
+            "speed_mps": round(eff_speed * (0.92 + 0.04 * idx), 3),
+            "hold_s": eff_hold,
+            "loop": bool(loop),
+            "t_offset_s": round(idx * 1.15, 2),
+        })
+    return specs
+
+
 def add_pedestrian_actor(
     stage: Any,
     prim_path: str = DEFAULT_PEDESTRIAN_PRIM_PATH,
@@ -210,17 +371,22 @@ def add_pedestrian_actor(
     active: bool = False,
     animation: str = "idle",
     waypoints: Sequence[Sequence[float]] | None = None,
+    shared_anims_scope: str | None = None,
+    visible: bool = True,
+    collision_enabled: bool = True,
 ) -> Any:
     """Author the 101-joint NVIDIA Isaac Sim 6.1 pedestrian into `stage` at `prim_path`."""
-    Gf, Sdf, _Usd, UsdGeom, _UsdLux, _UsdPhysics, _UsdShade, UsdSkel, _UsdUtils, _Vt = import_pxr()
+    Gf, Sdf, _Usd, UsdGeom, _UsdLux, UsdPhysics, _UsdShade, UsdSkel, _UsdUtils, _Vt = import_pxr()
 
     if animation not in VALID_ANIMATIONS:
         raise ValueError(f"Unsupported animation {animation!r}; expected {VALID_ANIMATIONS}")
 
     root = UsdGeom.Xform.Define(stage, prim_path)
     xf = UsdGeom.XformCommonAPI(root)
-    xf.SetTranslate(Gf.Vec3d(*[float(v) for v in position]))
+    xf.SetTranslate(Gf.Vec3d(float(position[0]), float(position[1]), 0.0))
     xf.SetRotate(Gf.Vec3f(0.0, 0.0, float(yaw_deg)))
+    if not visible:
+        UsdGeom.Imageable(root).MakeInvisible()
 
     # 1. Official NVIDIA 101-joint character reference
     char_xf = UsdGeom.Xform.Define(stage, f"{prim_path}/{CHARACTER_SUBPATH}")
@@ -229,14 +395,23 @@ def add_pedestrian_actor(
     c_api.SetTranslate(Gf.Vec3d(0.0, 0.0, 0.0))
     c_api.SetRotate(Gf.Vec3f(0.0, 0.0, CHARACTER_FORWARD_YAW_OFFSET_DEG))
 
-    # 2. Retargeted 101-joint Idle & Walk SkelAnimation clips
-    anims_scope = f"{prim_path}/Animations"
-    stage.DefinePrim(anims_scope, "Scope")
-    anim_data = load_retargeted_anims()
-    idle_path = f"{anims_scope}/Idle"
-    walk_path = f"{anims_scope}/Walk"
-    _author_skel_animation(stage, idle_path, anim_data["joints"], anim_data["idle"], IDLE_ANIM_USD_URL)
-    _author_skel_animation(stage, walk_path, anim_data["joints"], anim_data["walk"], WALK_ANIM_USD_URL)
+    # 2. Retargeted 101-joint Idle & Walk SkelAnimation clips (optionally shared across crowd actors)
+    use_shared = False
+    if shared_anims_scope:
+        s_idle = f"{shared_anims_scope}/Idle"
+        s_walk = f"{shared_anims_scope}/Walk"
+        if stage.GetPrimAtPath(s_idle).IsValid() and stage.GetPrimAtPath(s_walk).IsValid():
+            idle_path = s_idle
+            walk_path = s_walk
+            use_shared = True
+    if not use_shared:
+        anims_scope = f"{prim_path}/Animations"
+        stage.DefinePrim(anims_scope, "Scope")
+        anim_data = load_retargeted_anims()
+        idle_path = f"{anims_scope}/Idle"
+        walk_path = f"{anims_scope}/Walk"
+        _author_skel_animation(stage, idle_path, anim_data["joints"], anim_data["idle"], IDLE_ANIM_USD_URL)
+        _author_skel_animation(stage, walk_path, anim_data["joints"], anim_data["walk"], WALK_ANIM_USD_URL)
 
     # 3. Clean USD `animation` variant set (`idle` / `walk`) binding `skel:animationSource`
     prim = root.GetPrim()
@@ -258,6 +433,8 @@ def add_pedestrian_actor(
     col_z = 0.5 * (LIDAR_COLLIDER_Z_MIN + LIDAR_COLLIDER_Z_MAX)
     collider = uv_box_mesh(stage, f"{prim_path}/LidarCollider", (0.0, 0.0, col_z), (0.40, 0.48, col_h), None, solid=True)
     UsdGeom.Imageable(collider).MakeInvisible()
+    col_api = UsdPhysics.CollisionAPI.Apply(collider.GetPrim())
+    col_api.CreateCollisionEnabledAttr().Set(bool(collision_enabled))
 
     # 5. Metadata attributes
     prim.CreateAttribute("cleaner:actorType", Sdf.ValueTypeNames.String, custom=True).Set("humanoid_pedestrian")
@@ -269,6 +446,27 @@ def add_pedestrian_actor(
     if waypoints is not None:
         prim.CreateAttribute("cleaner:waypointsJson", Sdf.ValueTypeNames.String, custom=True).Set(json.dumps(list(waypoints)))
     return prim
+
+
+def set_pedestrian_visibility_and_collision(
+    stage: Any,
+    prim_path: str,
+    *,
+    visible: bool,
+    collision_enabled: bool,
+) -> None:
+    """Toggle pedestrian visibility and LidarCollider PhysicsCollisionAPI on current edit target."""
+    _Gf, _Sdf, _Usd, UsdGeom, _UsdLux, UsdPhysics, *_ = import_pxr()
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim or not prim.IsValid():
+        return
+    if visible:
+        UsdGeom.Imageable(prim).MakeVisible()
+    else:
+        UsdGeom.Imageable(prim).MakeInvisible()
+    col = stage.GetPrimAtPath(f"{prim_path}/LidarCollider")
+    if col and col.IsValid():
+        UsdPhysics.CollisionAPI.Apply(col).CreateCollisionEnabledAttr().Set(bool(collision_enabled))
 
 
 def set_pedestrian_animation(stage: Any, mode: str, prim_path: str = DEFAULT_PEDESTRIAN_PRIM_PATH) -> None:
