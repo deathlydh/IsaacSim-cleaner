@@ -3,13 +3,14 @@
   "display_name": "CleanBot S1 Modular (Snow & Campus)",
   "category": "modular_autonomous_snow_and_campus_robot",
   "concept_sketch": "docs/concept_sketch.jpg",
+  "concept_render_yarbo": "docs/concept_render_yarbo.jpg",
   "concept_render_primary_v1": "docs/concept_render_proto.jpg",
   "concept_render_target_v2": "docs/concept_render.jpg",
   "visual_design_notes": {
     "scale_note": "ВАЖНО: на рендерах робот выглядит слишком маленьким. В 3D-модели и симуляции строим ПОЛНОРАЗМЕРНЫЙ кампусный робот (~1.42 м длина, 0.92 м ширина ковша, ~0.92-1.08 м высота, колёса d=38 см), чтобы уверенно чистить тротуары и сугробы!",
-    "drive_base": "Полевой прототип V1 (docs/concept_render_proto.jpg): 4WD база на раме из конструкционного алюминиевого профиля 40x40, видимый жёлто-красный аппаратный грибок E-STOP на борту, силовые батареи, внедорожные колёса d=38 см с зимними цепями, наклейка 'БАЗА (ПРИВОД)', передняя силовая сцепка. Стремимся к чистым кожухам V2 (docs/concept_render.jpg).",
-    "perception_deck": "Верхний красный защитный бокс поверх алюминиевой рамы ('АНАЛИЗАТОР / SENSORS', 'НЕ ТРОГАТЬ!'), скошенные фаски, камеры, 360 LiDAR, RTK-антенна, вычислитель сверху и RGB LED-индикатор.",
-    "snow_plow_auger": "Насыщенный фиолетовый металлический шнекороторный ковш ('СНЕГООЧИСТИТЕЛЬ', ширина 0.92 м) со стальным зубчатым спиральным шнеком, 2 LED-фарами сверху и поворотным желобом выброса снега."
+    "drive_base": "Коммерческий стиль Yarbo Core (docs/concept_render_yarbo.jpg) на проверенной 4WD-базе: закрытый монолитный матово-чёрный индустриальный корпус шасси со скосами и боковыми защитными накладками, видимый боковой жёлто-красный грибок E-STOP с предупредительной табличкой, внедорожные 4WD-колёса d=38 см с зимними стальными цепями и мощный передний Quick-Hitch с двумя силовыми рычагами.",
+    "perception_deck": "Благородный бордово-красный скошенный корпус ('PERCEPTION MODULE') поверх чёрного шасси, спереди во всю ширину чёрная панорамная сенсорная маска со встроенными широкоугольными линзами (правый угол маски = FrontCamera без мачты + боковые камеры заподлицо), тонкая центральная LED-полоса под маской; на крыше 2 белых грибка RTK-GNSS, цилиндрический 360° Ouster LiDAR спереди и компактный оранжевый маячок.",
+    "snow_plow_auger": "Глубокий фиолетовый металлик ('СНЕГООЧИСТИТЕЛЬ', ширина 0.92 м), жёлто-чёрная диагональная маркировка на боковинах ковша, 2 квадратных LED-прожектора сверху на стойках, открытый зубчатый спиральный шнек с центральным металлическим редуктором, смещённый поворотный желоб (y=-0.22 м) с серебристым актуатором и 3D-факелом выброса снега SnowThrowPlume (скрыт по умолчанию)."
   },
   "default_site_id": "street_plaza",
   "default_attachment_type": "snow_plow_auger",
@@ -56,12 +57,12 @@
       "wheels": ["FrontLeftWheel", "FrontRightWheel", "RearLeftWheel", "RearRightWheel"],
       "front_hitch_xyz_m": [0.50, 0.0, 0.28],
       "kinematics": {
-        "max_vx_mps": 0.95,
-        "snow_plow_vx_mps": 0.45,
-        "snow_blower_vx_mps": 0.35,
-        "vacuum_vx_mps": 0.55,
-        "transit_vx_mps": 0.85,
-        "max_wz_rps": 1.15,
+        "max_vx_mps": 1.85,
+        "snow_plow_vx_mps": 1.25,
+        "snow_blower_vx_mps": 1.15,
+        "vacuum_vx_mps": 1.35,
+        "transit_vx_mps": 1.80,
+        "max_wz_rps": 2.20,
         "motion_active_threshold_mps": 0.03
       },
       "sim2real_interface": {
@@ -214,6 +215,7 @@
     "beacon": "/World/Robot/PerceptionDeck/SafetyBeacon",
     "snow_auger": "/World/Robot/CleaningAttachment/SnowAuger",
     "snow_chute": "/World/Robot/CleaningAttachment/DischargeChute",
+    "snow_throw_plume": "/World/Robot/CleaningAttachment/DischargeChute/SnowThrowPlume",
     "snow_blade": "/World/Robot/CleaningAttachment/PlowBlade",
     "left_brush": "/World/Robot/CleaningAttachment/LeftSideBrush",
     "right_brush": "/World/Robot/CleaningAttachment/RightSideBrush"

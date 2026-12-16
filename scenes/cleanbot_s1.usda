@@ -66,9 +66,9 @@ def Xform "World"
                 prepend apiSchemas = ["PhysicsMaterialAPI", "PhysxMaterialAPI"]
             )
             {
-                float physics:dynamicFriction = 0.65
-                float physics:restitution = 0.02
-                float physics:staticFriction = 0.78
+                float physics:dynamicFriction = 0.76
+                float physics:restitution = 0.01
+                float physics:staticFriction = 0.92
                 token physxMaterial:frictionCombineMode = "average"
                 token physxMaterial:restitutionCombineMode = "min"
             }
@@ -82,11 +82,11 @@ def Xform "World"
             custom string cleaner:customGlbOverride = "assets/meshes/custom_drive_base.glb"
             custom string cleaner:moduleRole = "locomotion"
             custom string[] cleaner:preferredIsaacAssets = ["/Isaac/Robots/Clearpath/Husky/husky.usd", "/Isaac/Robots/Clearpath/Jackal/jackal.usd", "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"]
-            point3f physics:centerOfMass = (-0.04, 0, 0.24)
-            float3 physics:diagonalInertia = (4.2, 6.8, 7.6)
+            point3f physics:centerOfMass = (-0.04, 0, 0.22)
+            float3 physics:diagonalInertia = (4.6, 7, 7.8)
             float physics:mass = 68
-            float physxRigidBody:angularDamping = 0.25
-            float physxRigidBody:linearDamping = 0.08
+            float physxRigidBody:angularDamping = 0.3
+            float physxRigidBody:linearDamping = 0.06
             float physxRigidBody:maxDepenetrationVelocity = 2
 
             def Xform "Visuals" (
@@ -264,8 +264,8 @@ def Xform "World"
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 180
-                float drive:angular:physics:maxForce = 650
+                float drive:angular:physics:damping = 240
+                float drive:angular:physics:maxForce = 1100
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -275,15 +275,15 @@ def Xform "World"
                 point3f physics:localPos0 = (0.3, 0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
                 float physxJoint:armature = 0.05
-                float physxJoint:maxJointVelocity = 1000
+                float physxJoint:maxJointVelocity = 2000
             }
 
             def PhysicsRevoluteJoint "FrontRightWheelJoint" (
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 180
-                float drive:angular:physics:maxForce = 650
+                float drive:angular:physics:damping = 240
+                float drive:angular:physics:maxForce = 1100
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -293,15 +293,15 @@ def Xform "World"
                 point3f physics:localPos0 = (0.3, -0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
                 float physxJoint:armature = 0.05
-                float physxJoint:maxJointVelocity = 1000
+                float physxJoint:maxJointVelocity = 2000
             }
 
             def PhysicsRevoluteJoint "RearLeftWheelJoint" (
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 180
-                float drive:angular:physics:maxForce = 650
+                float drive:angular:physics:damping = 240
+                float drive:angular:physics:maxForce = 1100
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -311,15 +311,15 @@ def Xform "World"
                 point3f physics:localPos0 = (-0.3, 0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
                 float physxJoint:armature = 0.05
-                float physxJoint:maxJointVelocity = 1000
+                float physxJoint:maxJointVelocity = 2000
             }
 
             def PhysicsRevoluteJoint "RearRightWheelJoint" (
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 180
-                float drive:angular:physics:maxForce = 650
+                float drive:angular:physics:damping = 240
+                float drive:angular:physics:maxForce = 1100
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -329,7 +329,7 @@ def Xform "World"
                 point3f physics:localPos0 = (-0.3, -0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
                 float physxJoint:armature = 0.05
-                float physxJoint:maxJointVelocity = 1000
+                float physxJoint:maxJointVelocity = 2000
             }
 
             def PhysicsFixedJoint "PerceptionDeckJoint"
@@ -372,13 +372,13 @@ def Xform "World"
             )
             {
                 custom string cleaner:ledColor = "blue"
-                float3[] extent = [(0.442, -0.155, 0.821), (0.454, 0.155, 0.839)]
+                float3[] extent = [(0.442, -0.084, 0.7355), (0.45, 0.084, 0.7485)]
                 int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
                 int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
                 rel material:binding = </World/Robot/Materials/LedStatusMat>
-                point3f[] points = [(0.442, -0.155, 0.839), (0.454, -0.155, 0.839), (0.454, 0.155, 0.839), (0.442, 0.155, 0.839), (0.442, 0.155, 0.821), (0.454, 0.155, 0.821), (0.454, -0.155, 0.821), (0.442, -0.155, 0.821), (0.454, -0.155, 0.821), (0.454, 0.155, 0.821), (0.454, 0.155, 0.839), (0.454, -0.155, 0.839), (0.442, 0.155, 0.821), (0.442, -0.155, 0.821), (0.442, -0.155, 0.839), (0.442, 0.155, 0.839), (0.454, 0.155, 0.821), (0.442, 0.155, 0.821), (0.442, 0.155, 0.839), (0.454, 0.155, 0.839), (0.442, -0.155, 0.821), (0.454, -0.155, 0.821), (0.454, -0.155, 0.839), (0.442, -0.155, 0.839)]
+                point3f[] points = [(0.442, -0.084, 0.7485), (0.45, -0.084, 0.7485), (0.45, 0.084, 0.7485), (0.442, 0.084, 0.7485), (0.442, 0.084, 0.7355), (0.45, 0.084, 0.7355), (0.45, -0.084, 0.7355), (0.442, -0.084, 0.7355), (0.45, -0.084, 0.7355), (0.45, 0.084, 0.7355), (0.45, 0.084, 0.7485), (0.45, -0.084, 0.7485), (0.442, 0.084, 0.7355), (0.442, -0.084, 0.7355), (0.442, -0.084, 0.7485), (0.442, 0.084, 0.7485), (0.45, 0.084, 0.7355), (0.442, 0.084, 0.7355), (0.442, 0.084, 0.7485), (0.45, 0.084, 0.7485), (0.442, -0.084, 0.7355), (0.45, -0.084, 0.7355), (0.45, -0.084, 0.7485), (0.442, -0.084, 0.7485)]
                 bool primvars:doNotCastShadows = 1
-                texCoord2f[] primvars:st = [(0, 0), (0.012, 0), (0.012, 0.31), (0, 0.31), (0, 0), (0.012, 0), (0.012, 0.31), (0, 0.31), (0, 0), (0.31, 0), (0.31, 0.018), (0, 0.018), (0, 0), (0.31, 0), (0.31, 0.018), (0, 0.018), (0, 0), (0.012, 0), (0.012, 0.018), (0, 0.018), (0, 0), (0.012, 0), (0.012, 0.018), (0, 0.018)] (
+                texCoord2f[] primvars:st = [(0, 0), (0.008, 0), (0.008, 0.168), (0, 0.168), (0, 0), (0.008, 0), (0.008, 0.168), (0, 0.168), (0, 0), (0.168, 0), (0.168, 0.013), (0, 0.013), (0, 0), (0.168, 0), (0.168, 0.013), (0, 0.013), (0, 0), (0.008, 0), (0.008, 0.013), (0, 0.013), (0, 0), (0.008, 0), (0.008, 0.013), (0, 0.013)] (
                     interpolation = "vertex"
                 )
                 uniform token subdivisionScheme = "none"
@@ -389,10 +389,10 @@ def Xform "World"
             )
             {
                 uniform token axis = "Z"
-                double height = 0.05
+                double height = 0.034
                 rel material:binding = </World/Robot/Materials/SafetyBeaconMat>
-                double radius = 0.036
-                double3 xformOp:translate = (-0.3, 0, 0.9090000000000001)
+                double radius = 0.027
+                double3 xformOp:translate = (-0.33, -0.115, 0.925)
                 uniform token[] xformOpOrder = ["xformOp:translate"]
             }
 
@@ -514,6 +514,15 @@ def Xform "World"
                 double xformOp:rotateZ = -30
                 double3 xformOp:translate = (0.68, -0.22, 0.48)
                 uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
+
+                def Xform "SnowThrowPlume" (
+                    prepend references = @../assets/meshes/snow_throw_plume.usdc@
+                )
+                {
+                    custom bool cleaner:defaultHidden = 1
+                    bool primvars:doNotCastShadows = 1
+                    token visibility = "invisible"
+                }
             }
 
             def Xform "PlowBlade" (
@@ -571,6 +580,11 @@ def Xform "World"
                     over "DischargeChute"
                     {
                         token visibility = "invisible"
+
+                        over "SnowThrowPlume"
+                        {
+                            token visibility = "invisible"
+                        }
                     }
 
                     over "PlowBlade"
@@ -615,6 +629,11 @@ def Xform "World"
                     over "DischargeChute"
                     {
                         token visibility = "inherited"
+
+                        over "SnowThrowPlume"
+                        {
+                            token visibility = "invisible"
+                        }
                     }
 
                     over "PlowBlade"

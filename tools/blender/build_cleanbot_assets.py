@@ -3,18 +3,30 @@
 Run via:
     "C:\\Program Files\\Blender Foundation\\Blender 5.0\\blender.exe" --background --python tools/blender/build_cleanbot_assets.py
 
-Generates production-grade `.usdc` meshes under `assets/meshes/` strictly matching the
-full-size campus robot dimensions in `robots/cleanbot_s1.json`:
-  - Total length: 1.42 m, Snow scoop width: 0.92 m, Height: 1.04 m, Wheels: d = 0.38 m
-  - V1 -> V2 aesthetic blending `docs/concept_render_proto.jpg` (40x40 extruded aluminum
-    profile frame, yellow/red hardware E-STOP mushroom, strapped batteries, wheel snow chains,
-    red armored sensor box, violet rotary snow scoop with serrated spiral steel auger,
-    2 corner LED work headlights, tall curved discharge chute) with `docs/concept_render.jpg`
-    (clean beveled commercial panels and machined details).
-  - Swappable Module #2: 0.76 m violet indoor campus vacuum deck + dual side brushes + 35L hopper.
-  - Service dock + street/campus props (`street_lamp`, `bench`, `planter`, `trash_bin`,
-    `traffic_cone`, `backpack`, `snow_mound`, `debris_cluster`).
-  - Renders 4 studio Cycles views (`front`, `side`, `iso_34`, `top`) for BOTH configurations
+Generates production-grade `.usdc` meshes under `assets/meshes/` in commercial Yarbo Core
+industrial styling (`docs/concept_render_yarbo.jpg`) while preserving the full-size campus
+dimensions (`robots/cleanbot_s1.json`: 1.42 x 0.92 x 1.04 m) and proven 4WD d=38 cm chained
+wheels & CPU PhysX suspension:
+  - `drive_base_shell.usdc`: monolithic matte-black industrial chassis with chamfered upper
+    collar, sculpted wheel-arch eyebrows, bolted side armor panels, visible yellow/red E-STOP
+    mushroom + warning plate, and twin-arm heavy front Quick-Hitch with hydraulic pistons.
+  - `wheel_chained.usdc`: rugged 38 cm off-road 4WD wheel with chevron lugs & steel snow chains.
+  - `perception_deck_shell.usdc`: noble burgundy-red faceted "PERCEPTION MODULE" hull, full-width
+    glossy black panoramic front sensor mask with embedded wide-angle corner & stereo center
+    lenses (right corner = `FrontCamera` with ZERO mast + flush side cameras), thin central LED
+    status bar beneath the mask, 2 white RTK-GNSS mushrooms, front 360-deg Ouster LiDAR, and
+    compact orange safety beacon.
+  - `snow_plow_auger_shell.usdc`, `snow_auger.usdc`, `snow_chute.usdc`, `plow_blade.usdc`,
+    `snow_throw_plume.usdc`: deep royal/indigo-purple metallic 0.92 m rotary scoop with diagonal
+    yellow-black cheek hazard stripes, 2 square quad-LED floodlights on top brackets, open
+    serrated spiral steel auger with cast-metal central reducer gearbox, off-center rotating chute
+    (`y = -0.22 m`, clear of `FrontCamera`) with silver linear deflector actuator, plus separate
+    volumetric 3D `snow_throw_plume.usdc` (hidden by default in USD until auger runs).
+  - `indoor_vacuum_shell.usdc`, `side_brush.usdc`: matching deep-purple metallic 0.76 m campus
+    vacuum deck + faceted 35 L hopper + dual sweeping side brushes.
+  - Service dock + street/campus props (`service_dock`, `street_lamp`, `bench`, `planter`,
+    `trash_bin`, `traffic_cone`, `backpack`, `snow_mound`, `debris_cluster`).
+  - Renders 4 studio Cycles views (`iso_34`, `front`, `side`, `top`) for BOTH configurations
     into `reports/scene_preview/cleanbot_snow_views.png` and
     `reports/scene_preview/cleanbot_vacuum_views.png`.
 """
@@ -23,7 +35,6 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-import sys
 from typing import Any
 
 import bmesh
@@ -159,43 +170,77 @@ def make_material(
 
 def create_material_library() -> dict[str, bpy.types.Material]:
     return {
-        "graphite": make_material("Mat_GraphiteBlack", (0.022, 0.026, 0.032), metallic=0.48, roughness=0.38),
-        "chassis_dark": make_material("Mat_ChassisDark", (0.012, 0.014, 0.018), metallic=0.28, roughness=0.48),
-        "alu_profile": make_material("Mat_Alu4040", (0.64, 0.68, 0.72), metallic=0.90, roughness=0.24),
-        "alu_slot": make_material("Mat_AluSlot", (0.06, 0.07, 0.09), metallic=0.65, roughness=0.45),
-        "steel_brushed": make_material("Mat_SteelBrushed", (0.56, 0.59, 0.64), metallic=0.94, roughness=0.22),
-        "steel_dark": make_material("Mat_SteelDark", (0.08, 0.09, 0.11), metallic=0.84, roughness=0.34),
+        # Monolithic Yarbo matte-black / dark-graphite industrial chassis palette
+        "graphite": make_material("Mat_GraphiteBlack", (0.022, 0.024, 0.029), metallic=0.24, roughness=0.44, coat=0.10),
+        "chassis_dark": make_material("Mat_ChassisDark", (0.011, 0.012, 0.015), metallic=0.20, roughness=0.54),
+        "panel_slate": make_material("Mat_PanelSlate", (0.044, 0.048, 0.056), metallic=0.34, roughness=0.38, coat=0.12),
+        "visor_black": make_material("Mat_VisorBlack", (0.006, 0.007, 0.010), metallic=0.14, roughness=0.06, coat=0.96),
+        "visor_trim": make_material("Mat_VisorTrim", (0.016, 0.018, 0.022), metallic=0.24, roughness=0.36),
+        "cable_rubber": make_material("Mat_CableRubber", (0.015, 0.016, 0.019), metallic=0.0, roughness=0.68),
+        # Metals (cast aluminum reducer, brushed titanium, chrome rods, snow chains)
+        "alu_profile": make_material("Mat_AluMachined", (0.62, 0.65, 0.69), metallic=0.88, roughness=0.26),
+        "cast_alu": make_material("Mat_CastAluminum", (0.52, 0.55, 0.59), metallic=0.84, roughness=0.32),
+        "alu_slot": make_material("Mat_AluSlot", (0.05, 0.06, 0.08), metallic=0.60, roughness=0.46),
+        "steel_brushed": make_material("Mat_SteelBrushed", (0.62, 0.65, 0.70), metallic=0.94, roughness=0.22),
+        "chrome": make_material("Mat_ChromeRod", (0.84, 0.87, 0.91), metallic=0.98, roughness=0.10),
+        "steel_dark": make_material("Mat_SteelDark", (0.065, 0.072, 0.085), metallic=0.82, roughness=0.34),
         "chain_steel": make_material("Mat_ChainSteel", (0.78, 0.81, 0.86), metallic=0.96, roughness=0.20),
         "rubber": make_material("Mat_RubberTire", (0.014, 0.015, 0.017), metallic=0.0, roughness=0.86),
-        "rim_silver": make_material("Mat_RimSilver", (0.52, 0.55, 0.60), metallic=0.88, roughness=0.25),
-        "estop_yellow": make_material("Mat_EstopYellow", (0.94, 0.66, 0.01), metallic=0.05, roughness=0.30, coat=0.2),
-        "estop_red": make_material("Mat_EstopRed", (0.72, 0.015, 0.012), metallic=0.05, roughness=0.24, coat=0.4),
-        "battery_blue": make_material("Mat_BatteryBlue", (0.025, 0.16, 0.68), metallic=0.14, roughness=0.34),
-        "crimson_red": make_material("Mat_CrimsonRed", (0.54, 0.018, 0.012), metallic=0.26, roughness=0.26, coat=0.55),
-        "crimson_dark": make_material("Mat_CrimsonDark", (0.30, 0.010, 0.008), metallic=0.24, roughness=0.36),
-        "violet_steel": make_material("Mat_VioletSteel", (0.14, 0.032, 0.42), metallic=0.42, roughness=0.25, coat=0.55),
-        "violet_dark": make_material("Mat_VioletDark", (0.075, 0.016, 0.24), metallic=0.38, roughness=0.34),
-        "lidar_glass": make_material("Mat_LidarGlass", (0.02, 0.10, 0.28), metallic=0.28, roughness=0.06, coat=0.9),
-        "lens_glass": make_material("Mat_LensGlass", (0.015, 0.04, 0.09), metallic=0.18, roughness=0.04, coat=0.95),
+        "rim_silver": make_material("Mat_RimSilver", (0.54, 0.57, 0.62), metallic=0.88, roughness=0.24),
+        # Safety & Branding accents
+        "estop_yellow": make_material("Mat_EstopYellow", (0.94, 0.66, 0.012), metallic=0.05, roughness=0.28, coat=0.25),
+        "estop_red": make_material("Mat_EstopRed", (0.70, 0.014, 0.012), metallic=0.06, roughness=0.22, coat=0.45),
+        "text_white": make_material("Mat_TextWhite", (0.90, 0.91, 0.93), metallic=0.02, roughness=0.34),
+        # Noble Yarbo Burgundy-Red Perception Module (deep automotive wine-crimson satin)
+        "crimson_red": make_material("Mat_BurgundyYarbo", (0.205, 0.011, 0.014), metallic=0.28, roughness=0.28, coat=0.46),
+        "crimson_dark": make_material("Mat_BurgundyDark", (0.105, 0.006, 0.008), metallic=0.24, roughness=0.38),
+        # Deep Yarbo Royal/Indigo-Purple Metallic Attachments
+        "violet_steel": make_material("Mat_VioletMetallic", (0.054, 0.019, 0.215), metallic=0.52, roughness=0.26, coat=0.55),
+        "violet_dark": make_material("Mat_VioletDark", (0.028, 0.009, 0.118), metallic=0.46, roughness=0.34, coat=0.32),
+        "auger_violet": make_material("Mat_AugerVioletSteel", (0.048, 0.018, 0.175), metallic=0.68, roughness=0.25, coat=0.42),
+        # Optics & Lighting
+        "lidar_glass": make_material("Mat_LidarGlass", (0.012, 0.028, 0.055), metallic=0.32, roughness=0.05, coat=0.95),
+        "lens_glass": make_material("Mat_LensGlass", (0.010, 0.022, 0.048), metallic=0.20, roughness=0.03, coat=0.98),
+        "lens_ring": make_material("Mat_LensRing", (0.22, 0.24, 0.27), metallic=0.88, roughness=0.24),
         "led_white": make_material(
-            "Mat_LedWhite", (0.98, 0.99, 1.0), roughness=0.12, emission=(0.95, 0.98, 1.0), emission_strength=6.5
+            "Mat_LedWhite", (0.98, 0.99, 1.0), roughness=0.12, emission=(0.96, 0.98, 1.0), emission_strength=7.0
         ),
         "led_cyan": make_material(
-            "Mat_LedCyan", (0.06, 0.84, 1.0), roughness=0.16, emission=(0.08, 0.88, 1.0), emission_strength=4.5
+            "Mat_LedCyan", (0.10, 0.88, 0.96), roughness=0.14, emission=(0.12, 0.90, 0.98), emission_strength=4.8
         ),
         "led_amber": make_material(
-            "Mat_LedAmber", (1.0, 0.56, 0.02), roughness=0.16, emission=(1.0, 0.58, 0.03), emission_strength=4.5
+            "Mat_LedAmber", (1.0, 0.42, 0.02), roughness=0.16, emission=(1.0, 0.44, 0.02), emission_strength=4.5
         ),
         "led_green": make_material(
-            "Mat_LedGreen", (0.08, 0.92, 0.34), roughness=0.16, emission=(0.10, 0.95, 0.38), emission_strength=4.2
+            "Mat_LedGreen", (0.12, 0.95, 0.42), roughness=0.16, emission=(0.14, 0.96, 0.46), emission_strength=4.5
         ),
         "led_ir": make_material(
             "Mat_LedInfrared", (1.0, 0.18, 0.04), roughness=0.18, emission=(1.0, 0.22, 0.06), emission_strength=5.5
         ),
+        # Volumetric snow throw plume materials (translucent bright white snow spray)
+        "snow_plume_core": make_material(
+            "Mat_SnowPlumeCore",
+            (0.95, 0.97, 1.0),
+            metallic=0.0,
+            roughness=0.76,
+            emission=(0.86, 0.91, 0.98),
+            emission_strength=0.18,
+            alpha=0.72,
+        ),
+        "snow_plume_mist": make_material(
+            "Mat_SnowPlumeMist",
+            (0.92, 0.95, 1.0),
+            metallic=0.0,
+            roughness=0.84,
+            emission=(0.84, 0.89, 0.97),
+            emission_strength=0.12,
+            alpha=0.34,
+        ),
+        # Texture-backed & Prop materials (kept 100% compatible for dock & scene props)
         "hazard": make_material(
             "Mat_HazardStripes",
             (0.9, 0.7, 0.05),
-            roughness=0.42,
+            roughness=0.40,
             image_path=TEX_DIR / "safety_stripes_albedo.png",
         ),
         "label_base": make_material(
@@ -210,16 +255,18 @@ def create_material_library() -> dict[str, bpy.types.Material]:
         "label_vacuum": make_material(
             "Mat_LabelVacuum", (0.9, 0.9, 0.9), roughness=0.40, image_path=TEX_DIR / "robot_label_vacuum.png"
         ),
-        "gnss_white": make_material("Mat_GnssWhite", (0.88, 0.90, 0.92), roughness=0.30),
-        "hopper_glass": make_material("Mat_HopperGlass", (0.10, 0.13, 0.19), metallic=0.15, roughness=0.08, coat=0.85),
-        "brush_bristle": make_material("Mat_BrushBristle", (0.16, 0.62, 0.88), metallic=0.0, roughness=0.60),
+        "gnss_white": make_material("Mat_GnssWhite", (0.91, 0.92, 0.94), metallic=0.02, roughness=0.22, coat=0.45),
+        "hopper_glass": make_material("Mat_HopperGlass", (0.06, 0.08, 0.12), metallic=0.16, roughness=0.06, coat=0.92),
+        "brush_bristle": make_material("Mat_BrushBristle", (0.14, 0.56, 0.86), metallic=0.0, roughness=0.58),
         "copper": make_material("Mat_CopperPad", (0.82, 0.42, 0.16), metallic=0.95, roughness=0.22),
         "wood": make_material("Mat_WoodSlats", (0.42, 0.24, 0.11), roughness=0.68, image_path=TEX_DIR / "wood_slats_albedo.png"),
         "granite": make_material("Mat_Granite", (0.42, 0.44, 0.47), roughness=0.74),
         "pine_green": make_material("Mat_PineGreen", (0.07, 0.20, 0.09), roughness=0.78),
         "snow_white": make_material("Mat_SnowWhite", (0.92, 0.94, 0.98), roughness=0.82),
         "cone_orange": make_material("Mat_ConeOrange", (0.94, 0.20, 0.01), roughness=0.34),
-        "reflective_white": make_material("Mat_ReflectiveWhite", (0.96, 0.97, 0.98), roughness=0.22, emission=(0.8, 0.8, 0.85), emission_strength=0.25),
+        "reflective_white": make_material(
+            "Mat_ReflectiveWhite", (0.96, 0.97, 0.98), roughness=0.22, emission=(0.8, 0.8, 0.85), emission_strength=0.25
+        ),
         "fabric_navy": make_material("Mat_FabricNavy", (0.04, 0.08, 0.20), roughness=0.86),
         "fabric_accent": make_material("Mat_FabricAccent", (0.85, 0.30, 0.06), roughness=0.76),
         "paper_crumb": make_material("Mat_PaperCrumb", (0.86, 0.82, 0.74), roughness=0.85),
@@ -261,7 +308,6 @@ def _finish_mesh(
         n = face.normal
         ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
         if planar_uv:
-            # Map face bounding box neatly to [0, 1] x [0, 1] for crisp decals
             coords = []
             for loop in face.loops:
                 v = loop.vert.co
@@ -381,40 +427,29 @@ def add_sphere(
     return obj
 
 
-def add_alu_profile_4040(
+def add_lofted_hull(
     name: str,
-    p0: tuple[float, float, float],
-    p1: tuple[float, float, float],
-    mats: dict[str, bpy.types.Material],
-    parent: bpy.types.Object,
-    width: float = 0.040,
+    rings_xyz: list[list[tuple[float, float, float]]],
+    mat: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    *,
+    bevel: float = 0.006,
+    bevel_segments: int = 2,
+    smooth: bool = False,
 ) -> bpy.types.Object:
-    """Create a 40x40 extruded aluminum profile beam with dark recessed T-slot grooves."""
-    v0, v1 = Vector(p0), Vector(p1)
-    diff = v1 - v0
-    length = diff.length
-    mid = (v0 + v1) * 0.5
-    quat = diff.normalized().to_track_quat("X", "Z")
-    rot_e = quat.to_euler("XYZ")
-
-    beam = add_box(
-        name,
-        (mid.x, mid.y, mid.z),
-        (length, width, width),
-        mats["alu_profile"],
-        parent,
-        rot_deg=(math.degrees(rot_e.x), math.degrees(rot_e.y), math.degrees(rot_e.z)),
-        bevel=0.003,
-    )
-    # Recessed dark T-slot stripes on sides & top/bottom for unmistakable 40x40 extrusion look
-    slot_w = width * 0.24
-    for sname, dy, dz, sy, sz in (
-        ("SlotYPos", width * 0.502, 0.0, 0.002, slot_w),
-        ("SlotYNeg", -width * 0.502, 0.0, 0.002, slot_w),
-        ("SlotZPos", 0.0, width * 0.502, slot_w, 0.002),
-    ):
-        add_box(f"{name}_{sname}", (0.0, dy, dz), (max(0.01, length - 0.004), sy, sz), mats["alu_slot"], beam, bevel=0.0)
-    return beam
+    """Create a closed lofted multi-station industrial hull from ordered 3D profile rings."""
+    bm = bmesh.new()
+    v_rings = [[bm.verts.new(pt) for pt in ring] for ring in rings_xyz]
+    n_p = len(v_rings[0])
+    for r_i in range(len(v_rings) - 1):
+        a = v_rings[r_i]
+        b = v_rings[r_i + 1]
+        for k in range(n_p):
+            k2 = (k + 1) % n_p
+            bm.faces.new((a[k], b[k], b[k2], a[k2]))
+    bm.faces.new(tuple(reversed(v_rings[0])))
+    bm.faces.new(tuple(v_rings[-1]))
+    return _finish_mesh(name, bm, mat, parent, bevel=bevel, bevel_segments=bevel_segments, smooth=smooth)
 
 
 def add_octagonal_hull(
@@ -427,12 +462,11 @@ def add_octagonal_hull(
     *,
     bevel: float = 0.008,
 ) -> bpy.types.Object:
-    """Create a V2 chamfered armored enclosure (beveled octagonal cross-section along X)."""
+    """Create a chamfered armored enclosure (beveled octagonal cross-section along X)."""
     lx, ly, lz = size
     hx, hy, hz = lx * 0.5, ly * 0.5, lz * 0.5
     c = min(float(chamfer), hy * 0.45, hz * 0.45)
 
-    # 8-point octagonal cross-section in YZ plane
     profile_yz = [
         (-hy + c, -hz),
         (hy - c, -hz),
@@ -443,153 +477,400 @@ def add_octagonal_hull(
         (-hy, hz - c),
         (-hy, -hz + c),
     ]
-    bm = bmesh.new()
-    # Slight nose & tail taper for crisp V2 industrial silhouette
     rings_x = [
         (-hx, 0.90),
-        (-hx + 0.06, 1.0),
-        (hx - 0.07, 1.0),
+        (-hx + 0.055, 1.0),
+        (hx - 0.065, 1.0),
         (hx, 0.88),
     ]
-    ring_verts = []
-    for rx, sc in rings_x:
-        rv = [bm.verts.new((rx, py * sc, pz * sc)) for (py, pz) in profile_yz]
-        ring_verts.append(rv)
-    n_p = len(profile_yz)
-    for r_i in range(len(ring_verts) - 1):
-        a = ring_verts[r_i]
-        b = ring_verts[r_i + 1]
-        for k in range(n_p):
-            k2 = (k + 1) % n_p
-            bm.faces.new((a[k], b[k], b[k2], a[k2]))
-    bm.faces.new(tuple(reversed(ring_verts[0])))
-    bm.faces.new(tuple(ring_verts[-1]))
-    obj = _finish_mesh(name, bm, mat, parent, bevel=bevel, bevel_segments=2)
+    rings_xyz = [[(rx, py * sc, pz * sc) for (py, pz) in profile_yz] for rx, sc in rings_x]
+    obj = add_lofted_hull(name, rings_xyz, mat, parent, bevel=bevel, bevel_segments=2)
     obj.location = Vector(center)
     return obj
 
 
+def add_curved_cable(
+    name: str,
+    points: list[tuple[float, float, float]],
+    radius: float,
+    mat: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    *,
+    sides: int = 10,
+) -> bpy.types.Object:
+    """Create a smooth tubular flexible power/control cable along 3D polyline control points."""
+    bm = bmesh.new()
+    vecs = [Vector(p) for p in points]
+    rings: list[list[bmesh.types.BMVert]] = []
+    for idx, p in enumerate(vecs):
+        if idx == 0:
+            tang = (vecs[1] - vecs[0]).normalized()
+        elif idx == len(vecs) - 1:
+            tang = (vecs[-1] - vecs[-2]).normalized()
+        else:
+            tang = (vecs[idx + 1] - vecs[idx - 1]).normalized()
+        up = Vector((0.0, 0.0, 1.0)) if abs(tang.z) < 0.92 else Vector((1.0, 0.0, 0.0))
+        side_v = tang.cross(up).normalized()
+        norm_v = side_v.cross(tang).normalized()
+        ring = []
+        for s in range(sides):
+            ang = s * math.tau / sides
+            pt = p + (side_v * math.cos(ang) + norm_v * math.sin(ang)) * float(radius)
+            ring.append(bm.verts.new(pt))
+        rings.append(ring)
+    for r_i in range(len(rings) - 1):
+        a, b = rings[r_i], rings[r_i + 1]
+        for s in range(sides):
+            s2 = (s + 1) % sides
+            bm.faces.new((a[s], b[s], b[s2], a[s2]))
+    bm.faces.new(tuple(reversed(rings[0])))
+    bm.faces.new(tuple(rings[-1]))
+    return _finish_mesh(name, bm, mat, parent, smooth=True)
+
+
+def add_3d_text_mesh(
+    name: str,
+    text: str,
+    location: tuple[float, float, float],
+    rot_deg: tuple[float, float, float],
+    size: float,
+    mat: bpy.types.Material,
+    parent: bpy.types.Object | None = None,
+    *,
+    extrude: float = 0.0012,
+    space_char: float = 1.06,
+    scale_x: float = 0.78,
+) -> bpy.types.Object:
+    """Create crisp condensed industrial typography converted to a real USD-exportable Mesh."""
+    font_curve = bpy.data.curves.new(name=f"{name}_Curve", type="FONT")
+    font_curve.body = text
+    font_curve.size = float(size)
+    font_curve.extrude = float(extrude)
+    font_curve.align_x = "CENTER"
+    font_curve.align_y = "CENTER"
+    font_curve.space_character = float(space_char)
+    font_curve.resolution_u = 6
+
+    tmp_obj = bpy.data.objects.new(f"{name}_TmpFont", font_curve)
+    bpy.context.collection.objects.link(tmp_obj)
+    tmp_obj.scale = (float(scale_x), 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    eval_obj = tmp_obj.evaluated_get(depsgraph)
+    mesh = bpy.data.meshes.new_from_object(eval_obj, preserve_all_data_layers=False, depsgraph=depsgraph)
+    mesh.name = name
+
+    # Bake condensed X scale into mesh vertices so USD has unit scale & crisp UVs
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.transform(bm, matrix=Matrix.Diagonal((float(scale_x), 1.0, 1.0, 1.0)), verts=bm.verts)
+    bpy.data.objects.remove(tmp_obj, do_unlink=True)
+    bpy.data.curves.remove(font_curve, do_unlink=True)
+    bpy.data.meshes.remove(mesh, do_unlink=True)
+
+    obj = _finish_mesh(name, bm, mat, parent, bevel=0.0, smooth=False)
+    obj.location = Vector(location)
+    obj.rotation_euler = Euler(tuple(math.radians(a) for a in rot_deg), "XYZ")
+    return obj
+
+
+def add_hazard_stripe_panel(
+    name: str,
+    center: tuple[float, float, float],
+    width_x: float,
+    height_z: float,
+    thickness_y: float,
+    side_sign: float,
+    mats: dict[str, bpy.types.Material],
+    parent: bpy.types.Object,
+    *,
+    num_stripes: int = 7,
+) -> bpy.types.Object:
+    """Crisp geometric yellow-and-black diagonal warning stripe badge (razor-sharp in Cycles & RTX)."""
+    cx, cy, cz = center
+    # Backing dark border plate
+    backing = add_box(
+        f"{name}_Plate",
+        (cx, cy, cz),
+        (width_x, thickness_y, height_z),
+        mats["chassis_dark"],
+        parent,
+        bevel=0.001,
+    )
+    # Build clipped diagonal yellow stripes cleanly inside [-hx, hx] x [-hz, hz]
+    hx = width_x * 0.5 - 0.003
+    hz = height_z * 0.5 - 0.004
+    bm = bmesh.new()
+    # Slope: diagonal bars inclined ~40 deg (z = s*x + b)
+    slope = -0.82
+    b_min = -hz - abs(slope) * hx
+    b_max = hz + abs(slope) * hx
+    pitch = (b_max - b_min) / max(1, num_stripes)
+    bar_h = pitch * 0.52
+    y_face = side_sign * (thickness_y * 0.5 + 0.0012)
+    y_back = side_sign * (thickness_y * 0.35)
+
+    def _clip_polygon_box(poly: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        def _clip_edge(pts: list[tuple[float, float]], inside_fn, intersect_fn) -> list[tuple[float, float]]:
+            if not pts:
+                return []
+            out: list[tuple[float, float]] = []
+            prev = pts[-1]
+            prev_in = inside_fn(prev)
+            for curr in pts:
+                curr_in = inside_fn(curr)
+                if curr_in:
+                    if not prev_in:
+                        out.append(intersect_fn(prev, curr))
+                    out.append(curr)
+                elif prev_in:
+                    out.append(intersect_fn(prev, curr))
+                prev, prev_in = curr, curr_in
+            return out
+
+        def _ix(a: tuple[float, float], b: tuple[float, float], x_lim: float) -> tuple[float, float]:
+            dx = b[0] - a[0]
+            if abs(dx) < 1e-12:
+                return (x_lim, a[1])
+            return (x_lim, a[1] + (b[1] - a[1]) * (x_lim - a[0]) / dx)
+
+        def _iz(a: tuple[float, float], b: tuple[float, float], z_lim: float) -> tuple[float, float]:
+            dz = b[1] - a[1]
+            if abs(dz) < 1e-12:
+                return (a[0], z_lim)
+            return (a[0] + (b[0] - a[0]) * (z_lim - a[1]) / dz, z_lim)
+
+        pts = poly
+        pts = _clip_edge(pts, lambda p: p[0] >= -hx, lambda a, b: _ix(a, b, -hx))
+        pts = _clip_edge(pts, lambda p: p[0] <= hx, lambda a, b: _ix(a, b, hx))
+        pts = _clip_edge(pts, lambda p: p[1] >= -hz, lambda a, b: _iz(a, b, -hz))
+        pts = _clip_edge(pts, lambda p: p[1] <= hz, lambda a, b: _iz(a, b, hz))
+        return pts
+
+    for i in range(num_stripes + 1):
+        b0 = b_min + i * pitch
+        b1 = b0 + bar_h
+        x0, x1 = -hx - 0.05, hx + 0.05
+        quad = [
+            (x0, slope * x0 + b0),
+            (x1, slope * x1 + b0),
+            (x1, slope * x1 + b1),
+            (x0, slope * x0 + b1),
+        ]
+        clipped = _clip_polygon_box(quad)
+        if len(clipped) >= 3:
+            v_f = [bm.verts.new((px, y_face, pz)) for (px, pz) in clipped]
+            v_b = [bm.verts.new((px, y_back, pz)) for (px, pz) in clipped]
+            bm.faces.new(tuple(v_f if side_sign > 0 else reversed(v_f)))
+            bm.faces.new(tuple(reversed(v_b) if side_sign > 0 else v_b))
+            n_v = len(clipped)
+            for k in range(n_v):
+                k2 = (k + 1) % n_v
+                if side_sign > 0:
+                    bm.faces.new((v_b[k], v_f[k], v_f[k2], v_b[k2]))
+                else:
+                    bm.faces.new((v_f[k], v_b[k], v_b[k2], v_f[k2]))
+
+    _finish_mesh(f"{name}_YellowBars", bm, mats["estop_yellow"], backing, bevel=0.0)
+    return backing
+
+
+def add_warning_triangle_badge(
+    name: str,
+    center: tuple[float, float, float],
+    side_sign: float,
+    mats: dict[str, bpy.types.Material],
+    parent: bpy.types.Object,
+) -> bpy.types.Object:
+    """Industrial yellow/black warning triangle badge placed right beside the side E-STOP."""
+    cx, cy, cz = center
+    badge = add_box(f"{name}_Card", (cx, cy, cz), (0.044, 0.005, 0.044), mats["text_white"], parent, bevel=0.001)
+    # Yellow triangle
+    bm = bmesh.new()
+    y_out = side_sign * 0.0040
+    y_in = side_sign * 0.0022
+    tri = [(-0.016, -0.013), (0.016, -0.013), (0.0, 0.015)]
+    vf = [bm.verts.new((px, y_out, pz)) for (px, pz) in tri]
+    vb = [bm.verts.new((px, y_in, pz)) for (px, pz) in tri]
+    bm.faces.new(tuple(vf if side_sign > 0 else reversed(vf)))
+    for k in range(3):
+        k2 = (k + 1) % 3
+        if side_sign > 0:
+            bm.faces.new((vb[k], vf[k], vf[k2], vb[k2]))
+        else:
+            bm.faces.new((vf[k], vb[k], vb[k2], vf[k2]))
+    _finish_mesh(f"{name}_Tri", bm, mats["estop_yellow"], badge, bevel=0.0)
+    # Black exclamation mark inside triangle
+    add_box(f"{name}_ExclBar", (0.0, side_sign * 0.0046, 0.001), (0.004, 0.0016, 0.011), mats["chassis_dark"], badge, bevel=0.0)
+    add_box(f"{name}_ExclDot", (0.0, side_sign * 0.0046, -0.008), (0.004, 0.0016, 0.004), mats["chassis_dark"], badge, bevel=0.0)
+    return badge
+
+
 # ---------------------------------------------------------------------------
-# Module 1: DriveBase (40x40 Aluminum Frame + Armored Chassis + E-STOP + Hitch)
+# Module 1: DriveBase (Monolithic Yarbo Matte-Black Chassis + E-STOP + Quick-Hitch)
 # ---------------------------------------------------------------------------
 def build_drive_base_shell(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -> bpy.types.Object:
     root = bpy.data.objects.new("DriveBaseShell", None)
     bpy.context.collection.objects.link(root)
 
     dims = cfg["modules"]["drive_base"]["dimensions_m"]
-    length = float(dims["length"])  # 0.98
     z_bot = float(dims["z_bottom"])  # 0.12
     height = float(dims["height"])  # 0.40
     z_top = z_bot + height  # 0.52
-    hx = length * 0.5  # 0.49
 
-    # 1. Core armored matte-graphite electronics/drivetrain tub (clears wheels at |y|>=0.285)
-    add_box("ChassisCore", (0.0, 0.0, 0.30), (0.86, 0.48, 0.32), mats["graphite"], root, bevel=0.014)
-    add_box("UnderbellySkid", (0.0, 0.0, 0.132), (0.82, 0.44, 0.024), mats["steel_dark"], root, bevel=0.004)
-    # Angled front & rear skid ramps
-    add_box("FrontSkidRamp", (0.445, 0.0, 0.175), (0.12, 0.44, 0.020), mats["steel_dark"], root, rot_deg=(0, -35, 0), bevel=0.003)
-    add_box("RearSkidRamp", (-0.445, 0.0, 0.175), (0.12, 0.44, 0.020), mats["steel_dark"], root, rot_deg=(0, 35, 0), bevel=0.003)
+    # 1. Monolithic Lower Armored Drivetrain Tub (clears 38 cm chained wheels at |y| >= 0.277)
+    tub_rings = [
+        [(-0.470, -0.220, 0.165), (-0.470, 0.220, 0.165), (-0.470, 0.245, 0.260), (-0.470, 0.245, 0.425), (-0.470, -0.245, 0.425), (-0.470, -0.245, 0.260)],
+        [(-0.400, -0.235, 0.122), (-0.400, 0.235, 0.122), (-0.400, 0.258, 0.210), (-0.400, 0.258, 0.425), (-0.400, -0.258, 0.425), (-0.400, -0.258, 0.210)],
+        [(0.400, -0.235, 0.122), (0.400, 0.235, 0.122), (0.400, 0.258, 0.210), (0.400, 0.258, 0.425), (0.400, -0.258, 0.425), (0.400, -0.258, 0.210)],
+        [(0.468, -0.220, 0.170), (0.468, 0.220, 0.170), (0.468, 0.245, 0.265), (0.468, 0.245, 0.425), (0.468, -0.245, 0.425), (0.468, -0.245, 0.265)],
+    ]
+    add_lofted_hull("ChassisArmoredTub", tub_rings, mats["chassis_dark"], root, bevel=0.010, bevel_segments=2)
+    add_box("UnderbellySkidPlate", (0.0, 0.0, 0.124), (0.78, 0.42, 0.018), mats["steel_dark"], root, bevel=0.004)
 
-    # 2. V2 sloped dark armored side skirts & battery bay between front/rear wheels (x = -0.10..+0.10)
-    for side in (-1.0, 1.0):
-        tag = "L" if side > 0 else "R"
-        # Side battery bay housing protruding gently between wheels
-        add_box(f"SideBay_{tag}", (-0.01, side * 0.275, 0.295), (0.20, 0.075, 0.26), mats["chassis_dark"], root, bevel=0.008)
-        # Visible blue LiFePO4 battery pack tucked in bay with retention straps (V1 prototype signature!)
-        add_box(f"BatteryPack_{tag}", (-0.055, side * 0.295, 0.33), (0.095, 0.055, 0.145), mats["battery_blue"], root, bevel=0.006)
-        add_box(f"BatteryStrap1_{tag}", (-0.055, side * 0.324, 0.365), (0.100, 0.008, 0.018), mats["rubber"], root, bevel=0.001)
-        add_box(f"BatteryStrap2_{tag}", (-0.055, side * 0.324, 0.295), (0.100, 0.008, 0.018), mats["rubber"], root, bevel=0.001)
-        # Side badge plate ("БАЗА (ПРИВОД)")
-        add_box(
-            f"BaseLabel_{tag}",
-            (-0.02, side * 0.316, 0.215),
-            (0.165, 0.005, 0.052),
-            mats["label_base"],
-            root,
-            bevel=0.001,
-            planar_uv=True,
-        )
-        # Prominent yellow switch housing + red mushroom E-STOP button!
-        estop_x = 0.055
-        estop_y = side * 0.315
-        estop_z = 0.345
-        add_box(f"EstopBox_{tag}", (estop_x, estop_y, estop_z), (0.078, 0.055, 0.078), mats["estop_yellow"], root, bevel=0.005)
-        add_cylinder(f"EstopCollar_{tag}", (estop_x, side * 0.348, estop_z), 0.017, 0.016, mats["chassis_dark"], root, axis="Y", segments=20, bevel=0.001)
-        add_cylinder(f"EstopMushroom_{tag}", (estop_x, side * 0.365, estop_z), 0.026, 0.022, mats["estop_red"], root, axis="Y", segments=24, bevel=0.006)
+    # 2. Monolithic Upper Industrial Chassis Collar & Deck Skirt (Yarbo Core black body z=0.415..0.525)
+    # Sits cleanly ABOVE the 0.392 m wheel crowns with sculpted chamfered nose/tail and horizontal seam!
+    collar_rings = [
+        [(-0.490, -0.285, 0.432), (-0.490, 0.285, 0.432), (-0.490, 0.310, 0.475), (-0.490, 0.290, 0.516), (-0.490, -0.290, 0.516), (-0.490, -0.310, 0.475)],
+        [(-0.435, -0.338, 0.418), (-0.435, 0.338, 0.418), (-0.435, 0.354, 0.472), (-0.435, 0.334, 0.522), (-0.435, -0.334, 0.522), (-0.435, -0.354, 0.472)],
+        [(0.425, -0.338, 0.418), (0.425, 0.338, 0.418), (0.425, 0.354, 0.472), (0.425, 0.334, 0.522), (0.425, -0.334, 0.522), (0.425, -0.354, 0.472)],
+        [(0.478, -0.275, 0.430), (0.478, 0.275, 0.430), (0.478, 0.305, 0.475), (0.478, 0.285, 0.516), (0.478, -0.285, 0.516), (0.478, -0.305, 0.475)],
+    ]
+    add_lofted_hull("ChassisUpperCollar", collar_rings, mats["graphite"], root, bevel=0.008, bevel_segments=2)
 
-    # 3. 40x40 Extruded Aluminum Structural Frame Deck (z = 0.48..0.52, iconic V1 detail!)
-    rx0, rx1 = -hx + 0.02, hx - 0.02  # -0.47 .. +0.47
-    ry = 0.335
-    rz_top = z_top - 0.020  # 0.50
-    rz_mid = 0.445
-    # Top longitudinal & transverse 40x40 rails
-    add_alu_profile_4040("FrameTopRail_L", (rx0, ry, rz_top), (rx1, ry, rz_top), mats, root)
-    add_alu_profile_4040("FrameTopRail_R", (rx0, -ry, rz_top), (rx1, -ry, rz_top), mats, root)
-    add_alu_profile_4040("FrameTopCross_F", (rx1 - 0.02, -ry - 0.02, rz_top), (rx1 - 0.02, ry + 0.02, rz_top), mats, root)
-    add_alu_profile_4040("FrameTopCross_R", (rx0 + 0.02, -ry - 0.02, rz_top), (rx0 + 0.02, ry + 0.02, rz_top), mats, root)
-    add_alu_profile_4040("FrameTopCross_M", (0.0, -ry, rz_top), (0.0, ry, rz_top), mats, root)
-    # Vertical 40x40 support uprights & lower side rails connecting to core
-    for ux in (-0.43, 0.0, 0.43):
+    # Recessed shadow-gap trim groove & dark top seating flange under PerceptionDeck
+    add_box("CollarBeltGroove", (-0.005, 0.0, 0.474), (0.915, 0.716, 0.012), mats["chassis_dark"], root, bevel=0.002)
+    add_box("TopDeckSeatingFlange", (0.0, 0.0, z_top + 0.004), (0.85, 0.62, 0.012), mats["chassis_dark"], root, bevel=0.003)
+
+    # Sculpted matte-black wheel-arch eyebrow fender flares over all 4 wheels (clears r=0.202 chains cleanly!)
+    for ax_name, ax_x in (("Front", 0.30), ("Rear", -0.30)):
         for side in (-1.0, 1.0):
-            tag = f"{'L' if side > 0 else 'R'}_{int((ux + 0.5) * 10)}"
-            add_alu_profile_4040(f"FramePost_{tag}", (ux, side * 0.24, 0.16), (ux, side * 0.24, rz_top), mats, root, width=0.036)
-            # Corner steel L-gusset brackets
-            add_box(f"FrameGusset_{tag}", (ux, side * 0.29, rz_top - 0.035), (0.038, 0.08, 0.035), mats["steel_dark"], root, bevel=0.002)
-    # Recessed anodized deck plate under PerceptionDeck
-    add_box("TopDeckPlate", (0.0, 0.0, rz_mid + 0.032), (0.90, 0.64, 0.014), mats["graphite"], root, bevel=0.002)
+            s_tag = "L" if side > 0 else "R"
+            add_box(
+                f"FenderFlare_{ax_name}_{s_tag}",
+                (ax_x, side * 0.362, 0.440),
+                (0.32, 0.070, 0.036),
+                mats["panel_slate"],
+                root,
+                bevel=0.008,
+            )
+            # Subtle brushed Torx deck fasteners along upper collar shoulder
+            add_cylinder(
+                f"CollarBolt_{ax_name}_{s_tag}",
+                (ax_x, side * 0.354, 0.496),
+                0.006,
+                0.006,
+                mats["steel_brushed"],
+                root,
+                axis="Y",
+                segments=10,
+                bevel=0.001,
+            )
 
-    # 4. 4WD Heavy-Duty Axle Tubes, Suspension Hub Carriers & Fender Flare Guards
+    # 3. Armored Side Protective Panels & Prominent E-STOP Mushroom (+ Warning Plate) between Wheels
+    # Strictly inside x in [-0.082, +0.082] so chained front/rear wheels (|x| >= 0.098) have generous clearance!
+    for side in (-1.0, 1.0):
+        s_tag = "L" if side > 0 else "R"
+        # Monolithic recessed side armor housing bridging between front & rear wheels
+        add_box(f"SideArmorPod_{s_tag}", (0.0, side * 0.292, 0.290), (0.164, 0.072, 0.250), mats["graphite"], root, bevel=0.008)
+        # Bolted industrial side inspection plate (Yarbo track-frame aesthetic)
+        add_box(f"SideArmorCover_{s_tag}", (0.0, side * 0.330, 0.282), (0.146, 0.012, 0.175), mats["panel_slate"], root, bevel=0.004)
+        for bx in (-0.058, 0.058):
+            for bz in (0.212, 0.352):
+                add_cylinder(
+                    f"SideArmorBolt_{s_tag}_{int((bx+1)*100)}_{int(bz*100)}",
+                    (bx, side * 0.338, bz),
+                    0.005,
+                    0.006,
+                    mats["steel_brushed"],
+                    root,
+                    axis="Y",
+                    segments=8,
+                    bevel=0.001,
+                )
+
+        # Prominent Yellow-Collar + Red-Mushroom Hardware E-STOP (clearly visible in ISO & SIDE views!)
+        estop_x = 0.032
+        estop_z = 0.285
+        # Circular/beveled yellow guard shroud (matching Yarbo E-STOP!)
+        add_cylinder(f"EstopYellowBase_{s_tag}", (estop_x, side * 0.342, estop_z), 0.032, 0.018, mats["estop_yellow"], root, axis="Y", segments=24, bevel=0.003)
+        add_cylinder(f"EstopStem_{s_tag}", (estop_x, side * 0.354, estop_z), 0.013, 0.012, mats["chassis_dark"], root, axis="Y", segments=18, bevel=0.001)
+        add_cylinder(f"EstopMushroom_{s_tag}", (estop_x, side * 0.367, estop_z), 0.025, 0.020, mats["estop_red"], root, axis="Y", segments=24, bevel=0.007)
+
+        # Crisp Yellow/Black Warning Triangle Plate right beside E-STOP
+        add_warning_triangle_badge(f"EstopWarn_{s_tag}", (-0.036, side * 0.338, estop_z), side, mats, root)
+
+        # Subtle industrial lower chassis side rocker beam
+        add_box(f"SideRockerSkirt_{s_tag}", (0.0, side * 0.305, 0.165), (0.160, 0.056, 0.036), mats["steel_dark"], root, bevel=0.005)
+
+    # 4. 4WD Heavy-Duty Axle Tubes, Machined Hub Carriers & Suspension Struts
     for ax_name, ax_x in (("Front", 0.30), ("Rear", -0.30)):
         add_cylinder(f"{ax_name}AxleHousing", (ax_x, 0.0, 0.19), 0.036, 0.56, mats["steel_dark"], root, axis="Y", segments=24, bevel=0.002)
         for side in (-1.0, 1.0):
             s_tag = "L" if side > 0 else "R"
-            add_cylinder(f"{ax_name}HubCarrier_{s_tag}", (ax_x, side * 0.265, 0.19), 0.056, 0.050, mats["alu_profile"], root, axis="Y", segments=20, bevel=0.003)
-            # Suspension shock strut from axle to frame
+            add_cylinder(f"{ax_name}HubCarrier_{s_tag}", (ax_x, side * 0.262, 0.19), 0.054, 0.048, mats["panel_slate"], root, axis="Y", segments=20, bevel=0.003)
             add_cylinder(
                 f"{ax_name}Shock_{s_tag}",
-                (ax_x - 0.03 * (1 if ax_x > 0 else -1), side * 0.235, 0.33),
-                0.018,
-                0.24,
-                mats["estop_red"],
+                (ax_x - 0.03 * (1 if ax_x > 0 else -1), side * 0.232, 0.31),
+                0.017,
+                0.20,
+                mats["steel_dark"],
                 root,
-                rot_deg=(side * 12.0, 0.0, 0.0),
+                rot_deg=(side * 10.0, 0.0, 0.0),
                 segments=16,
             )
-            # Amber corner position marker LEDs on front/rear deck corners
-            add_box(
-                f"{ax_name}MarkerLed_{s_tag}",
-                (ax_x + (0.175 if ax_x > 0 else -0.175), side * 0.352, rz_top),
-                (0.045, 0.010, 0.018),
-                mats["led_amber"],
-                root,
-                bevel=0.002,
-            )
 
-    # 5. Rear Industrial Bumper, Power Port & Red Taillight Bar
-    add_box("RearBumper", (-0.485, 0.0, 0.29), (0.045, 0.56, 0.15), mats["graphite"], root, bevel=0.008)
-    add_box("RearHazardBar", (-0.509, 0.0, 0.25), (0.008, 0.44, 0.045), mats["hazard"], root, bevel=0.001, planar_uv=True)
+    # 5. Sculpted Rear Monolithic Bumper, Flush Taillights & Charging Port
+    add_box("RearBumper", (-0.484, 0.0, 0.335), (0.044, 0.50, 0.175), mats["graphite"], root, bevel=0.010)
+    add_box("RearRecessPanel", (-0.504, 0.0, 0.335), (0.010, 0.38, 0.095), mats["chassis_dark"], root, bevel=0.003)
+    add_box("RearChargePort", (-0.507, 0.0, 0.310), (0.012, 0.11, 0.046), mats["steel_dark"], root, bevel=0.003)
     for side in (-1.0, 1.0):
-        add_box(f"RearTaillight_{'L' if side > 0 else 'R'}", (-0.509, side * 0.19, 0.335), (0.012, 0.09, 0.024), mats["estop_red"], root, bevel=0.002)
+        add_box(f"RearTaillight_{'L' if side > 0 else 'R'}", (-0.505, side * 0.175, 0.385), (0.010, 0.10, 0.018), mats["estop_red"], root, bevel=0.003)
 
-    # 6. Heavy-Duty Front Quick-Hitch & Dual Hydraulic Lift Linkage ([0.50, 0.0, 0.28])
+    # 6. Heavy-Duty Yarbo-Style Front Quick-Hitch Bulkhead + Twin Forged Power Lift Arms ([0.50, 0.0, 0.28])
     hx_m, hy_m, hz_m = cfg["modules"]["drive_base"]["front_hitch_xyz_m"]
-    add_box("QuickHitchPlate", (hx_m - 0.01, hy_m, hz_m + 0.02), (0.036, 0.40, 0.26), mats["steel_dark"], root, bevel=0.005)
+    # Massive matte-black bolted front hitch bulkhead integrating into the chassis nose
+    add_box("QuickHitchBulkhead", (hx_m - 0.028, hy_m, hz_m + 0.025), (0.068, 0.44, 0.29), mats["graphite"], root, bevel=0.008)
+    add_box("QuickHitchFacePlate", (hx_m + 0.006, hy_m, hz_m + 0.015), (0.024, 0.38, 0.24), mats["steel_dark"], root, bevel=0.004)
+    # Cross stabilizer bar between the two hitch arms
+    add_cylinder("HitchCrossShaft", (hx_m + 0.072, 0.0, hz_m + 0.088), 0.018, 0.36, mats["steel_dark"], root, axis="Y", segments=20, bevel=0.002)
+
     for side in (-1.0, 1.0):
         s_tag = "L" if side > 0 else "R"
-        # Lower & upper twin quick-hitch parallel arms
-        add_box(f"HitchLowerArm_{s_tag}", (hx_m + 0.045, side * 0.15, hz_m - 0.075), (0.15, 0.032, 0.038), mats["steel_dark"], root, rot_deg=(0, 8, 0), bevel=0.003)
-        add_box(f"HitchUpperArm_{s_tag}", (hx_m + 0.045, side * 0.15, hz_m + 0.085), (0.14, 0.028, 0.032), mats["steel_dark"], root, rot_deg=(0, -6, 0), bevel=0.003)
-        # Hydraulic lift piston cylinder (black barrel + bright chrome rod)
-        add_cylinder(f"HitchHydroBarrel_{s_tag}", (hx_m - 0.01, side * 0.10, hz_m + 0.115), 0.020, 0.15, mats["chassis_dark"], root, rot_deg=(0, 52, 0), segments=18)
-        add_cylinder(f"HitchHydroRod_{s_tag}", (hx_m + 0.05, side * 0.10, hz_m + 0.065), 0.011, 0.11, mats["chain_steel"], root, rot_deg=(0, 52, 0), segments=16)
-        # Quick-lock clevis pins
-        add_cylinder(f"HitchPin_{s_tag}", (hx_m + 0.095, side * 0.15, hz_m - 0.08), 0.014, 0.06, mats["estop_yellow"], root, axis="Y", segments=16)
+        arm_y = side * 0.155
+        # Forged side clevis mounting ears
+        add_box(f"HitchClevisTop_{s_tag}", (hx_m + 0.016, arm_y, hz_m + 0.095), (0.056, 0.044, 0.056), mats["panel_slate"], root, bevel=0.004)
+        add_box(f"HitchClevisBot_{s_tag}", (hx_m + 0.016, arm_y, hz_m - 0.075), (0.056, 0.048, 0.056), mats["panel_slate"], root, bevel=0.004)
+        # Two powerful forged parallel lift arms (upper + lower angled beams)
+        add_box(f"HitchUpperArm_{s_tag}", (hx_m + 0.068, arm_y, hz_m + 0.068), (0.165, 0.034, 0.042), mats["steel_dark"], root, rot_deg=(0, 18, 0), bevel=0.005)
+        add_box(f"HitchLowerArm_{s_tag}", (hx_m + 0.070, arm_y, hz_m - 0.082), (0.175, 0.038, 0.046), mats["steel_dark"], root, rot_deg=(0, 10, 0), bevel=0.005)
+        # Diagonal hydraulic lift cylinder (matte-black barrel + gleaming chrome piston rod)
+        add_cylinder(f"HitchHydroBarrel_{s_tag}", (hx_m + 0.012, side * 0.095, hz_m + 0.105), 0.022, 0.145, mats["chassis_dark"], root, rot_deg=(0, 56, 0), segments=18)
+        add_cylinder(f"HitchHydroRod_{s_tag}", (hx_m + 0.068, side * 0.095, hz_m + 0.055), 0.012, 0.105, mats["chrome"], root, rot_deg=(0, 56, 0), segments=16)
+        # Machined steel pivot pins + yellow quick-lock release pin
+        add_cylinder(f"HitchPivotPinTop_{s_tag}", (hx_m + 0.016, arm_y, hz_m + 0.095), 0.013, 0.062, mats["steel_brushed"], root, axis="Y", segments=16)
+        add_cylinder(f"HitchLockPin_{s_tag}", (hx_m + 0.125, arm_y, hz_m - 0.088), 0.014, 0.064, mats["estop_yellow"], root, axis="Y", segments=16)
+
+    # Curved flexible black power/data umbilical conduit running from front bulkhead to attachment coupler
+    add_curved_cable(
+        "HitchUmbilicalCable_R",
+        [
+            (hx_m - 0.01, -0.05, hz_m + 0.14),
+            (hx_m + 0.03, -0.07, hz_m + 0.18),
+            (hx_m + 0.08, -0.06, hz_m + 0.16),
+            (hx_m + 0.11, -0.04, hz_m + 0.11),
+        ],
+        0.011,
+        mats["cable_rubber"],
+        root,
+    )
 
     return root
 
 
 # ---------------------------------------------------------------------------
-# Off-Road 38 cm Wheel with Deep Treads + Winter Steel Snow Chains
+# Off-Road 38 cm Wheel with Deep Treads + Winter Steel Snow Chains (Preserved!)
 # ---------------------------------------------------------------------------
 def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -> bpy.types.Object:
     dims = cfg["modules"]["drive_base"]["dimensions_m"]
@@ -604,9 +885,8 @@ def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]
     # Main rubber tire carcass
     add_cylinder("TireCarcass", (0.0, 0.0, 0.0), r_tire, width * 0.92, mats["rubber"], root, axis="Y", segments=36, bevel=0.018)
 
-    # Deep-dish 5-spoke silver alloy rim (dark inner drum + outer silver lip + 5 bold spokes + chrome lugs!)
+    # Deep-dish 5-spoke machined alloy rim
     add_cylinder("RimInnerDrum", (0.0, 0.0, 0.0), r_rim * 0.96, width * 0.62, mats["chassis_dark"], root, axis="Y", segments=28, bevel=0.002)
-    # Outer silver rim bead ring on both sides
     for s_tag, sy in (("L", width * 0.42), ("R", -width * 0.42)):
         bm_lip = bmesh.new()
         n_lip = 32
@@ -628,7 +908,6 @@ def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]
                 j2 = (j + 1) % 8
                 bm_lip.faces.new((a[j], b[j], b[j2], a[j2]))
         _finish_mesh(f"RimLip_{s_tag}", bm_lip, mats["rim_silver"], root, smooth=True)
-    # 5 bold sculpted alloy spokes spanning both sides
     for sp_i in range(5):
         ang = sp_i * math.tau / 5.0
         sx = math.cos(ang) * (r_rim * 0.54)
@@ -650,7 +929,7 @@ def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]
         lz = math.sin(ang) * r_rim * 0.25
         add_cylinder(f"LugBolt_{k}", (lx, 0.0, lz), 0.006, width * 0.98, mats["chain_steel"], root, axis="Y", segments=6, bevel=0.001)
 
-    # 18 sculpted knobby off-road tire tread lugs around circumference (alternating chevron pairs)
+    # 18 sculpted knobby off-road tire tread lugs around circumference
     n_lugs = 18
     for i in range(n_lugs):
         ang = i * math.tau / n_lugs
@@ -670,13 +949,12 @@ def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]
                 bevel=0.002,
             )
 
-    # Metallic winter snow chains: 2 tensioning sidewall rings + 10 diagonal steel cross-chains!
+    # Metallic winter snow chains: 2 tensioning sidewall rings + 10 diagonal steel cross-chains
     for s_tag, sy in (("SideL", width * 0.505), ("SideR", -width * 0.505)):
         bm = bmesh.new()
         n_ring = 28
         r_ring = r_outer * 0.76
         tube_r = 0.0055
-        # Build clean polygonal torus ring around Y axis
         ring_loops = []
         for i in range(n_ring):
             th = i * math.tau / n_ring
@@ -702,7 +980,6 @@ def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]
         ang = c_i * math.tau / n_chains
         cx = math.cos(ang) * (r_outer + 0.002)
         cz = math.sin(ang) * (r_outer + 0.002)
-        # Diagonal cross-chain bar across tread + sidewall radial tension link
         add_box(
             f"ChainCross_{c_i}",
             (cx, 0.0, cz),
@@ -729,7 +1006,7 @@ def build_wheel_chained(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# Module 2: PerceptionDeck (Red Armored Box + 360 LiDAR + Heated Cameras + LED)
+# Module 2: PerceptionDeck (Noble Burgundy Yarbo Hull + Panoramic Sensor Mask + Roof Suite)
 # ---------------------------------------------------------------------------
 def build_perception_deck_shell(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -> bpy.types.Object:
     root = bpy.data.objects.new("PerceptionDeckShell", None)
@@ -737,98 +1014,87 @@ def build_perception_deck_shell(mats: dict[str, bpy.types.Material], cfg: dict[s
 
     p_cfg = cfg["modules"]["perception_deck"]
     dims = p_cfg["dimensions_m"]
-    length = float(dims["length"])  # 0.88
-    width = float(dims["width"])    # 0.66
-    height = float(dims["height"])  # 0.34
-    z_bot = float(dims["z_bottom"]) # 0.52
-    zc = z_bot + height * 0.5       # 0.69
+    z_bot = float(dims["z_bottom"])  # 0.52
+    z_roof = 0.896                   # Clean Yarbo roof height; LiDAR window sits cleanly at z=0.92!
 
-    # 1. Four black vibration-isolator feet seating PerceptionDeck cleanly onto the 40x40 frame
-    for fx in (-0.34, 0.34):
-        for fy in (-0.27, 0.27):
-            add_cylinder(f"IsoMount_{int(fx*10)}_{int(fy*10)}", (fx, fy, z_bot + 0.008), 0.032, 0.022, mats["rubber"], root, axis="Z", segments=16)
+    # 1. Sculpted Faceted Yarbo Burgundy-Red Main Hull (multi-station automotive loft!)
+    # Cross-section stays strictly inside x <= 0.436 so FrontCamera at (0.46, +0.26, 0.86) is 100% clear,
+    # and |y| <= 0.330 so flush LeftCamera/RightCamera at (0.12, +-0.34, 0.72) are 100% clear!
+    def _yarbo_ring(x_val: float, y_base: float, y_mid: float, y_top: float, z0: float, z_mid_lo: float, z_mid_hi: float, z_sh: float, z_hi: float) -> list[tuple[float, float, float]]:
+        return [
+            (x_val, -y_base, z0),
+            (x_val, y_base, z0),
+            (x_val, y_mid, z_mid_lo),
+            (x_val, y_mid, z_mid_hi),
+            (x_val, y_top + 0.032, z_sh),
+            (x_val, y_top, z_hi),
+            (x_val, -y_top, z_hi),
+            (x_val, -(y_top + 0.032), z_sh),
+            (x_val, -y_mid, z_mid_hi),
+            (x_val, -y_mid, z_mid_lo),
+        ]
 
-    # 2. Main V2 chamfered armored crimson enclosure
-    add_octagonal_hull(
-        "RedArmoredHull",
-        (0.0, 0.0, zc),
-        (length, width, height - 0.02),
-        chamfer=0.068,
-        mat=mats["crimson_red"],
-        parent=root,
-        bevel=0.008,
-    )
+    hull_rings = [
+        # Rear beveled tail face
+        _yarbo_ring(-0.442, 0.245, 0.285, 0.215, z_bot + 0.032, 0.592, 0.772, 0.855, 0.878),
+        # Rear shoulder inflection
+        _yarbo_ring(-0.375, 0.300, 0.330, 0.252, z_bot + 0.008, 0.575, 0.780, 0.878, z_roof),
+        # Mid-body full automotive section (|y| = 0.330)
+        _yarbo_ring(0.280, 0.300, 0.330, 0.258, z_bot + 0.008, 0.575, 0.785, 0.880, z_roof),
+        # Broad muscular Yarbo front cheek carrying the wraparound panoramic sensor visor cleanly!
+        _yarbo_ring(0.395, 0.285, 0.320, 0.268, z_bot + 0.012, 0.585, 0.790, 0.878, z_roof - 0.002),
+        # Front nose framing the panoramic mask cleanly around y = +-0.285 (x_max = 0.432 -> clear of FrontCamera x=0.46!)
+        _yarbo_ring(0.432, 0.245, 0.292, 0.248, z_bot + 0.052, 0.625, 0.795, 0.874, 0.892),
+    ]
+    add_lofted_hull("BurgundyYarboHull", hull_rings, mats["crimson_red"], root, bevel=0.009, bevel_segments=2)
 
-    # Lower dark aluminum skid trim skirt around bottom of red box
-    add_box("LowerBezelSkirt", (0.0, 0.0, z_bot + 0.028), (length * 0.94, width * 0.95, 0.044), mats["graphite"], root, bevel=0.006)
+    # Dark sculpted lower chin recess & perimeter shadow-gap collar seating onto DriveBase
+    add_box("LowerBlackTrimCollar", (-0.015, 0.0, z_bot + 0.016), (0.82, 0.62, 0.026), mats["chassis_dark"], root, bevel=0.005)
+    add_box("FrontChinInset", (0.414, 0.0, 0.592), (0.048, 0.40, 0.088), mats["chassis_dark"], root, rot_deg=(0, 14, 0), bevel=0.008)
+    for cy_dot in (-0.13, 0.0, 0.13):
+        add_cylinder(f"ChinSensor_{int(cy_dot*100)}", (0.438, cy_dot, 0.595), 0.009, 0.008, mats["visor_black"], root, axis="X", segments=16)
 
-    # 3. Recessed black front sensor grille & optical bay (matches concept_render.jpg + proto)
-    add_box("FrontSensorBay", (length * 0.485, 0.0, zc - 0.02), (0.045, 0.42, 0.16), mats["chassis_dark"], root, bevel=0.005)
-    # Cooling fins inside front bay
-    for k in range(-3, 4):
-        add_box(f"FrontGrilleFin_{k}", (length * 0.506, k * 0.038, zc - 0.02), (0.012, 0.010, 0.115), mats["steel_dark"], root, bevel=0.001)
-
-    # 4. Side recessed maintenance doors, black latches, flush side cameras, hazard stripes & badges
+    # Side automotive panel seam & crisp satin-white "PERCEPTION MODULE" typography (clear of seams!)
     for side in (-1.0, 1.0):
         s_tag = "L" if side > 0 else "R"
-        # Side dark panel seam / latch housings (positioned clear of x=0.12 side camera bay!)
-        add_box(f"SideLatch1_{s_tag}", (-0.24, side * (width * 0.495), zc + 0.01), (0.062, 0.016, 0.11), mats["chassis_dark"], root, bevel=0.003)
-        add_box(f"SideLatch2_{s_tag}", (-0.04, side * (width * 0.495), zc + 0.01), (0.062, 0.016, 0.11), mats["chassis_dark"], root, bevel=0.003)
-        # Side hazard warning strip
-        add_box(
-            f"SideHazard_{s_tag}",
-            (-0.04, side * (width * 0.498), z_bot + 0.072),
-            (0.24, 0.006, 0.032),
-            mats["hazard"],
+        # Clean vertical service-bay parting groove positioned cleanly ahead of lettering and behind side camera
+        add_box(f"SidePanelSeamV_{s_tag}", (0.035, side * 0.329, 0.678), (0.005, 0.004, 0.195), mats["crimson_dark"], root, bevel=0.001)
+        # Crisp 3D embossed industrial lettering "PERCEPTION MODULE" cleanly centered in rear-lower burgundy panel!
+        txt_rot = (90.0, 0.0, 0.0) if side < 0 else (90.0, 0.0, 180.0)
+        add_3d_text_mesh(
+            f"PerceptionLabel_{s_tag}",
+            "PERCEPTION MODULE",
+            (-0.175, side * 0.3315, 0.628),
+            txt_rot,
+            0.040,
+            mats["text_white"],
             root,
-            bevel=0.001,
-            planar_uv=True,
+            extrude=0.0012,
+            space_char=1.08,
+            scale_x=0.72,
         )
-        # Sensor badge plate ("АНАЛИЗАТОР / SENSORS"), tucked cleanly ahead of flush side camera
-        add_box(
-            f"SensorLabel_{s_tag}",
-            (0.29, side * (width * 0.496), zc + 0.005),
-            (0.155, 0.006, 0.064),
-            mats["label_sensors"],
-            root,
-            bevel=0.001,
-            planar_uv=True,
-        )
-        # Side RGB status bar indicator
-        add_box(f"SideStatusLed_{s_tag}", (0.29, side * (width * 0.48), zc + 0.088), (0.105, 0.012, 0.014), mats["led_cyan"], root, bevel=0.002)
 
-        # Flush Side Camera housing embedded into left/right bevel & side wall at [0.12, ±0.34, 0.72] (-15 deg down)
+        # Flush Recessed Side Camera Pod (`LeftCamera`/`RightCamera` at [0.12, +-0.34, 0.72], -15 deg down)
+        # Strictly inside |y| <= 0.334 so USD camera origin at |y| = 0.340 has ZERO occlusion!
         sc_key = "left_camera" if side > 0 else "right_camera"
         sc_cfg = p_cfg["sensors"].get(sc_key, {})
-        scx, scy, scz = sc_cfg.get("mount_xyz_m", [0.12, side * 0.34, 0.72])
+        scx, scy, scz = [float(v) for v in sc_cfg.get("mount_xyz_m", [0.12, side * 0.34, 0.72])]
         sc_pitch = abs(float(sc_cfg.get("pitch_deg", -15.0)))
-        # Recessed matte-graphite bezel embedded flush in side armor (stops inside |y|=0.335, behind cam origin ±0.34)
         add_box(
-            f"SideCamBezel_{s_tag}",
-            (scx, side * (width * 0.489), scz + 0.018),
-            (0.084, 0.026, 0.086),
-            mats["chassis_dark"],
+            f"SideCamFlushBezel_{s_tag}",
+            (scx, side * 0.324, scz + 0.004),
+            (0.074, 0.016, 0.052),
+            mats["visor_trim"],
             root,
-            bevel=0.004,
+            bevel=0.006,
         )
-        # Flush upper chamfer fairing fused seamlessly from bezel top into the 45-deg octagonal roof bevel
-        add_box(
-            f"SideCamChamferCowl_{s_tag}",
-            (scx, side * (width * 0.468), scz + 0.056),
-            (0.082, 0.036, 0.028),
-            mats["chassis_dark"],
-            root,
-            rot_deg=(side * 45.0, 0.0, 0.0),
-            bevel=0.003,
-        )
-        # Machined brushed-aluminum lens ring & recessed wide-angle optical glass aimed outward & -15 deg down
         lens_rot_x = 90.0 - side * sc_pitch
         add_cylinder(
             f"SideCamRing_{s_tag}",
             (scx, side * (abs(scy) - 0.010), scz),
-            0.021,
-            0.010,
-            mats["alu_profile"],
+            0.017,
+            0.008,
+            mats["lens_ring"],
             root,
             rot_deg=(lens_rot_x, 0.0, 0.0),
             segments=24,
@@ -837,167 +1103,194 @@ def build_perception_deck_shell(mats: dict[str, bpy.types.Material], cfg: dict[s
         add_cylinder(
             f"SideCamLens_{s_tag}",
             (scx, side * (abs(scy) - 0.008), scz),
-            0.015,
-            0.008,
+            0.0125,
+            0.006,
             mats["lens_glass"],
             root,
             rot_deg=(lens_rot_x, 0.0, 0.0),
             segments=24,
             bevel=0.001,
         )
-        # Subtle cyan optical-heater indicator dot right beside the side lens
-        add_box(
-            f"SideCamStatusDot_{s_tag}",
-            (scx - 0.026, side * (abs(scy) - 0.008), scz + 0.024),
-            (0.008, 0.006, 0.008),
-            mats["led_cyan"],
+
+    # 2. Full-Width Glossy Black Panoramic Front Sensor Mask (Visor) — Seamless Wraparound, ZERO MAST!
+    # Conforms cleanly to the burgundy front shoulder slope so there is zero red/black clipping notch,
+    # while staying strictly behind x <= 0.442 (x <= 0.432 at |y|=0.26) -> FrontCamera [0.46, +0.26, 0.86] is 100% clear!
+    bm_visor = bmesh.new()
+    # Bottom (z=0.794) and Top (z=0.870) wraparound contour points hugging 4 mm proud of BurgundyYarboHull
+    visor_profile = [
+        # (x_bot, y_bot, x_top, y_top)
+        (0.355, -0.326, 0.348, -0.278),
+        (0.398, -0.320, 0.392, -0.274),
+        (0.426, -0.296, 0.420, -0.260),
+        (0.437, -0.220, 0.431, -0.205),
+        (0.442, 0.000, 0.436, 0.000),
+        (0.437, 0.220, 0.431, 0.205),
+        (0.426, 0.296, 0.420, 0.260),
+        (0.398, 0.320, 0.392, 0.274),
+        (0.355, 0.326, 0.348, 0.278),
+    ]
+    z_v_lo, z_v_hi = 0.794, 0.870
+    v_depth = 0.042
+    visor_rings = []
+    for xb, yb, xt, yt in visor_profile:
+        iv_b = Vector((0.26 - xb, -yb)).normalized()
+        iv_t = Vector((0.26 - xt, -yt)).normalized()
+        ixb, iyb = xb + iv_b.x * v_depth, yb + iv_b.y * v_depth
+        ixt, iyt = xt + iv_t.x * v_depth, yt + iv_t.y * v_depth
+        # Mid-outer beveled points slightly proud for crisp glossy automotive curvature
+        xm_lo, ym_lo = xb * 0.88 + xt * 0.12, yb * 0.88 + yt * 0.12
+        xm_hi, ym_hi = xb * 0.12 + xt * 0.88, yb * 0.12 + yt * 0.88
+        visor_rings.append([
+            bm_visor.verts.new((ixb, iyb, z_v_lo)),
+            bm_visor.verts.new((xm_lo, ym_lo, z_v_lo + 0.007)),
+            bm_visor.verts.new((xm_hi, ym_hi, z_v_hi - 0.007)),
+            bm_visor.verts.new((ixt, iyt, z_v_hi)),
+        ])
+    for i in range(len(visor_rings) - 1):
+        a, b = visor_rings[i], visor_rings[i + 1]
+        for k in range(4):
+            k2 = (k + 1) % 4
+            bm_visor.faces.new((a[k], b[k], b[k2], a[k2]))
+    bm_visor.faces.new(tuple(reversed(visor_rings[0])))
+    bm_visor.faces.new(tuple(visor_rings[-1]))
+    _finish_mesh("PanoramicSensorMask", bm_visor, mats["visor_black"], root, bevel=0.004, bevel_segments=2, smooth=False)
+
+    # Sculpted satin-graphite bezel surround framing the panoramic visor seamlessly into the burgundy hull
+    add_box("VisorFrameLipBot", (0.432, 0.0, z_v_lo - 0.002), (0.022, 0.560, 0.009), mats["visor_trim"], root, bevel=0.003)
+    add_box("VisorFrameLipTop", (0.425, 0.0, z_v_hi + 0.002), (0.020, 0.505, 0.008), mats["visor_trim"], root, bevel=0.003)
+
+    # Embedded Flush Wide-Angle Lenses inside the Panoramic Black Sensor Mask:
+    # (A) Front-Right (+Y = +0.26, viewer's right in Front View) = FrontCamera lens (`[0.46, +0.26, 0.86]`, pitch -20 deg!)
+    # (B) Front-Left (-Y = -0.26) = Symmetric corner wide-angle lens
+    fc_cfg = p_cfg["sensors"]["front_camera"]
+    fcx, fcy, fcz = [float(v) for v in fc_cfg["mount_xyz_m"]]  # [0.46, +0.26, 0.86]
+    fc_pitch = abs(float(fc_cfg.get("pitch_deg", -20.0)))
+    for side in (-1.0, 1.0):
+        s_tag = "L" if side > 0 else "R"
+        ly = side * 0.242  # Tucked flush inside the glossy visor bezel directly behind FrontCamera y=+0.26!
+        lx = fcx - 0.031   # 0.429 -> strictly behind USD FrontCamera origin (0.46) with 3.1 cm clearance!
+        lz = 0.834         # Centered vertically inside panoramic mask [0.794..0.870]
+        add_cylinder(
+            f"VisorCornerRing_{s_tag}",
+            (lx, ly, lz),
+            0.0185,
+            0.010,
+            mats["lens_ring"],
             root,
+            rot_deg=(0.0, 90.0 + fc_pitch * 0.4, side * 14.0),
+            segments=24,
+            bevel=0.002,
+        )
+        add_cylinder(
+            f"VisorCornerGlass_{s_tag}",
+            (lx + 0.004, ly, lz - 0.001),
+            0.013,
+            0.006,
+            mats["lens_glass"],
+            root,
+            rot_deg=(0.0, 90.0 + fc_pitch * 0.4, side * 14.0),
+            segments=24,
+            bevel=0.001,
+        )
+        # Outer wraparound cheek optics flush inside the seamless black visor wings
+        add_cylinder(
+            f"VisorWrapOptic_{s_tag}",
+            (0.382, side * 0.296, 0.832),
+            0.0135,
+            0.008,
+            mats["lens_ring"],
+            root,
+            rot_deg=(90.0 - side * 26.0, 0.0, side * -58.0),
+            segments=20,
+            bevel=0.002,
+        )
+        add_cylinder(
+            f"VisorWrapGlass_{s_tag}",
+            (0.384, side * 0.299, 0.832),
+            0.0095,
+            0.005,
+            mats["lens_glass"],
+            root,
+            rot_deg=(90.0 - side * 26.0, 0.0, side * -58.0),
+            segments=20,
             bevel=0.001,
         )
 
-    # Front nose badge plate
-    add_box("FrontSensorLabel", (length * 0.48, 0.0, zc + 0.095), (0.006, 0.24, 0.056), mats["label_sensors"], root, rot_deg=(0, -14, 0), bevel=0.001, planar_uv=True)
+    # (C) Center Twin Stereo Depth Cameras & Optical Recess inside the Panoramic Mask
+    add_box("VisorCenterWindow", (0.439, 0.0, 0.834), (0.012, 0.175, 0.044), mats["visor_trim"], root, bevel=0.004)
+    for dy in (-0.038, 0.038):
+        c_tag = "L" if dy > 0 else "R"
+        add_cylinder(f"VisorStereoRing_{c_tag}", (0.441, dy, 0.834), 0.0145, 0.009, mats["lens_ring"], root, axis="X", segments=24, bevel=0.002)
+        add_cylinder(f"VisorStereoGlass_{c_tag}", (0.443, dy, 0.834), 0.010, 0.006, mats["lens_glass"], root, axis="X", segments=24, bevel=0.001)
+    add_cylinder("VisorCenterDot", (0.443, 0.0, 0.834), 0.0045, 0.005, mats["led_cyan"], root, axis="X", segments=14)
 
-    # 5. Top anodized compute deck plate + CNC heatsink + GNSS dome + RTK whip antenna + corner cameras
-    z_roof = z_bot + height - 0.005  # ~0.855
-    add_box("TopEquipmentPlate", (-0.02, 0.0, z_roof), (0.72, 0.46, 0.016), mats["graphite"], root, bevel=0.003)
-    # Compute heatsink fins
-    for i in range(7):
-        add_box(f"ComputeFin_{i}", (-0.16 + i * 0.024, 0.0, z_roof + 0.018), (0.009, 0.16, 0.024), mats["alu_profile"], root, bevel=0.001)
-    # GNSS ceramic puck & RTK vertical antenna
-    add_cylinder("GnssPuck", (-0.06, -0.15, z_roof + 0.018), 0.045, 0.024, mats["gnss_white"], root, axis="Z", segments=24, bevel=0.005)
-    add_cylinder("RtkBase", (0.04, 0.15, z_roof + 0.020), 0.018, 0.032, mats["steel_dark"], root, axis="Z", segments=16)
-    add_cylinder("RtkAntenna", (0.04, 0.15, z_roof + 0.105), 0.006, 0.165, mats["chassis_dark"], root, axis="Z", segments=12, radius2=0.004)
-    # Rear auxiliary perception camera pod (matching concept_render_proto.jpg)
-    add_box("RearAuxCamPod", (-0.34, 0.14, z_roof + 0.028), (0.070, 0.085, 0.044), mats["chassis_dark"], root, bevel=0.005)
-    add_cylinder("RearAuxCamLens", (-0.376, 0.14, z_roof + 0.028), 0.014, 0.012, mats["lens_glass"], root, axis="X", segments=18)
+    # 3. Sleek Thin Central LED Status Bar right below the Panoramic Mask (synced with `LedStatusBar` in USD!)
+    add_box("LedBarHousing", (0.435, 0.0, 0.742), (0.018, 0.184, 0.018), mats["visor_trim"], root, bevel=0.003)
+    add_box("LedStatusBarVisual", (0.443, 0.0, 0.742), (0.006, 0.164, 0.010), mats["led_green"], root, bevel=0.002)
 
-    # 6. 360-deg Ouster/Velodyne LiDAR Turret at mount_xyz_m [0.24, 0.0, 0.92]
-    lx, ly, lz = p_cfg["sensors"]["lidar_360"]["mount_xyz_m"]
-    add_cylinder("LidarPedestal", (lx, ly, z_roof + 0.022), 0.046, 0.036, mats["steel_dark"], root, axis="Z", segments=28, bevel=0.003)
-    add_cylinder("LidarBaseRing", (lx, ly, lz - 0.026), 0.052, 0.018, mats["alu_profile"], root, axis="Z", segments=32, bevel=0.002)
-    add_cylinder("LidarOpticalWindow", (lx, ly, lz), 0.049, 0.038, mats["lidar_glass"], root, axis="Z", segments=36, bevel=0.001)
-    add_cylinder("LidarTopCap", (lx, ly, lz + 0.028), 0.052, 0.018, mats["alu_profile"], root, axis="Z", segments=32, bevel=0.004)
-    # Glowing cyan LiDAR accent ring
-    add_cylinder("LidarStatusRing", (lx, ly, lz + 0.019), 0.0525, 0.005, mats["led_cyan"], root, axis="Z", segments=32, bevel=0.0)
+    # 4. Clean Burgundy Roof Suite (EXACTLY matching docs/concept_render_yarbo.jpg!):
+    # (A) Front 360-deg Ouster LiDAR at mount_xyz_m [0.24, 0.0, 0.92]
+    lx, ly, lz = [float(v) for v in p_cfg["sensors"]["lidar_360"]["mount_xyz_m"]]
+    add_cylinder("LidarMountCollar", (lx, ly, z_roof + 0.005), 0.054, 0.014, mats["visor_trim"], root, axis="Z", segments=32, bevel=0.003)
+    add_cylinder("LidarLowerRing", (lx, ly, lz - 0.012), 0.048, 0.012, mats["alu_profile"], root, axis="Z", segments=36, bevel=0.002)
+    add_cylinder("LidarOpticalWindow", (lx, ly, lz + 0.008), 0.046, 0.032, mats["lidar_glass"], root, axis="Z", segments=36, bevel=0.001)
+    add_cylinder("LidarStatusRing", (lx, ly, lz + 0.025), 0.0472, 0.004, mats["led_green"], root, axis="Z", segments=36, bevel=0.0)
+    add_cylinder("LidarTopCap", (lx, ly, lz + 0.035), 0.048, 0.016, mats["alu_profile"], root, axis="Z", segments=36, bevel=0.004)
 
-    # 7. Low-Profile Corner Roof RealSense D455 (`FrontCamera` at [0.46, +0.26, 0.86], pitch -20 deg, NO tall mast!)
-    fc_cfg = p_cfg["sensors"]["front_camera"]
-    fcx, fcy, fcz = [float(v) for v in fc_cfg["mount_xyz_m"]]
-    fc_pitch = abs(float(fc_cfg.get("pitch_deg", -20.0)))
-    # Integrated low-profile machined corner plinth sitting cleanly inside the red roof bevel (behind camera origin x=0.46)
-    add_box(
-        "FrontCamRoofSaddle",
-        (fcx - 0.084, fcy - 0.034, z_roof - 0.010),
-        (0.092, 0.112, 0.044),
-        mats["graphite"],
-        root,
-        bevel=0.006,
-    )
-    add_box(
-        "FrontCamNeckSupport",
-        (fcx - 0.052, fcy - 0.010, z_roof - 0.002),
-        (0.044, 0.096, 0.042),
-        mats["chassis_dark"],
-        root,
-        rot_deg=(0.0, 12.0, 0.0),
-        bevel=0.004,
-    )
-    # Compact Intel RealSense D455 stereo bar (front face sits ~1.5 cm behind USD camera origin x=0.46!)
-    pod_x = fcx - 0.044
-    pod_z = fcz + 0.006
-    add_box(
-        "FrontCamBody",
-        (pod_x, fcy, pod_z),
-        (0.044, 0.116, 0.032),
-        mats["chassis_dark"],
-        root,
-        rot_deg=(0.0, fc_pitch, 0.0),
-        bevel=0.005,
-    )
-    add_box(
-        "FrontCamFrontPlate",
-        (pod_x + 0.020, fcy, pod_z - 0.007),
-        (0.008, 0.104, 0.024),
-        mats["alu_profile"],
-        root,
-        rot_deg=(0.0, fc_pitch, 0.0),
-        bevel=0.002,
-    )
-    # Sleek low-profile heated crimson rain/snow brow hood (stops at x <= 0.445, zero lens occlusion!)
-    add_box(
-        "FrontCamVisor",
-        (pod_x + 0.005, fcy, pod_z + 0.018),
-        (0.052, 0.122, 0.007),
-        mats["crimson_red"],
-        root,
-        rot_deg=(0.0, fc_pitch, 0.0),
-        bevel=0.002,
-    )
-    for dy in (-0.034, 0.0, 0.034):
-        add_cylinder(
-            f"FrontCamLens_{int(round(dy * 1000))}",
-            (pod_x + 0.023, fcy + dy, pod_z - 0.008),
-            0.0095,
-            0.008,
-            mats["lens_glass"],
-            root,
-            rot_deg=(0.0, 90.0 + fc_pitch, 0.0),
-            segments=20,
-        )
-    add_box(
-        "FrontCamHeaterLed",
-        (pod_x + 0.022, fcy + 0.046, pod_z - 0.006),
-        (0.006, 0.007, 0.007),
-        mats["led_cyan"],
-        root,
-        rot_deg=(0.0, fc_pitch, 0.0),
-        bevel=0.001,
-    )
+    # (B) Twin White Mushroom RTK-GNSS Domes (clearly separated in ISO, FRONT, SIDE, and TOP views!)
+    for r_tag, rx, ry in (("RearL", -0.22, 0.145), ("MidR", -0.02, -0.145)):
+        add_cylinder(f"RtkGrommet_{r_tag}", (rx, ry, z_roof + 0.005), 0.026, 0.012, mats["chassis_dark"], root, axis="Z", segments=24, bevel=0.003)
+        add_cylinder(f"RtkStem_{r_tag}", (rx, ry, z_roof + 0.025), 0.014, 0.038, mats["visor_trim"], root, axis="Z", segments=20, bevel=0.002)
+        add_cylinder(f"RtkRing_{r_tag}", (rx, ry, z_roof + 0.044), 0.017, 0.006, mats["alu_profile"], root, axis="Z", segments=20, bevel=0.001)
+        add_cylinder(f"RtkDomeBase_{r_tag}", (rx, ry, z_roof + 0.051), 0.054, 0.012, mats["gnss_white"], root, axis="Z", segments=32, radius2=0.058, bevel=0.003)
+        add_sphere(f"RtkDomeCap_{r_tag}", (rx, ry, z_roof + 0.057), 0.058, mats["gnss_white"], root, scale=(1.0, 1.0, 0.38), u_seg=28, v_seg=14)
 
-    # 8. Front Upper LedStatusBar housing & Top Rear SafetyBeacon mount
-    add_box("LedBarHousing", (0.425, 0.0, z_roof - 0.025), (0.036, 0.34, 0.026), mats["chassis_dark"], root, bevel=0.004)
-    add_box("LedStatusBarVisual", (0.442, 0.0, z_roof - 0.025), (0.010, 0.30, 0.016), mats["led_cyan"], root, bevel=0.002)
-    add_cylinder("BeaconBase", (-0.30, 0.0, z_roof + 0.018), 0.042, 0.028, mats["chassis_dark"], root, axis="Z", segments=24, bevel=0.003)
-    add_cylinder("BeaconDomeVisual", (-0.30, 0.0, z_roof + 0.052), 0.034, 0.046, mats["led_amber"], root, axis="Z", segments=24, bevel=0.012, radius2=0.028)
+    # (C) Compact Low-Profile Orange Safety Beacon clearly distinct in ISO, SIDE, and TOP views!
+    bx, by = -0.33, -0.115
+    add_cylinder("BeaconBase", (bx, by, z_roof + 0.007), 0.030, 0.016, mats["chassis_dark"], root, axis="Z", segments=24, bevel=0.003)
+    add_cylinder("BeaconDomeVisual", (bx, by, z_roof + 0.029), 0.025, 0.030, mats["led_amber"], root, axis="Z", segments=24, bevel=0.009, radius2=0.021)
+
+    # Rear subtle cooling exhaust louver panel on back of burgundy shell
+    add_box("RearVentRecess", (-0.436, 0.0, 0.695), (0.014, 0.34, 0.145), mats["chassis_dark"], root, bevel=0.004)
+    for k in range(5):
+        add_box(f"RearVentSlat_{k}", (-0.441, 0.0, 0.642 + k * 0.026), (0.008, 0.30, 0.009), mats["panel_slate"], root, rot_deg=(0, 18, 0), bevel=0.001)
 
     return root
 
 
 # ---------------------------------------------------------------------------
-# Module 3A: Snow Plow + Rotary Auger Attachment (Priority #1, 0.92 m wide!)
+# Module 3A: Deep Purple Metallic Yarbo Snow Blower Attachment (0.92 m wide!)
 # ---------------------------------------------------------------------------
 def build_snow_plow_auger_shell(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -> bpy.types.Object:
     root = bpy.data.objects.new("SnowPlowAugerShell", None)
     bpy.context.collection.objects.link(root)
 
-    w = float(cfg["modules"]["attachments"]["snow_plow_auger"]["clearing_width_m"])  # 0.92
-    hw = w * 0.5  # 0.46
+    snow_cfg = cfg["modules"]["attachments"]["snow_plow_auger"]
+    w = float(snow_cfg["clearing_width_m"])  # 0.92
+    hw = w * 0.5                             # 0.46
+    ch_x, ch_y, ch_z = [float(v) for v in snow_cfg.get("chute_mount_xyz_m", [0.68, -0.22, 0.48])]
 
-    # 1. Rear quick-hitch coupler L-frame (mates seamlessly to DriveBase hitch at [0.50, 0.0, 0.28])
-    add_box("SnowHitchCoupler", (0.555, 0.0, 0.28), (0.065, 0.42, 0.28), mats["steel_dark"], root, bevel=0.005)
-    add_box("SnowGearbox", (0.605, 0.0, 0.24), (0.11, 0.26, 0.22), mats["graphite"], root, bevel=0.008)
+    # 1. Rear Quick-Hitch Receiver L-Frame & Drive Gearbox Housing (mates cleanly to DriveBase hitch at x=0.50..0.60)
+    add_box("SnowHitchCoupler", (0.560, 0.0, 0.275), (0.072, 0.42, 0.28), mats["steel_dark"], root, bevel=0.006)
+    add_box("SnowMainGearbox", (0.608, 0.0, 0.240), (0.115, 0.26, 0.23), mats["graphite"], root, bevel=0.008)
 
-    # 2. Curved heavy-gauge violet steel snow scoop shroud (x: 0.60..0.90, z: 0.04..0.47, width 0.92 m!)
+    # 2. Deep Royal-Purple Metallic Curved C-Shaped Snow Scoop Shroud (x: 0.59..0.91, z: 0.04..0.475, w=0.92 m)
     bm = bmesh.new()
-    # Curved C-shaped scoop profile in XZ plane (10 arc points from top front lip -> curved back -> bottom rear)
     arc_xz = [
-        (0.905, 0.465),
-        (0.760, 0.470),
-        (0.640, 0.435),
-        (0.595, 0.340),
-        (0.585, 0.230),
-        (0.605, 0.125),
-        (0.655, 0.058),
-        (0.755, 0.040),
+        (0.912, 0.468),
+        (0.765, 0.474),
+        (0.640, 0.440),
+        (0.592, 0.345),
+        (0.584, 0.230),
+        (0.605, 0.120),
+        (0.655, 0.055),
+        (0.760, 0.038),
     ]
     thick = 0.020
-    # Create extruded curved shell spanning y in [-hw + 0.015, +hw - 0.015]
-    inner_y = hw - 0.015
+    inner_y = hw - 0.016
     outer_pts_l, inner_pts_l = [], []
     outer_pts_r, inner_pts_r = [], []
-    for i, (px, pz) in enumerate(arc_xz):
-        # Compute inward normal toward scoop center (0.76, 0.24)
+    for px, pz in arc_xz:
         dv = Vector((0.76 - px, 0.24 - pz))
         if dv.length > 1e-6:
             dv.normalize()
@@ -1009,29 +1302,30 @@ def build_snow_plow_auger_shell(mats: dict[str, bpy.types.Material], cfg: dict[s
 
     n_a = len(arc_xz)
     for i in range(n_a - 1):
-        # Outer back/top face
         bm.faces.new((outer_pts_r[i], outer_pts_l[i], outer_pts_l[i + 1], outer_pts_r[i + 1]))
-        # Inner scoop cavity face
         bm.faces.new((inner_pts_l[i], inner_pts_r[i], inner_pts_r[i + 1], inner_pts_l[i + 1]))
-    # Cap top-front lip and bottom-front lip
     bm.faces.new((outer_pts_r[0], inner_pts_r[0], inner_pts_l[0], outer_pts_l[0]))
     bm.faces.new((inner_pts_r[-1], outer_pts_r[-1], outer_pts_l[-1], inner_pts_l[-1]))
-    # Side edges of shell
     for i in range(n_a - 1):
         bm.faces.new((outer_pts_l[i], inner_pts_l[i], inner_pts_l[i + 1], outer_pts_l[i + 1]))
         bm.faces.new((inner_pts_r[i], outer_pts_r[i], outer_pts_r[i + 1], inner_pts_r[i + 1]))
     _finish_mesh("ScoopCurvedShroud", bm, mats["violet_steel"], root, bevel=0.004, bevel_segments=2)
 
-    # 3. Heavy Flanged Side Cheek Plates (at y = ±0.452) with sculpted snow-cutter forward edge!
+    # Folded front top structural lip flange + 6 black carriage bolts (iconic Yarbo detail!)
+    add_box("ScoopTopFlange", (0.896, 0.0, 0.456), (0.036, w - 0.032, 0.044), mats["violet_steel"], root, rot_deg=(0, 8, 0), bevel=0.005)
+    for b_idx, by in enumerate((-0.34, -0.20, -0.07, 0.07, 0.20, 0.34)):
+        add_cylinder(f"ScoopTopBolt_{b_idx}", (0.916, by, 0.460), 0.007, 0.008, mats["chassis_dark"], root, axis="X", segments=8, bevel=0.001)
+
+    # 3. Sculpted Contoured Side Cheek Plates (at y = +-0.46) with Diagonal Yellow-Black Hazard Stripes & Skid Shoes
     cheek_xz = [
-        (0.585, 0.045),
-        (0.750, 0.032),
-        (0.922, 0.055),
-        (0.930, 0.165),
-        (0.915, 0.365),
-        (0.895, 0.472),
-        (0.720, 0.476),
-        (0.605, 0.430),
+        (0.585, 0.048),
+        (0.750, 0.030),
+        (0.915, 0.055),
+        (0.935, 0.145),
+        (0.928, 0.365),
+        (0.908, 0.474),
+        (0.725, 0.480),
+        (0.605, 0.435),
         (0.578, 0.280),
     ]
     for side in (-1.0, 1.0):
@@ -1050,66 +1344,53 @@ def build_snow_plow_auger_shell(mats: dict[str, bpy.types.Material], cfg: dict[s
                 bm.faces.new((v_in[i], v_out[i], v_out[i2], v_in[i2]))
             else:
                 bm.faces.new((v_out[i], v_in[i], v_in[i2], v_out[i2]))
-        _finish_mesh(f"ScoopCheek_{s_tag}", bm, mats["violet_steel"], root, bevel=0.004, bevel_segments=2)
+        _finish_mesh(f"ScoopCheek_{s_tag}", bm, mats["violet_steel"], root, bevel=0.005, bevel_segments=2)
 
-        # Heavy black hardened steel bottom skid shoe (wear runner)
-        add_box(f"SkidShoe_{s_tag}", (0.76, side * (hw - 0.010), 0.022), (0.30, 0.032, 0.028), mats["steel_dark"], root, bevel=0.005)
-        # Auger outer bearing hub boss on cheek plate
-        add_cylinder(f"AugerBearing_{s_tag}", (0.76, side * (hw + 0.008), 0.23), 0.042, 0.024, mats["steel_dark"], root, axis="Y", segments=20, bevel=0.003)
-        # Yellow/black safety stripe accent + Cyrillic decal ("СНЕГООЧИСТИТЕЛЬ")
-        add_box(
+        # Heavy black bolted lower wear skid shoe curving up the front bottom corner (matching Yarbo!)
+        add_box(f"SkidShoeBottom_{s_tag}", (0.765, side * (hw - 0.008), 0.022), (0.31, 0.034, 0.028), mats["chassis_dark"], root, bevel=0.005)
+        add_box(f"SkidShoeCorner_{s_tag}", (0.875, side * (hw + 0.005), 0.072), (0.095, 0.016, 0.095), mats["chassis_dark"], root, rot_deg=(0, -14, 0), bevel=0.005)
+        for k_b, (bx, bz) in enumerate(((0.855, 0.055), (0.892, 0.088))):
+            add_cylinder(f"SkidBolt_{s_tag}_{k_b}", (bx, side * (hw + 0.014), bz), 0.0065, 0.008, mats["steel_brushed"], root, axis="Y", segments=8)
+
+        # Auger outer bearing hub boss with 3 perimeter bolts
+        add_cylinder(f"AugerBearing_{s_tag}", (0.76, side * (hw + 0.008), 0.23), 0.044, 0.022, mats["steel_dark"], root, axis="Y", segments=24, bevel=0.003)
+        add_cylinder(f"AugerBearingCap_{s_tag}", (0.76, side * (hw + 0.017), 0.23), 0.022, 0.010, mats["panel_slate"], root, axis="Y", segments=20, bevel=0.002)
+
+        # Crisp Yellow-and-Black Diagonal Hazard Marking along the front vertical edge of BOTH cheek plates!
+        add_hazard_stripe_panel(
             f"ScoopHazard_{s_tag}",
-            (0.86, side * (hw + 0.003), 0.15),
-            (0.055, 0.005, 0.17),
-            mats["hazard"],
+            (0.892, side * (hw + 0.004), 0.275),
+            0.056,
+            0.265,
+            0.005,
+            side,
+            mats,
             root,
-            bevel=0.001,
-            planar_uv=True,
-        )
-        add_box(
-            f"ScoopLabel_{s_tag}",
-            (0.73, side * (hw + 0.003), 0.365),
-            (0.21, 0.005, 0.068),
-            mats["label_snow"],
-            root,
-            bevel=0.001,
-            planar_uv=True,
+            num_stripes=7,
         )
 
-    # 4. Asymmetric Off-Center Impeller Volute & Turret Collar (DischargeChute at [0.68, -0.22, 0.48])
-    snow_cfg = cfg["modules"]["attachments"]["snow_plow_auger"]
-    ch_x, ch_y, ch_z = [float(v) for v in snow_cfg.get("chute_mount_xyz_m", [0.68, -0.22, 0.48])]
-    add_box("ImpellerVolute", (ch_x - 0.052, ch_y, 0.315), (0.125, 0.195, 0.275), mats["violet_dark"], root, bevel=0.012)
-    add_cylinder("ImpellerTurret", (ch_x, ch_y, ch_z - 0.012), 0.098, 0.052, mats["violet_dark"], root, axis="Z", segments=32, bevel=0.005)
-    add_cylinder("ChuteMountFlange", (ch_x, ch_y, ch_z + 0.014), 0.104, 0.016, mats["steel_dark"], root, axis="Z", segments=32, bevel=0.002)
+    # 4. Asymmetric Off-Center Impeller Volute & Rotary Turret Collar (`chute_mount_xyz_m = [0.68, -0.22, 0.48]`)
+    add_box("ImpellerVolute", (ch_x - 0.046, ch_y, 0.315), (0.128, 0.198, 0.285), mats["violet_dark"], root, bevel=0.014)
+    add_cylinder("ImpellerTurret", (ch_x, ch_y, ch_z - 0.012), 0.100, 0.056, mats["violet_steel"], root, axis="Z", segments=32, bevel=0.006)
+    add_cylinder("ChuteMountFlange", (ch_x, ch_y, ch_z + 0.014), 0.106, 0.018, mats["steel_dark"], root, axis="Z", segments=32, bevel=0.002)
 
-    # 5. Low-Profile Front-Lip Heated FloorCamera Visor Pod (for `FloorCamera` at [0.94, +0.24, 0.56], pitch -42 deg)
-    # Kept sleek & flush on the purple scoop front lip (z <= 0.515) so it never protrudes into FrontCamera's view!
+    # 5. Low-Profile Dark Flush FloorCamera Pod on Scoop Front Lip (for `FloorCamera` at [0.94, +0.24, 0.56], -42 deg)
     fl_cfg = cfg["modules"]["perception_deck"]["sensors"]["floor_camera"]
     flx, fly, _flz = [float(v) for v in fl_cfg["mount_xyz_m"]]
     fl_pitch = abs(float(fl_cfg.get("pitch_deg", -42.0)))
-    add_box("FloorCamBasePad", (flx - 0.048, fly, 0.478), (0.056, 0.068, 0.018), mats["steel_dark"], root, bevel=0.003)
+    add_box("FloorCamBasePad", (flx - 0.048, fly, 0.478), (0.052, 0.062, 0.014), mats["chassis_dark"], root, bevel=0.003)
     add_box(
         "FloorCamBody",
-        (flx - 0.036, fly, 0.496),
-        (0.036, 0.060, 0.022),
-        mats["chassis_dark"],
+        (flx - 0.036, fly, 0.494),
+        (0.034, 0.056, 0.020),
+        mats["visor_trim"],
         root,
         rot_deg=(0.0, fl_pitch, 0.0),
         bevel=0.004,
     )
-    add_box(
-        "FloorCamVisor",
-        (flx - 0.030, fly, 0.508),
-        (0.040, 0.064, 0.005),
-        mats["violet_dark"],
-        root,
-        rot_deg=(0.0, fl_pitch, 0.0),
-        bevel=0.002,
-    )
     add_cylinder(
         "FloorCamLens",
-        (flx - 0.022, fly, 0.490),
+        (flx - 0.022, fly, 0.488),
         0.0085,
         0.007,
         mats["lens_glass"],
@@ -1118,54 +1399,74 @@ def build_snow_plow_auger_shell(mats: dict[str, bpy.types.Material], cfg: dict[s
         segments=20,
     )
 
-    # 6. Two Top-Corner LED Work Headlights (signature detail from concept_render_proto.jpg & concept_render.jpg!)
+    # 6. Two Rugged Square Quad-LED Work Floodlights on Top Brackets (EXACT Yarbo signature!)
     for side in (-1.0, 1.0):
         s_tag = "L" if side > 0 else "R"
-        lx, ly, lz = 0.845, side * 0.390, 0.515
-        # Mounting U-bracket
-        add_box(f"HeadlightBracket_{s_tag}", (lx, ly, lz - 0.034), (0.044, 0.068, 0.026), mats["steel_dark"], root, bevel=0.002)
-        # Finned black aluminum lamp body
-        add_box(f"HeadlightBody_{s_tag}", (lx, ly, lz), (0.058, 0.082, 0.062), mats["chassis_dark"], root, rot_deg=(0, 8, 0), bevel=0.005)
-        # Bright glowing white LED lens face
-        add_box(f"HeadlightLens_{s_tag}", (lx + 0.030, ly, lz - 0.003), (0.008, 0.068, 0.048), mats["led_white"], root, rot_deg=(0, 8, 0), bevel=0.002)
+        lx, ly, lz = 0.858, side * 0.392, 0.522
+        # Compact vertical steel riser & U-bracket on scoop top
+        add_box(f"HeadlightFoot_{s_tag}", (lx, ly, 0.476), (0.046, 0.056, 0.012), mats["steel_dark"], root, bevel=0.002)
+        add_box(f"HeadlightStem_{s_tag}", (lx - 0.005, ly, 0.495), (0.020, 0.044, 0.032), mats["steel_dark"], root, bevel=0.002)
+        # Rugged matte-black die-cast square floodlight housing
+        add_box(f"HeadlightBody_{s_tag}", (lx, ly, lz), (0.048, 0.066, 0.064), mats["chassis_dark"], root, rot_deg=(0, 6, 0), bevel=0.006)
+        # Cooling fins on rear of floodlight
+        for f_i in range(3):
+            add_box(f"HeadlightFin_{s_tag}_{f_i}", (lx - 0.025, ly, lz - 0.016 + f_i * 0.016), (0.008, 0.054, 0.006), mats["steel_dark"], root, bevel=0.001)
+        # Recessed bezel + 2x2 quad bright white LED flood optics
+        add_box(f"HeadlightFace_{s_tag}", (lx + 0.023, ly, lz - 0.002), (0.006, 0.054, 0.052), mats["led_white"], root, rot_deg=(0, 6, 0), bevel=0.002)
+        # Thin cross-divider framing the 4 quad LED cells
+        add_box(f"HeadlightGridH_{s_tag}", (lx + 0.0265, ly, lz - 0.002), (0.002, 0.054, 0.004), mats["chassis_dark"], root, rot_deg=(0, 6, 0), bevel=0.0)
+        add_box(f"HeadlightGridV_{s_tag}", (lx + 0.0265, ly, lz - 0.002), (0.002, 0.004, 0.052), mats["chassis_dark"], root, rot_deg=(0, 6, 0), bevel=0.0)
 
     return root
 
 
 def build_snow_auger(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -> bpy.types.Object:
-    """Serrated steel helical rotary auger centered at its Y-rotation pivot `(0, 0, 0)`."""
+    """Heavy open serrated spiral auger with cast-metal central reducer gearbox (pivoted at `(0, 0, 0)`)."""
     snow_cfg = cfg["modules"]["attachments"]["snow_plow_auger"]
     w = float(snow_cfg["clearing_width_m"])  # 0.92
-    ch_y = float(snow_cfg.get("chute_mount_xyz_m", [0.68, -0.22, 0.48])[1])  # -0.22 m asymmetric impeller
-    span = w - 0.06  # 0.86 m
-    r_blade = 0.165
+    ch_y = float(snow_cfg.get("chute_mount_xyz_m", [0.68, -0.22, 0.48])[1])  # -0.22 m
+    span = w - 0.055  # 0.865 m
+    r_blade = 0.168
 
     root = bpy.data.objects.new("SnowAuger", None)
     bpy.context.collection.objects.link(root)
 
-    # Heavy horizontal brushed steel main axle shaft
-    add_cylinder("AugerShaft", (0.0, 0.0, 0.0), 0.030, span, mats["steel_brushed"], root, axis="Y", segments=24, bevel=0.002)
+    # 1. Heavy horizontal brushed-steel main axle shaft
+    add_cylinder("AugerShaft", (0.0, 0.0, 0.0), 0.028, span, mats["steel_brushed"], root, axis="Y", segments=24, bevel=0.002)
 
-    # 4 serrated spiral steel auger flighting helices feeding snow directly into the off-center impeller at y = ch_y!
+    # 2. Prominent Cast-Aluminum Central Reducer Gearbox (EXACT signature detail from docs/concept_render_yarbo.jpg!)
+    add_cylinder("AugerGearboxCore", (0.0, 0.0, 0.0), 0.068, 0.072, mats["cast_alu"], root, axis="Y", segments=24, bevel=0.008)
+    add_box("AugerGearboxFlange", (0.0, 0.0, 0.0), (0.148, 0.020, 0.156), mats["cast_alu"], root, bevel=0.006)
+    add_cylinder("AugerGearboxCollarL", (0.0, 0.044, 0.0), 0.044, 0.022, mats["cast_alu"], root, axis="Y", segments=20, bevel=0.003)
+    add_cylinder("AugerGearboxCollarR", (0.0, -0.044, 0.0), 0.044, 0.022, mats["cast_alu"], root, axis="Y", segments=20, bevel=0.003)
+    # 6 perimeter steel hex bolts around cast-aluminum gearbox split flange
+    for b_i in range(6):
+        ang = b_i * math.tau / 6.0 + math.pi / 6.0
+        bx = math.cos(ang) * 0.060
+        bz = math.sin(ang) * 0.060
+        add_cylinder(f"GearboxBolt_{b_i}", (bx, 0.0, bz), 0.0065, 0.028, mats["steel_dark"], root, axis="Y", segments=6, bevel=0.001)
+
+    # 3. Powerful Open Deep-Purple/Steel Serrated Spiral Auger Ribbons flanking the central reducer!
+    # Left wing (+Y: +0.065..+0.425) and Right wing (-Y: -0.065..-0.425) with aggressive ice-breaking sawtooth notches!
     for side in (-1.0, 1.0):
         s_tag = "L" if side > 0 else "R"
-        y_start = ch_y + side * 0.068
-        y_end = side * (span * 0.48)
+        y_start = side * 0.062
+        y_end = side * (span * 0.485)
         seg_len = abs(y_end - y_start)
-        turns = max(0.55, seg_len * 3.8)
-        n_steps = max(14, int(round(turns * 24)))
+        turns = 1.65
+        n_steps = 42
         for start_i, phase0 in enumerate((0.0, math.pi)):
             bm = bmesh.new()
-            r_in = 0.032
-            thick = 0.009
+            r_in = 0.095  # Open-ribbon style (hollow space around shaft -> dramatic open spiral look like Yarbo!)
+            thick = 0.011
             prev_ring = None
             for step in range(n_steps + 1):
                 u = step / float(n_steps)
                 y = y_start + (y_end - y_start) * u
                 ang = phase0 + side * u * turns * math.tau
-                # Sawtooth/serrated ice-breaking teeth along outer auger edge!
-                tooth = 0.020 if (step % 3 == 1) else 0.0
-                r_out = r_blade - 0.015 + tooth
+                # Pronounced sawtooth ice-breaker notches along the outer spiral rim
+                tooth = 0.022 if (step % 3 == 1) else -0.006
+                r_out = r_blade - 0.012 + tooth
                 ca, sa = math.cos(ang), math.sin(ang)
                 p_in_a = bm.verts.new((ca * r_in, y - thick * 0.5, sa * r_in))
                 p_in_b = bm.verts.new((ca * r_in, y + thick * 0.5, sa * r_in))
@@ -1177,31 +1478,31 @@ def build_snow_auger(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -
                         k2 = (k + 1) % 4
                         bm.faces.new((prev_ring[k], prev_ring[k2], ring[k2], ring[k]))
                 prev_ring = ring
-            _finish_mesh(f"AugerHelix_{s_tag}_{start_i}", bm, mats["steel_brushed"], root, bevel=0.001)
+            _finish_mesh(f"AugerHelix_{s_tag}_{start_i}", bm, mats["auger_violet"], root, bevel=0.001)
 
-    # Rigid steel reinforcement spider spokes tying helices to axle
-    for sp_idx, spoke_y in enumerate((-0.36, -0.02, 0.16, 0.34)):
+    # Radial steel spider struts connecting the open spiral ribbons cleanly to the steel axle
+    for sp_idx, spoke_y in enumerate((-0.38, -0.24, -0.11, 0.11, 0.24, 0.38)):
         for k in range(2):
             add_box(
                 f"AugerSpoke_{sp_idx}_{k}",
                 (0.0, spoke_y, 0.0),
-                (r_blade * 1.65, 0.012, 0.024),
-                mats["steel_dark"],
+                (r_blade * 1.62, 0.012, 0.022),
+                mats["steel_brushed"],
                 root,
-                rot_deg=(0.0, k * 90.0, 0.0),
+                rot_deg=(0.0, k * 90.0 + (sp_idx * 25.0), 0.0),
                 bevel=0.002,
             )
 
     # 4 Impeller throwing paddles aligned cleanly under the off-center DischargeChute (y = -0.22 m)
     for p_i in range(4):
-        ang = p_i * 90.0
+        ang = p_i * 90.0 + 45.0
         rad = math.radians(ang)
-        px = math.cos(rad) * 0.085
-        pz = math.sin(rad) * 0.085
+        px = math.cos(rad) * 0.072
+        pz = math.sin(rad) * 0.072
         add_box(
             f"ImpellerPaddle_{p_i}",
             (px, ch_y, pz),
-            (0.112, 0.098, 0.014),
+            (0.095, 0.088, 0.012),
             mats["steel_dark"],
             root,
             rot_deg=(0.0, -ang, 0.0),
@@ -1212,37 +1513,37 @@ def build_snow_auger(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -
 
 
 def build_snow_chute(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
-    """Compact rotating violet snow discharge chute centered at Z-rotation pivot `(0, 0, 0)`."""
+    """Sculpted Yarbo deep-purple rotating snow chute with prominent silver linear deflector actuator."""
     root = bpy.data.objects.new("DischargeChute", None)
     bpy.context.collection.objects.link(root)
 
-    # Compact rotary gear turntable ring at z = 0.0..0.034
-    add_cylinder("ChuteTurntable", (0.0, 0.0, 0.017), 0.092, 0.034, mats["steel_dark"], root, axis="Z", segments=32, bevel=0.003)
+    # 1. Rotary gear turntable ring at z = 0.0..0.034
+    add_cylinder("ChuteTurntable", (0.0, 0.0, 0.017), 0.094, 0.034, mats["steel_dark"], root, axis="Z", segments=32, bevel=0.003)
 
-    # Compact curved U-channel violet steel chute neck (open forward +X, rising z = 0.028..0.395)
+    # 2. Sleek smoothly curved deep-purple U-channel chute neck (open forward +X, rising z = 0.028..0.415)
     bm = bmesh.new()
-    # Sleek compact U-channel profile (~22% slimmer cross-section to preserve camera sightlines)
     u_xy = [
-        (0.052, -0.056),
-        (-0.035, -0.062),
-        (-0.064, -0.033),
-        (-0.064, 0.033),
-        (-0.035, 0.062),
-        (0.052, 0.056),
+        (0.056, -0.056),
+        (-0.028, -0.064),
+        (-0.064, -0.034),
+        (-0.064, 0.034),
+        (-0.028, 0.064),
+        (0.056, 0.056),
     ]
     wall_t = 0.011
     z_levels = [
-        (0.028, 0.000, 1.04),
-        (0.155, 0.008, 0.99),
-        (0.285, 0.026, 0.95),
-        (0.395, 0.050, 0.93),
+        (0.026, 0.000, 1.05),
+        (0.115, 0.005, 1.02),
+        (0.215, 0.018, 0.98),
+        (0.315, 0.038, 0.95),
+        (0.415, 0.068, 0.92),
     ]
     rings_out, rings_in = [], []
     for z, x_shift, sc in z_levels:
         ro, ri = [], []
         for ux, uy in u_xy:
             ox, oy = ux * sc + x_shift, uy * sc
-            dv = Vector((x_shift + 0.016 - ox, -oy))
+            dv = Vector((x_shift + 0.018 - ox, -oy))
             if dv.length > 1e-6:
                 dv.normalize()
             ro.append(bm.verts.new((ox, oy, z)))
@@ -1262,15 +1563,136 @@ def build_snow_chute(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
         bm.faces.new((rings_in[0][i], rings_in[0][i + 1], rings_out[0][i + 1], rings_out[0][i]))
     _finish_mesh("ChuteNeck", bm, mats["violet_steel"], root, bevel=0.002)
 
-    # Compact curved hinged top snow deflector visor (seamless overlap with neck -> world top ~1.01 m)
-    add_box("ChuteDeflectorTop", (0.068, 0.0, 0.480), (0.142, 0.126, 0.015), mats["violet_steel"], root, rot_deg=(0, 30, 0), bevel=0.004)
-    add_box("ChuteDeflectorBack", (0.010, 0.0, 0.440), (0.015, 0.124, 0.090), mats["violet_steel"], root, rot_deg=(0, 18, 0), bevel=0.003)
+    # 3. Articulated Upper Snow Deflector Hood (clean tapered nozzle, world top ~1.01 m)
+    add_box("ChuteDeflectorTop", (0.105, 0.0, 0.492), (0.165, 0.124, 0.016), mats["violet_steel"], root, rot_deg=(0, 32, 0), bevel=0.004)
+    add_box("ChuteDeflectorBack", (0.036, 0.0, 0.456), (0.016, 0.122, 0.095), mats["violet_steel"], root, rot_deg=(0, 22, 0), bevel=0.003)
     for side in (-1.0, 1.0):
-        add_box(f"ChuteDeflectorSide_{'L' if side > 0 else 'R'}", (0.058, side * 0.060, 0.442), (0.126, 0.012, 0.098), mats["violet_steel"], root, rot_deg=(0, 22, 0), bevel=0.003)
-    # Rear deflection actuator cylinder & hinge pin
-    add_cylinder("ChuteActuator", (-0.058, 0.0, 0.24), 0.013, 0.26, mats["chassis_dark"], root, rot_deg=(0, 16, 0), segments=16)
-    add_cylinder("ChuteActuatorRod", (-0.026, 0.0, 0.38), 0.0075, 0.13, mats["chain_steel"], root, rot_deg=(0, 18, 0), segments=12)
-    add_cylinder("ChuteHingePin", (0.028, 0.0, 0.395), 0.009, 0.142, mats["steel_brushed"], root, axis="Y", segments=16)
+        add_box(
+            f"ChuteDeflectorSide_{'L' if side > 0 else 'R'}",
+            (0.092, side * 0.059, 0.456),
+            (0.142, 0.012, 0.104),
+            mats["violet_steel"],
+            root,
+            rot_deg=(0, 26, 0),
+            bevel=0.003,
+        )
+    add_cylinder("ChuteHingePin", (0.048, 0.0, 0.415), 0.009, 0.144, mats["chrome"], root, axis="Y", segments=16)
+
+    # 4. Prominent Silver Electric Linear Actuator / Hydraulic Cylinder on Chute Back (EXACT Yarbo detail!)
+    add_box("ActuatorLowerClevis", (-0.074, 0.0, 0.115), (0.042, 0.044, 0.036), mats["steel_dark"], root, bevel=0.003)
+    add_box("ActuatorMotorBox", (-0.100, 0.0, 0.145), (0.038, 0.042, 0.068), mats["chassis_dark"], root, rot_deg=(0, 14, 0), bevel=0.004)
+    # Prominent brushed silver anodized linear actuator barrel + chrome rod
+    add_cylinder("ChuteActuatorBarrel", (-0.056, 0.0, 0.255), 0.019, 0.235, mats["alu_profile"], root, rot_deg=(0, 15, 0), segments=24, bevel=0.002)
+    add_cylinder("ChuteActuatorCap", (-0.026, 0.0, 0.362), 0.0215, 0.018, mats["chassis_dark"], root, rot_deg=(0, 15, 0), segments=24, bevel=0.002)
+    add_cylinder("ChuteActuatorRod", (-0.008, 0.0, 0.425), 0.010, 0.148, mats["chrome"], root, rot_deg=(0, 15, 0), segments=18, bevel=0.001)
+    add_box("ActuatorUpperClevis", (0.012, 0.0, 0.486), (0.038, 0.036, 0.028), mats["steel_dark"], root, bevel=0.003)
+    add_cylinder("ActuatorUpperPin", (0.012, 0.0, 0.486), 0.007, 0.044, mats["chrome"], root, axis="Y", segments=12)
+
+    # Curved flexible black actuator power cable arcing cleanly down the rear of the chute
+    add_curved_cable(
+        "ChuteActuatorCable",
+        [
+            (-0.102, 0.016, 0.112),
+            (-0.132, 0.024, 0.068),
+            (-0.122, 0.020, 0.022),
+            (-0.092, 0.010, -0.005),
+        ],
+        0.0065,
+        mats["cable_rubber"],
+        root,
+    )
+
+    return root
+
+
+def build_snow_throw_plume(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
+    """Volumetric multi-layered 3D snow throw plume in `DischargeChute` local coordinates.
+
+    Starts directly inside the chute deflector exit `(0.11, 0.0, 0.455)` and arcs outward
+    along `+X` (~1.95 m throw spray fan). Authored INVISIBLE by default in USD so the live
+    scene controller shows it strictly while the rotary auger is actively throwing snow.
+    """
+    root = bpy.data.objects.new("SnowThrowPlume", None)
+    bpy.context.collection.objects.link(root)
+
+    def _build_plume_tube(
+        name: str,
+        mat: bpy.types.Material,
+        t_min: float,
+        t_max: float,
+        r_start: float,
+        r_end: float,
+        lobe_amp: float,
+        phase_off: float,
+    ) -> None:
+        bm = bmesh.new()
+        n_len = 16
+        n_rad = 18
+        rings: list[list[bmesh.types.BMVert]] = []
+        for i in range(n_len + 1):
+            u = i / float(n_len)
+            t = t_min + (t_max - t_min) * u
+            # Parabolic snow-jet trajectory arcing out of chute deflector
+            cx = 0.105 + 1.88 * t
+            cz = 0.455 + 0.56 * t - 0.84 * (t * t)
+            # Tangent along trajectory
+            dx = 1.88
+            dz = 0.56 - 1.68 * t
+            tang = Vector((dx, 0.0, dz)).normalized()
+            side_y = Vector((0.0, 1.0, 0.0))
+            up_n = side_y.cross(tang).normalized()
+
+            # Smooth expanding plume envelope with feathered tip taper
+            taper_tip = 1.0 if u < 0.86 else max(0.28, 1.0 - (u - 0.86) / 0.14 * 0.72)
+            r_base = (r_start + (r_end - r_start) * (u ** 0.82)) * taper_tip
+            ring = []
+            for j in range(n_rad):
+                th = j * math.tau / n_rad
+                wobble = 1.0 + lobe_amp * u * (
+                    0.55 * math.sin(th * 3.0 + u * 5.0 + phase_off)
+                    + 0.45 * math.cos(th * 5.0 - u * 4.0 + phase_off * 1.7)
+                )
+                # Slightly wider horizontally than vertically for natural snow-fan dispersion
+                ry = r_base * 1.18 * wobble * math.cos(th)
+                rz = r_base * 0.88 * wobble * math.sin(th)
+                pt = Vector((cx, 0.0, cz)) + side_y * ry + up_n * rz
+                ring.append(bm.verts.new(pt))
+            rings.append(ring)
+
+        for i in range(len(rings) - 1):
+            a, b = rings[i], rings[i + 1]
+            for j in range(n_rad):
+                j2 = (j + 1) % n_rad
+                bm.faces.new((a[j], b[j], b[j2], a[j2]))
+        bm.faces.new(tuple(reversed(rings[0])))
+        bm.faces.new(tuple(rings[-1]))
+        _finish_mesh(name, bm, mat, root, smooth=True)
+
+    # Layer 1: Dense bright pressurized core jet stream
+    _build_plume_tube("SnowPlumeCore", mats["snow_plume_core"], 0.0, 0.78, 0.048, 0.21, 0.18, 0.0)
+    # Layer 2: Wide outer semi-transparent billowing mist envelope
+    _build_plume_tube("SnowPlumeMist", mats["snow_plume_mist"], 0.05, 1.00, 0.068, 0.38, 0.28, 1.4)
+
+    # Layer 3: Deterministic organic airborne powder puffs & snow spray chunks billowing around the fan
+    for idx in range(26):
+        u = 0.16 + 0.88 * (idx / 25.0)
+        ang = idx * 2.3999632  # golden angle spread
+        spread = (0.06 + 0.34 * (u ** 0.9)) * (0.55 + 0.45 * math.sin(idx * 1.9))
+        px = 0.105 + 1.88 * u + 0.06 * math.cos(idx * 3.1)
+        py = math.cos(ang) * spread * 1.15
+        pz = 0.455 + 0.56 * u - 0.84 * (u * u) + math.sin(ang) * spread * 0.80
+        rad = 0.028 + 0.052 * (u ** 0.85) * (0.7 + 0.3 * math.cos(idx * 2.3))
+        mat = mats["snow_plume_core"] if (idx % 3 == 0) else mats["snow_plume_mist"]
+        add_sphere(
+            f"SnowPuff_{idx:02d}",
+            (px, py, pz),
+            rad,
+            mat,
+            root,
+            scale=(1.45, 0.95, 0.85),
+            u_seg=10,
+            v_seg=8,
+        )
 
     return root
 
@@ -1286,7 +1708,7 @@ def build_plow_blade(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -
 
 
 # ---------------------------------------------------------------------------
-# Module 3B: Indoor Campus Vacuum Attachment (0.76 m wide, 35L vertical hopper)
+# Module 3B: Premium Yarbo-Styled Indoor Campus Vacuum Attachment (0.76 m, 35L Hopper)
 # ---------------------------------------------------------------------------
 def build_indoor_vacuum_shell(mats: dict[str, bpy.types.Material], cfg: dict[str, Any]) -> bpy.types.Object:
     root = bpy.data.objects.new("IndoorVacuumShell", None)
@@ -1294,57 +1716,83 @@ def build_indoor_vacuum_shell(mats: dict[str, bpy.types.Material], cfg: dict[str
 
     w = float(cfg["modules"]["attachments"]["indoor_vacuum"]["clearing_width_m"])  # 0.76
 
-    # 1. Rear quick-hitch coupler plate (identical mount at x = 0.50..0.56!)
-    add_box("VacHitchCoupler", (0.555, 0.0, 0.28), (0.065, 0.40, 0.28), mats["steel_dark"], root, bevel=0.005)
+    # 1. Rear quick-hitch coupler plate (identical Yarbo quick-hitch mount at x = 0.50..0.58)
+    add_box("VacHitchCoupler", (0.560, 0.0, 0.275), (0.072, 0.42, 0.28), mats["steel_dark"], root, bevel=0.006)
 
-    # 2. Low-profile rounded violet front vacuum suction deck (x: 0.54..0.91, width 0.76 m, z: 0.025..0.21)
-    add_box("VacDeckBody", (0.735, 0.0, 0.125), (0.35, w - 0.03, 0.165), mats["violet_steel"], root, bevel=0.024, bevel_segments=3)
-    # Protective wrap-around dark rubber bumper skirt
-    add_box("VacBumperSkirt", (0.755, 0.0, 0.062), (0.375, w, 0.056), mats["rubber"], root, bevel=0.014)
-    # Dry vacuum suction intake mouth & front floor squeegee strip
-    add_box("VacSuctionNozzle", (0.80, 0.0, 0.028), (0.09, w * 0.78, 0.034), mats["chassis_dark"], root, bevel=0.004)
-    # Twin front LED floor inspection lights
+    # 2. Sculpted Deep-Purple Metallic Low-Profile Suction Deck (x: 0.54..0.92, w=0.76 m, z: 0.025..0.21)
+    add_box("VacDeckBody", (0.740, 0.0, 0.125), (0.355, w - 0.025, 0.160), mats["violet_steel"], root, bevel=0.022, bevel_segments=3)
+    add_box("VacDeckTopAccent", (0.755, 0.0, 0.204), (0.28, w - 0.14, 0.012), mats["violet_dark"], root, bevel=0.004)
+    # Protective matte-black wraparound rubber bumper skirt
+    add_box("VacBumperSkirt", (0.758, 0.0, 0.058), (0.380, w, 0.052), mats["rubber"], root, bevel=0.014)
+    # Dry suction intake mouth & front floor squeegee
+    add_box("VacSuctionNozzle", (0.805, 0.0, 0.028), (0.090, w * 0.78, 0.034), mats["chassis_dark"], root, bevel=0.004)
+    # Sleek Yarbo wraparound front LED floor inspection lightbars (inside recessed dark bezel)
+    add_box("VacLedBezel", (0.916, 0.0, 0.138), (0.014, 0.52, 0.036), mats["visor_trim"], root, bevel=0.004)
     for side in (-1.0, 1.0):
-        add_box(f"VacFloorLed_{'L' if side > 0 else 'R'}", (0.918, side * 0.20, 0.135), (0.012, 0.11, 0.022), mats["led_white"], root, bevel=0.003)
+        add_box(f"VacFloorLed_{'L' if side > 0 else 'R'}", (0.922, side * 0.165, 0.138), (0.008, 0.155, 0.016), mats["led_white"], root, bevel=0.002)
 
-    # 3. Low-shoulder 35L dry debris hopper (keeps FrontCamera sightline at z=0.74 pitch -22 deg 100% unobstructed!)
-    # Interior usable volume: ~0.26 x 0.64 x 0.32 m (~53 L outer shell -> 35L internal dry bin) + twin side HEPA cyclone pods!
+    # 3. Faceted Automotive-Chamfered 35L Dry Debris Hopper (top <= 0.58 m -> 100% clear of FrontCamera!)
     add_octagonal_hull(
         "VacHopperMain",
-        (0.665, 0.0, 0.365),
-        (0.27, 0.64, 0.35),
-        chamfer=0.042,
+        (0.668, 0.0, 0.365),
+        (0.285, 0.64, 0.345),
+        chamfer=0.048,
         mat=mats["violet_steel"],
         parent=root,
         bevel=0.008,
     )
-    # Recessed sloped lid & top quick-release handle sitting at z=0.54..0.59 (clear of FrontCamera optical ray!)
-    add_box("VacHopperLid", (0.665, 0.0, 0.548), (0.23, 0.44, 0.030), mats["violet_dark"], root, bevel=0.007)
-    add_cylinder("VacTopHandleBar", (0.665, 0.0, 0.592), 0.011, 0.26, mats["alu_profile"], root, axis="Y", segments=16)
+    # Recessed dark metallic top lid + sleek brushed aluminum quick-release carry handle
+    add_box("VacHopperLid", (0.668, 0.0, 0.542), (0.235, 0.44, 0.026), mats["graphite"], root, bevel=0.006)
+    add_cylinder("VacTopHandleBar", (0.668, 0.0, 0.582), 0.010, 0.25, mats["alu_profile"], root, axis="Y", segments=18)
     for side in (-1.0, 1.0):
         s_tag = "L" if side > 0 else "R"
-        add_cylinder(f"VacHandlePost_{s_tag}", (0.665, side * 0.125, 0.572), 0.010, 0.040, mats["steel_dark"], root, axis="Z", segments=12)
-        # Twin raised side cyclone / HEPA filter pods (keeps FrontCamera sightline at [0.46, 0.26, 0.86] unobstructed!)
+        add_cylinder(f"VacHandlePost_{s_tag}", (0.668, side * 0.120, 0.564), 0.009, 0.036, mats["steel_dark"], root, axis="Z", segments=12)
+        # Twin faceted HEPA cyclone pods flanking the 35L bin
         add_octagonal_hull(
             f"VacCyclonePod_{s_tag}",
-            (0.640, side * 0.275, 0.480),
-            (0.20, 0.13, 0.24),
-            chamfer=0.025,
+            (0.640, side * 0.278, 0.452),
+            (0.205, 0.125, 0.215),
+            chamfer=0.026,
             mat=mats["violet_steel"],
             parent=root,
             bevel=0.006,
         )
-        # HEPA side exhaust louver grilles
+        # Flush dark HEPA exhaust louvers
+        add_box(f"VacHepaRecess_{s_tag}", (0.640, side * 0.338, 0.455), (0.140, 0.010, 0.125), mats["chassis_dark"], root, bevel=0.002)
         for k in range(4):
-            add_box(f"VacHepaLouver_{s_tag}_{k}", (0.640, side * 0.342, 0.425 + k * 0.032), (0.12, 0.010, 0.012), mats["chassis_dark"], root, bevel=0.001)
-        # Side decal ("ПЫЛЕСОС КАМПУС") & hazard strip
-        add_box(f"VacLabel_{s_tag}", (0.665, side * 0.324, 0.325), (0.18, 0.005, 0.062), mats["label_vacuum"], root, bevel=0.001, planar_uv=True)
-        add_box(f"VacHazard_{s_tag}", (0.76, side * (w * 0.5 - 0.008), 0.135), (0.15, 0.005, 0.032), mats["hazard"], root, bevel=0.001, planar_uv=True)
+            add_box(f"VacHepaLouver_{s_tag}_{k}", (0.640, side * 0.343, 0.415 + k * 0.028), (0.125, 0.008, 0.010), mats["panel_slate"], root, bevel=0.001)
+        # Crisp diagonal yellow-black safety stripes matching snow attachment family language!
+        add_hazard_stripe_panel(
+            f"VacHazard_{s_tag}",
+            (0.845, side * (w * 0.5 - 0.008), 0.135),
+            0.095,
+            0.044,
+            0.005,
+            side,
+            mats,
+            root,
+            num_stripes=5,
+        )
+        # Embossed crisp white "VACUUM 35L" branding on side of hopper
+        txt_rot = (90.0, 0.0, 0.0) if side < 0 else (90.0, 0.0, 180.0)
+        add_3d_text_mesh(
+            f"VacText_{s_tag}",
+            "VACUUM 35L",
+            (0.668, side * 0.322, 0.295),
+            txt_rot,
+            0.032,
+            mats["text_white"],
+            root,
+            extrude=0.0010,
+            space_char=1.06,
+            scale_x=0.74,
+        )
 
-    # Front tinted fill-level sight window + quick-dump latch lever + suction transfer duct
-    add_box("VacSightWindow", (0.802, 0.0, 0.385), (0.014, 0.22, 0.18), mats["hopper_glass"], root, bevel=0.004)
-    add_box("VacDumpLatch", (0.808, 0.0, 0.245), (0.022, 0.18, 0.030), mats["estop_yellow"], root, bevel=0.004)
-    add_cylinder("VacSuctionDuct", (0.75, 0.0, 0.21), 0.064, 0.13, mats["chassis_dark"], root, rot_deg=(0, -24, 0), segments=24, bevel=0.004)
+    # Smoked panoramic fill-level sight window + machined bezel + yellow quick-dump latch lever
+    add_box("VacWindowBezel", (0.808, 0.0, 0.390), (0.018, 0.255, 0.185), mats["visor_trim"], root, bevel=0.005)
+    add_box("VacSightWindow", (0.815, 0.0, 0.390), (0.010, 0.228, 0.158), mats["hopper_glass"], root, bevel=0.003)
+    add_box("VacDumpLatch", (0.814, 0.0, 0.252), (0.022, 0.185, 0.026), mats["estop_yellow"], root, bevel=0.005)
+    add_cylinder("VacSuctionDuct", (0.755, 0.0, 0.212), 0.062, 0.125, mats["chassis_dark"], root, rot_deg=(0, -24, 0), segments=24, bevel=0.004)
 
     return root
 
@@ -1371,7 +1819,6 @@ def build_side_brush(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
                 rot_deg=(0.0, 14.0, math.degrees(a)),
                 bevel=0.002,
             )
-        # Molded brush spider arm
         ax = math.cos(ang) * 0.072
         ay = math.sin(ang) * 0.072
         add_box(
@@ -1387,28 +1834,22 @@ def build_side_brush(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
 
 
 # ---------------------------------------------------------------------------
-# Service Dock & Street/Campus Props
+# Service Dock & Street/Campus Props (Preserved 100% for Scene Compatibility)
 # ---------------------------------------------------------------------------
 def build_service_dock(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
     """Universal charging + IR sensor-deicing / hopper-dump service dock (`DOCK_WINTER` / `DOCK_CAMPUS`)."""
     root = bpy.data.objects.new("ServiceDock", None)
     bpy.context.collection.objects.link(root)
 
-    # Base steel platform + beveled entry ramp (robot drives in from +X facing -X or spawns facing +X)
     add_box("DockPlatform", (0.0, 0.0, 0.018), (1.90, 1.45, 0.036), mats["graphite"], root, bevel=0.006)
     add_box("DockRamp", (1.08, 0.0, 0.010), (0.34, 1.40, 0.022), mats["steel_dark"], root, rot_deg=(0, 5.5, 0), bevel=0.003)
-    # Copper inductive/contact charging pads on deck
     for sy in (-0.22, 0.22):
         add_box(f"ChargePad_{'L' if sy > 0 else 'R'}", (-0.10, sy, 0.039), (0.55, 0.16, 0.008), mats["copper"], root, bevel=0.002)
-    # Side wheel guide rails with hazard striping
     for side in (-1.0, 1.0):
         s_tag = "L" if side > 0 else "R"
         add_box(f"GuideRail_{s_tag}", (0.05, side * 0.66, 0.085), (1.75, 0.085, 0.10), mats["hazard"], root, bevel=0.006, planar_uv=True)
-        # Rear vertical gantry columns
         add_box(f"GantryPost_{s_tag}", (-0.78, side * 0.64, 0.92), (0.14, 0.14, 1.80), mats["graphite"], root, bevel=0.008)
-        # Side roof heater arm
         add_box(f"CanopyArm_{s_tag}", (-0.22, side * 0.64, 1.76), (1.18, 0.10, 0.10), mats["alu_profile"], root, bevel=0.005)
-    # Overhead canopy & IR sensor-deicing / auger-defrost heater bar
     add_box("DockCanopyRoof", (-0.20, 0.0, 1.84), (1.32, 1.48, 0.07), mats["graphite"], root, bevel=0.010)
     add_box("RearCabinet", (-0.82, 0.0, 0.68), (0.28, 1.16, 1.30), mats["steel_dark"], root, bevel=0.010)
     add_box("IRHeaterBar", (0.12, 0.0, 1.78), (0.14, 0.96, 0.045), mats["led_ir"], root, bevel=0.004)
@@ -1430,13 +1871,11 @@ def build_street_lamp(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
 def build_bench(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
     root = bpy.data.objects.new("Bench", None)
     bpy.context.collection.objects.link(root)
-    # Cast-iron frame legs (2.2 m wide along X, 0.72 m deep along Y)
     for lx in (-0.90, 0.0, 0.90):
         add_box(f"BenchLeg_{int(lx*10)}", (lx, 0.0, 0.22), (0.07, 0.56, 0.44), mats["graphite"], root, bevel=0.006)
         add_box(f"BenchBackSupport_{int(lx*10)}", (lx, -0.26, 0.60), (0.06, 0.06, 0.42), mats["graphite"], root, rot_deg=(-14, 0, 0), bevel=0.004)
     for side in (-1.0, 1.0):
         add_box(f"BenchArmrest_{'L' if side > 0 else 'R'}", (side * 1.04, 0.0, 0.58), (0.05, 0.54, 0.04), mats["graphite"], root, bevel=0.005)
-    # Wooden seat & backrest slats
     for i, sy in enumerate((-0.18, -0.06, 0.06, 0.18)):
         add_box(f"SeatSlat_{i}", (0.0, sy, 0.455), (2.25, 0.095, 0.036), mats["wood"], root, bevel=0.004)
     for i, (sy, sz) in enumerate(((-0.24, 0.62), (-0.27, 0.74), (-0.30, 0.85))):
@@ -1447,11 +1886,9 @@ def build_bench(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
 def build_planter(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
     root = bpy.data.objects.new("Planter", None)
     bpy.context.collection.objects.link(root)
-    # Granite concrete planter box (1.8 x 1.8 x 0.55 m)
     add_box("PlanterWall", (0.0, 0.0, 0.26), (1.76, 1.76, 0.52), mats["granite"], root, bevel=0.025)
     add_box("PlanterRim", (0.0, 0.0, 0.53), (1.84, 1.84, 0.06), mats["granite"], root, bevel=0.012)
     add_box("PlanterSoilSnow", (0.0, 0.0, 0.50), (1.56, 1.56, 0.10), mats["snow_white"], root, bevel=0.02)
-    # Multi-tier winter evergreen spruce/pine tree with snow dusting
     add_cylinder("TreeTrunk", (0.0, 0.0, 0.95), 0.10, 0.95, mats["wood"], root, axis="Z", segments=12, radius2=0.07)
     for idx, (z, r_bot, h) in enumerate(((1.20, 0.72, 0.85), (1.72, 0.56, 0.78), (2.18, 0.38, 0.68), (2.56, 0.22, 0.48))):
         add_cylinder(f"PineTier_{idx}", (0.0, 0.0, z), r_bot, h, mats["pine_green"], root, axis="Z", segments=14, radius2=0.03)
@@ -1505,16 +1942,13 @@ def build_snow_mound(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
         rv = []
         for si in range(segs):
             th = si * math.tau / segs
-            # Organic non-circular perimeter & wind-carved ripple ridge
             lobe = 1.0 + 0.14 * math.sin(th * 2.0 + 0.4) + 0.09 * math.cos(th * 3.0 - 0.7)
             r = u * lobe
-            # Smooth bell falloff to z=0.0 at edge
             bell = math.cos(u * math.pi * 0.5) ** 1.35
             ridge = 0.035 * math.sin(th * 2.0 + u * 4.0) * (1.0 - u)
             z = max(0.0, 0.25 * bell + ridge) if ri < rings else 0.0
             rv.append(bm.verts.new((math.cos(th) * r, math.sin(th) * r, z)))
         ring_verts.append(rv)
-    # Center fan
     for si in range(segs):
         bm.faces.new((center_top, ring_verts[0][si], ring_verts[0][(si + 1) % segs]))
     for ri in range(rings - 1):
@@ -1523,7 +1957,6 @@ def build_snow_mound(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
         for si in range(segs):
             s2 = (si + 1) % segs
             bm.faces.new((a[si], b[si], b[s2], a[s2]))
-    # Bottom cap
     bm.faces.new(tuple(reversed(ring_verts[-1])))
     _finish_mesh("SnowDriftMesh", bm, mats["snow_white"], root, smooth=True)
     return root
@@ -1533,12 +1966,9 @@ def build_debris_cluster(mats: dict[str, bpy.types.Material]) -> bpy.types.Objec
     """Indoor dry trash cluster (crumpled papers, coffee cup, plastic bottle) within ~0.35 m radius."""
     root = bpy.data.objects.new("DebrisCluster", None)
     bpy.context.collection.objects.link(root)
-    # Crumpled paper balls
     for idx, (px, py, r) in enumerate(((-0.14, 0.08, 0.042), (0.09, -0.11, 0.036), (0.18, 0.06, 0.032), (-0.05, -0.15, 0.028))):
         add_sphere(f"Paper_{idx}", (px, py, r * 0.75), r, mats["paper_crumb"], root, scale=(1.2, 0.9, 0.7), u_seg=10, v_seg=8)
-    # Fallen paper coffee cup
     add_cylinder("CoffeeCup", (0.04, 0.06, 0.048), 0.044, 0.12, mats["cup_brown"], root, rot_deg=(78, 12, 32), segments=16, radius2=0.030)
-    # Fallen plastic bottle
     add_cylinder("PlasticBottle", (-0.10, -0.05, 0.034), 0.032, 0.19, mats["bottle_cyan"], root, rot_deg=(88, 0, -28), segments=16, bevel=0.006)
     return root
 
@@ -1578,44 +2008,47 @@ def export_usdc(root_obj: bpy.types.Object, out_path: Path) -> None:
 
 
 def _setup_studio_scene(mats: dict[str, bpy.types.Material]) -> bpy.types.Object:
-    """Create neutral high-contrast studio cyclorama floor & 3-point lighting for Cycles renders."""
+    """Create crisp neutral commercial studio cyclorama & 3-point lighting for Cycles QA renders."""
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.device = "CPU"
-    scene.cycles.samples = 24
+    scene.cycles.samples = 28
     scene.cycles.use_denoising = True
     scene.render.resolution_x = 800
     scene.render.resolution_y = 600
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
 
-    # Crisp high-contrast studio sky & AgX contrast look
     try:
         scene.view_settings.look = "AgX - Medium High Contrast"
     except Exception:
         pass
-    scene.view_settings.exposure = -0.25
+    scene.view_settings.exposure = -0.15
 
     world = bpy.data.worlds.new("StudioWorld")
     scene.world = world
     world.use_nodes = True
     bg = world.node_tree.nodes.get("Background")
     if bg:
-        bg.inputs[0].default_value = (0.72, 0.77, 0.84, 1.0)
-        bg.inputs[1].default_value = 0.55
+        bg.inputs[0].default_value = (0.76, 0.80, 0.86, 1.0)
+        bg.inputs[1].default_value = 0.62
 
-    # Studio floor plane at z = 0 with subtle metric grid lines
-    floor_mat = make_material("Mat_StudioFloor", (0.78, 0.81, 0.85), roughness=0.52)
+    floor_mat = make_material("Mat_StudioFloor", (0.80, 0.83, 0.87), roughness=0.48)
     add_box("StudioFloor", (0.20, 0.0, -0.015), (9.0, 9.0, 0.03), floor_mat, None, bevel=0.0)
-    # 1.0 m & 0.5 m subtle studio floor grid reference bars around robot
-    grid_mat = make_material("Mat_GridLine", (0.58, 0.62, 0.68), roughness=0.7)
+    grid_mat = make_material("Mat_GridLine", (0.60, 0.64, 0.70), roughness=0.70)
     for g in (-1.0, -0.5, 0.0, 0.5, 1.0, 1.5):
         add_box(f"GridX_{g}", (g, 0.0, 0.0005), (0.006, 2.6, 0.001), grid_mat, None, bevel=0.0)
     for g in (-1.0, -0.5, 0.0, 0.5, 1.0):
         add_box(f"GridY_{g}", (0.2, g, 0.0005), (2.6, 0.006, 0.001), grid_mat, None, bevel=0.0)
 
-    # 3-point studio area lights
-    def add_area_light(name: str, loc: tuple[float, float, float], target: tuple[float, float, float], energy: float, size: float, color: tuple[float, float, float]) -> None:
+    def add_area_light(
+        name: str,
+        loc: tuple[float, float, float],
+        target: tuple[float, float, float],
+        energy: float,
+        size: float,
+        color: tuple[float, float, float],
+    ) -> None:
         ld = bpy.data.lights.new(name, type="AREA")
         ld.energy = energy
         ld.size = size
@@ -1627,9 +2060,10 @@ def _setup_studio_scene(mats: dict[str, bpy.types.Material]) -> bpy.types.Object
         lo.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
     target_c = (0.22, 0.0, 0.48)
-    add_area_light("KeyLight", (2.8, -2.4, 3.2), target_c, 340.0, 2.2, (1.0, 0.98, 0.95))
-    add_area_light("FillLight", (-2.2, 2.6, 2.4), target_c, 160.0, 2.6, (0.85, 0.92, 1.0))
-    add_area_light("RimLight", (-2.4, -1.8, 2.0), target_c, 180.0, 1.8, (0.95, 0.97, 1.0))
+    add_area_light("KeyLight", (2.8, -2.5, 3.1), target_c, 390.0, 2.4, (1.0, 0.98, 0.96))
+    add_area_light("FillLight", (-2.2, 2.6, 2.4), target_c, 190.0, 2.8, (0.86, 0.93, 1.0))
+    add_area_light("RimLight", (-2.4, -1.8, 2.1), target_c, 220.0, 1.8, (0.96, 0.98, 1.0))
+    add_area_light("FrontLowFill", (2.5, -0.6, 0.95), (0.55, 0.0, 0.35), 95.0, 1.6, (0.94, 0.97, 1.0))
 
     cam_data = bpy.data.cameras.new("PreviewCam")
     cam_data.lens = 42.0
@@ -1651,7 +2085,6 @@ def _load_png_rgb(path: Path) -> np.ndarray:
     w, h = img.size[0], img.size[1]
     px = np.array(img.pixels[:], dtype=np.float32).reshape((h, w, 4))
     bpy.data.images.remove(img)
-    # Blender stores pixels bottom-to-top; flip vertically for standard top-to-bottom RGB
     rgb = np.clip(px[::-1, :, :3] * 255.0, 0, 255).astype(np.uint8)
     return rgb
 
@@ -1673,7 +2106,6 @@ def render_robot_4views(config_name: str, title_banner: str, cfg: dict[str, Any]
     mats = create_material_library()
     cam_obj = _setup_studio_scene(mats)
 
-    # Assemble full CleanBot S1 in Blender
     build_drive_base_shell(mats, cfg)
     dims = cfg["modules"]["drive_base"]["dimensions_m"]
     wb = float(dims["wheelbase_m"]) * 0.5   # 0.30
@@ -1698,7 +2130,7 @@ def render_robot_4views(config_name: str, title_banner: str, cfg: dict[str, Any]
         chute_xyz = cfg["modules"]["attachments"]["snow_plow_auger"].get("chute_mount_xyz_m", [0.68, -0.22, 0.48])
         chute = build_snow_chute(mats)
         chute.location = Vector((float(chute_xyz[0]), float(chute_xyz[1]), float(chute_xyz[2])))
-        chute.rotation_euler = Euler((0.0, 0.0, math.radians(-28.0)), "XYZ")
+        chute.rotation_euler = Euler((0.0, 0.0, math.radians(-26.0)), "XYZ")
         blade = build_plow_blade(mats, cfg)
         blade.location = Vector((0.72, 0.0, 0.032))
     else:
@@ -1710,10 +2142,10 @@ def render_robot_4views(config_name: str, title_banner: str, cfg: dict[str, Any]
 
     center = (0.22, 0.0, 0.50)
     views = [
-        ("iso_34", "ISO 3/4 VIEW (HERO)", (2.25, -1.85, 1.42), center, 44.0),
-        ("front", "FRONT VIEW (+X)", (2.90, 0.0, 0.56), (0.22, 0.0, 0.52), 42.0),
-        ("side", "SIDE VIEW (RIGHT / E-STOP)", (0.22, -2.80, 0.56), (0.22, 0.0, 0.50), 44.0),
-        ("top", "TOP VIEW (PLAN)", (0.22, -0.02, 3.00), (0.22, 0.0, 0.40), 44.0),
+        ("iso_34", "ISO 3/4 VIEW (YARBO HERO)", (2.25, -1.85, 1.28), center, 45.0),
+        ("front", "FRONT VIEW (+X / PANORAMIC MASK)", (2.85, 0.0, 0.56), (0.22, 0.0, 0.52), 43.0),
+        ("side", "SIDE VIEW (RIGHT / E-STOP)", (0.22, -2.75, 0.56), (0.22, 0.0, 0.50), 45.0),
+        ("top", "TOP VIEW (PLAN / ROOF SUITE)", (0.22, -0.02, 2.95), (0.22, 0.0, 0.40), 45.0),
     ]
 
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
@@ -1724,7 +2156,6 @@ def render_robot_4views(config_name: str, title_banner: str, cfg: dict[str, Any]
         bpy.context.scene.render.filepath = str(tmp_png)
         bpy.ops.render.render(write_still=True)
         panel = _load_png_rgb(tmp_png)
-        # Draw crisp header bar on each panel
         panel[0:32, :, :] = (panel[0:32, :, :].astype(np.float32) * 0.25 + np.array([18, 24, 34]) * 0.75).astype(np.uint8)
         _draw_text_rgb(panel, 12, 9, label, (240, 246, 255), scale=2)
         rendered_panels.append((key, panel))
@@ -1733,7 +2164,6 @@ def render_robot_4views(config_name: str, title_banner: str, cfg: dict[str, Any]
         except OSError:
             pass
 
-    # Composite 2x2 grid (1600 x 1244 with top title banner)
     ph, pw, _ = rendered_panels[0][1].shape
     banner_h = 44
     grid = np.full((banner_h + ph * 2, pw * 2, 3), (16, 20, 28), dtype=np.uint8)
@@ -1743,7 +2173,6 @@ def render_robot_4views(config_name: str, title_banner: str, cfg: dict[str, Any]
         y0 = banner_h + r * ph
         x0 = c * pw
         grid[y0 : y0 + ph, x0 : x0 + pw] = panel
-    # Crisp 2px separator lines
     grid[banner_h + ph - 1 : banner_h + ph + 1, :, :] = (40, 52, 68)
     grid[banner_h:, pw - 1 : pw + 1, :] = (40, 52, 68)
 
@@ -1767,6 +2196,7 @@ def main() -> None:
         ("snow_plow_auger_shell.usdc", lambda m: build_snow_plow_auger_shell(m, cfg)),
         ("snow_auger.usdc", lambda m: build_snow_auger(m, cfg)),
         ("snow_chute.usdc", lambda m: build_snow_chute(m)),
+        ("snow_throw_plume.usdc", lambda m: build_snow_throw_plume(m)),
         ("plow_blade.usdc", lambda m: build_plow_blade(m, cfg)),
         ("indoor_vacuum_shell.usdc", lambda m: build_indoor_vacuum_shell(m, cfg)),
         ("side_brush.usdc", lambda m: build_side_brush(m)),
@@ -1787,16 +2217,15 @@ def main() -> None:
         obj = fn(mats)
         export_usdc(obj, MESH_DIR / fname)
 
-    # Render mandatory 4-view studio QA sheets for BOTH robot configurations
     render_robot_4views(
         "snow",
-        "CLEANBOT S1 | SNOW PLOW + ROTARY AUGER (1.42 X 0.92 X 1.04 M)",
+        "CLEANBOT S1 YARBO CORE | SNOW BLOWER (1.42 X 0.92 X 1.04 M)",
         cfg,
         PREVIEW_DIR / "cleanbot_snow_views.png",
     )
     render_robot_4views(
         "vacuum",
-        "CLEANBOT S1 | INDOOR CAMPUS VACUUM + 35L HOPPER (0.76 M DECK)",
+        "CLEANBOT S1 YARBO CORE | CAMPUS VACUUM + 35L HOPPER (0.76 M)",
         cfg,
         PREVIEW_DIR / "cleanbot_vacuum_views.png",
     )
