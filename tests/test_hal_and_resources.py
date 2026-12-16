@@ -33,7 +33,9 @@ class _MockKitHandler(socketserver.StreamRequestHandler):
         self.server.commands.append(req)  # type: ignore[attr-defined]
         state = self.server.sim_state  # type: ignore[attr-defined]
         if cmd == "drive_to_pose":
-            state["goal"] = (float(req.get("x", state["x"])), float(req.get("y", state["y"])), float(req.get("yaw_deg", state["yaw_deg"])))
+            yaw_raw = req.get("yaw_deg", None)
+            gyaw = state["yaw_deg"] if yaw_raw is None else float(yaw_raw)
+            state["goal"] = (float(req.get("x", state["x"])), float(req.get("y", state["y"])), gyaw)
             state["drive_status"] = "driving"
             resp = {"ok": True, "cmd": cmd, "drive_status": "driving", "pose": {"x": state["x"], "y": state["y"], "yaw_deg": state["yaw_deg"]}}
         elif cmd == "set_robot_velocity":
@@ -329,6 +331,101 @@ class TestRealAndSimAdapters(unittest.TestCase):
             tcp_server.server_close()
             http_server.shutdown()
             http_server.server_close()
+
+    def test_sim_cleaner_stage3_fast_speeds_yaw_policy_and_reset_snow_blanket(self) -> None:
+        tcp_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockKitHandler)
+        tcp_server.commands = []  # type: ignore[attr-defined]
+        tcp_server.sim_state = {  # type: ignore[attr-defined]
+            "x": -14.0,
+            "y": -6.0,
+            "yaw_deg": 0.0,
+            "vx": 0.0,
+            "wz": 0.0,
+            "goal": None,
+            "drive_status": "idle",
+        }
+        tcp_port = tcp_server.server_address[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_cam:
+            s_cam.bind(("127.0.0.1", 0))
+            unused_cam_port = int(s_cam.getsockname()[1])
+
+        t1 = threading.Thread(target=tcp_server.serve_forever, daemon=True)
+        t1.start()
+        try:
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=tcp_port,
+                    camera_port=unused_cam_port,
+                    timeout_s=1.0,
+                    nav_poll_interval_s=0.005,
+                ),
+                site_id="street_plaza",
+            )
+            self.assertTrue(sim.connect())
+
+            # 1. Stage 3 fast speed defaults (work both before & after robots/cleanbot_s1.json merge)
+            self.assertGreaterEqual(sim.get_mode_speed_mps(CleaningMode.SNOW_BLOWER), 1.15)
+            self.assertGreaterEqual(sim.get_mode_speed_mps(CleaningMode.TURBO), 1.15)
+            self.assertGreaterEqual(sim.get_mode_speed_mps(CleaningMode.SNOW_PLOW), 1.25)
+            self.assertGreaterEqual(sim.get_mode_speed_mps(CleaningMode.VACUUM_ECO), 1.35)
+            self.assertGreaterEqual(sim.get_mode_speed_mps(CleaningMode.VACUUM_TURBO), 1.35)
+            self.assertGreaterEqual(sim.get_mode_speed_mps(CleaningMode.IDLE), 1.80)
+
+            # Velocity clamp honors Stage 3 max_vx=1.85 and max_wz=2.20
+            self.assertTrue(sim.set_velocity(2.5, 0.0, 3.0))
+            vel_cmds = [c for c in tcp_server.commands if c["cmd"] == "set_robot_velocity"]  # type: ignore[attr-defined]
+            self.assertAlmostEqual(vel_cmds[-1]["vx"], 1.85, places=2)
+            self.assertAlmostEqual(vel_cmds[-1]["wz"], 2.20, places=2)
+
+            # 2. Non-dock navigation MUST send yaw_deg=None on ALL waypoints and fast snow_blower speed (1.15 m/s)
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            nav_field = sim.navigate_to(-2.0, -2.0, 45.0, cleaning_mode=CleaningMode.SNOW_BLOWER)
+            self.assertEqual(nav_field.status, "reached")
+            drive_cmds_field = [c for c in tcp_server.commands if c["cmd"] == "drive_to_pose"]  # type: ignore[attr-defined]
+            self.assertGreaterEqual(len(drive_cmds_field), 1)
+            for dc in drive_cmds_field:
+                self.assertIsNone(dc.get("yaw_deg"), f"Non-dock waypoint must send yaw_deg=None, got {dc}")
+                self.assertAlmostEqual(float(dc["max_speed_mps"]), 1.15, places=2)
+
+            # Snow plow speed = 1.25 m/s, also yaw_deg=None away from dock
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            nav_plow = sim.navigate_to(2.0, -2.0, 90.0, cleaning_mode=CleaningMode.SNOW_PLOW)
+            self.assertEqual(nav_plow.status, "reached")
+            drive_cmds_plow = [c for c in tcp_server.commands if c["cmd"] == "drive_to_pose"]  # type: ignore[attr-defined]
+            self.assertTrue(all(dc.get("yaw_deg") is None for dc in drive_cmds_plow))
+            self.assertAlmostEqual(float(drive_cmds_plow[0]["max_speed_mps"]), 1.25, places=2)
+
+            # 3. Dock return navigation MUST keep yaw_deg=None on intermediate waypoints,
+            #    align final yaw_deg ONLY at dock, and use fast transit speed (1.80 m/s)
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            dock_x, dock_y = sim._dock_xy
+            nav_dock = sim.navigate_to(dock_x, dock_y, 0.0, cleaning_mode=CleaningMode.IDLE)
+            self.assertEqual(nav_dock.status, "reached")
+            drive_cmds_dock = [c for c in tcp_server.commands if c["cmd"] == "drive_to_pose"]  # type: ignore[attr-defined]
+            self.assertGreaterEqual(len(drive_cmds_dock), 1)
+            for mid_dc in drive_cmds_dock[:-1]:
+                self.assertIsNone(mid_dc.get("yaw_deg"), f"Intermediate dock approach must send yaw_deg=None, got {mid_dc}")
+            self.assertEqual(drive_cmds_dock[-1].get("yaw_deg"), 0.0)
+            self.assertAlmostEqual(float(drive_cmds_dock[-1]["max_speed_mps"]), 1.80, places=2)
+
+            # 4. clear_faults() and reset_site_state() MUST send reset_snow_blanket to :8227
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            sim.clear_faults()
+            cmds_after_clear = [c["cmd"] for c in tcp_server.commands]  # type: ignore[attr-defined]
+            self.assertIn("stop_pedestrian_patrol", cmds_after_clear)
+            self.assertIn("reset_snow_blanket", cmds_after_clear)
+
+            tcp_server.commands.clear()  # type: ignore[attr-defined]
+            sim.reset_site_state()
+            cmds_after_reset = [c["cmd"] for c in tcp_server.commands]  # type: ignore[attr-defined]
+            self.assertIn("set_site", cmds_after_reset)
+            self.assertIn("reset_snow_blanket", cmds_after_reset)
+            self.assertIn("clear_safe_stop", cmds_after_reset)
+            self.assertEqual(sim.get_lighting(), "day")
+        finally:
+            tcp_server.shutdown()
+            tcp_server.server_close()
 
     def test_sim_cleaner_end_to_end_live_controller_closed_loop_lidar_and_cancel(self) -> None:
         root = Path(__file__).resolve().parents[1]

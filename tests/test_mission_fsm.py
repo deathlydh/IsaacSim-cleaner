@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import tempfile
 import unittest
 
@@ -186,7 +187,20 @@ class _ScriptedNavAdapter(MockCleanerAdapter):
         cancel_check: object = None,
     ) -> NavigationResult:
         idx = len(self.nav_calls)
-        self.nav_calls.append({"idx": idx, "x": x, "y": y, "zone_id": zone_id, "cleaning_mode": cleaning_mode})
+        pose_before = self.get_telemetry().pose
+        self.nav_calls.append(
+            {
+                "idx": idx,
+                "from_x": pose_before.x,
+                "from_y": pose_before.y,
+                "x": x,
+                "y": y,
+                "yaw_deg": yaw_deg,
+                "zone_id": zone_id,
+                "cleaning_mode": cleaning_mode,
+                "timeout_s": timeout_s,
+            }
+        )
         if idx < len(self._outcomes) and self._outcomes[idx] is not None:
             return self._outcomes[idx]  # type: ignore[return-value]
         return super().navigate_to(
@@ -402,6 +416,117 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
         self.assertGreaterEqual(finished["summary"]["warnings_count"], 1)
         events = self.db.list_events(mission_id=mission["id"])
         self.assertGreaterEqual(sum(1 for e in events if e["code"] == "WAYPOINT_UNREACHABLE"), 1)
+
+    def test_adaptive_nav_timeout_scales_with_distance_for_isaac_and_mock(self) -> None:
+        ad_isaac = _ScriptedNavAdapter([], site_id="street_plaza", step_sleep_s=0.0)
+        ad_isaac.mode_name = "isaac"
+        mm_isaac = MissionManager(
+            data_service=self.db,
+            adapter=ad_isaac,
+            outbox=PersistentOutbox(self.outbox_path),
+            default_waypoint_budget=6,
+        )
+
+        # Direct formula check: eff_timeout = max(75.0, dist_m / 0.25 + 35.0)
+        p0 = RobotPose(0.0, 0.0, 0.0)
+        self.assertEqual(mm_isaac._compute_nav_timeout_s(5.0, 0.0, start_pose=p0), 75.0)
+        self.assertEqual(mm_isaac._compute_nav_timeout_s(20.0, 0.0, start_pose=p0), 115.0)
+        self.assertEqual(mm_isaac._compute_nav_timeout_s(40.0, 0.0, start_pose=p0), 195.0)
+
+        # End-to-end mission on isaac mode: EVERY navigate_to call (coverage & dock return) uses adaptive timeout >= 75s
+        mission = mm_isaac.create_mission(
+            name="Тест адаптивного таймаута 3D",
+            site_id="street_plaza",
+            zone_ids=["E1", "P1"],
+            auto_start=False,
+        )
+        finished = mm_isaac.start_mission(mission["id"], zone_ids=["E1", "P1"], waypoint_budget=6, blocking=True)
+        self.assertIn(finished["status"], ("completed_success", "completed_with_warnings"))
+        self.assertGreater(len(ad_isaac.nav_calls), 4)
+        for call in ad_isaac.nav_calls:
+            dist_m = math.hypot(
+                float(call["x"]) - float(call["from_x"]),  # type: ignore[arg-type]
+                float(call["y"]) - float(call["from_y"]),  # type: ignore[arg-type]
+            )
+            expected = round(max(75.0, dist_m / 0.25 + 35.0), 2)
+            self.assertGreaterEqual(float(call["timeout_s"]), 75.0)  # type: ignore[arg-type]
+            self.assertAlmostEqual(float(call["timeout_s"]), expected, delta=0.5)  # type: ignore[arg-type]
+
+        # Mock mode keeps fast bounded timeouts while scaling safely with distance
+        ad_mock = _ScriptedNavAdapter([], site_id="street_plaza", step_sleep_s=0.0)
+        mm_mock = MissionManager(
+            data_service=self.db,
+            adapter=ad_mock,
+            outbox=PersistentOutbox(self.outbox_path),
+            default_waypoint_budget=6,
+        )
+        self.assertEqual(mm_mock._compute_nav_timeout_s(5.0, 0.0, start_pose=p0), 25.0)
+        self.assertGreater(mm_mock._compute_nav_timeout_s(40.0, 0.0, start_pose=p0), 60.0)
+
+    def test_sequential_boustrophedon_stripes_without_diagonal_jumping(self) -> None:
+        ad = _ScriptedNavAdapter([], site_id="street_plaza", step_sleep_s=0.0)
+        mm = MissionManager(
+            data_service=self.db,
+            adapter=ad,
+            outbox=PersistentOutbox(self.outbox_path),
+            default_waypoint_budget=12,
+        )
+
+        # 1. Single-zone E1 with 6 stripes: monotonic Y progression, alternating +X / -X, forward continuation past targets
+        m_e1 = mm.create_mission(name="Змейка E1", site_id="street_plaza", zone_ids=["E1"], auto_start=False)
+        fin_e1 = mm.start_mission(m_e1["id"], zone_ids=["E1"], waypoint_budget=6, blocking=True)
+        self.assertIn(fin_e1["status"], ("completed_success", "completed_with_warnings"))
+        self.assertGreaterEqual(fin_e1["coverage_pct"], 95.0)
+
+        plan_e1 = mm._active_stripe_plan
+        self.assertEqual(len(plan_e1), 6)
+        stripe_ys = [float(s["mid_y"]) for s in plan_e1]
+        self.assertEqual(stripe_ys, sorted(stripe_ys), "E1 stripes must progress monotonically bottom-to-top")
+        for i in range(1, len(plan_e1)):
+            self.assertNotEqual(
+                plan_e1[i]["going_east"],
+                plan_e1[i - 1]["going_east"],
+                "Consecutive boustrophedon stripes must alternate +X / -X",
+            )
+
+        # Verify snow_01 (-13.0, -4.5) was visited on its stripe AND the robot continued forward along the same stripe
+        e1_legs = [c for c in ad.nav_calls if c["zone_id"] == "E1"]
+        snow01_idx = next(
+            (i for i, c in enumerate(e1_legs) if math.hypot(float(c["x"]) - (-13.0), float(c["y"]) - (-4.5)) < 0.2),  # type: ignore[arg-type]
+            None,
+        )
+        self.assertIsNotNone(snow01_idx, "snow_01 must be visited on its stripe")
+        assert snow01_idx is not None
+        leg_to_snow = e1_legs[snow01_idx]
+        leg_after_snow = e1_legs[snow01_idx + 1]
+        dx_in = float(leg_to_snow["x"]) - float(leg_to_snow["from_x"])  # type: ignore[arg-type]
+        dx_out = float(leg_after_snow["x"]) - float(leg_after_snow["from_x"])  # type: ignore[arg-type]
+        self.assertGreater(dx_in * dx_out, 0.0, "After clearing snow_01, robot must continue forward along the stripe without turning back")
+
+        # 2. Full 4-zone mission: strict zone order E1 -> S1 -> G1 -> P1, no diagonal cross-plaza jumps
+        ad_full = _ScriptedNavAdapter([], site_id="street_plaza", step_sleep_s=0.0)
+        mm_full = MissionManager(
+            data_service=self.db,
+            adapter=ad_full,
+            outbox=PersistentOutbox(self.outbox_path),
+            default_waypoint_budget=12,
+        )
+        m_full = mm_full.create_mission(name="Полная площадь по полосам", site_id="street_plaza", auto_start=False)
+        fin_full = mm_full.start_mission(m_full["id"], blocking=True)
+        self.assertIn(fin_full["status"], ("completed_success", "completed_with_warnings"))
+        self.assertGreaterEqual(fin_full["coverage_pct"], 95.0)
+
+        zone_seq: list[str] = []
+        for c in ad_full.nav_calls:
+            z = c["zone_id"]
+            if z is not None and (not zone_seq or zone_seq[-1] != z):
+                zone_seq.append(str(z))
+        self.assertEqual(zone_seq, ["E1", "S1", "G1", "P1"], "Zones must be traversed strictly sequentially")
+
+        # Entering P1 from G1 (east side) must begin from P1's EAST end (going west), NOT jumping diagonally to west
+        p1_stripes = [s for s in mm_full._active_stripe_plan if s["zone_id"] == "P1"]
+        self.assertTrue(p1_stripes)
+        self.assertFalse(p1_stripes[0]["going_east"], "P1 entry after G1 must start from the closer east end")
 
 
 if __name__ == "__main__":
