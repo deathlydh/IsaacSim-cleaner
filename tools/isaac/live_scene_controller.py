@@ -10,7 +10,7 @@ Design invariants (NVIDIA Isaac Sim 6.1):
 
 Locked TCP `:8227` newline-delimited JSON commands:
   `ping`, `get_state`, `set_robot_velocity`, `drive_to_pose`, `set_site`, `set_attachment`,
-  `set_cleaning_deck`, `clear_target`, `spawn_target`, `set_lighting`,
+  `set_cleaning_deck`, `clear_target`, `spawn_target`, `reset_snow_blanket`, `set_lighting`,
   `start_pedestrian_patrol`, `stop_pedestrian_patrol`, `safe_stop`, `clear_safe_stop`.
 
 Locked HTTP `:8765` endpoints:
@@ -65,6 +65,8 @@ DEFAULT_HTTP_PORT = 8765
 
 VALID_LIGHTING_PRESETS = ("day", "dusk", "night")
 VALID_SITES = ("street_plaza", "campus_hall")
+STREET_PLAZA_PED_PARK_POS: tuple[float, float, float] = (-1.2, 12.6, 0.0)
+STREET_PLAZA_PED_PARK_YAW_DEG: float = -90.0
 LOCKED_COMMANDS = (
     "ping",
     "get_state",
@@ -75,6 +77,7 @@ LOCKED_COMMANDS = (
     "set_cleaning_deck",
     "clear_target",
     "spawn_target",
+    "reset_snow_blanket",
     "set_lighting",
     "start_pedestrian_patrol",
     "stop_pedestrian_patrol",
@@ -580,6 +583,12 @@ class LiveCleanerController:
     WHEEL_HALF_TRACK_M: float = 0.34
     # Skid-steer effective half-track accounts for lateral tire scrub on 4WD rovers
     SKID_STEER_HALF_TRACK_M: float = 0.56
+    MAX_VX_MPS: float = 1.85
+    MAX_WZ_RPS: float = 2.40
+    TURN_IN_PLACE_ERR_DEG: float = 75.0
+    MAX_WHEEL_JOINT_VEL_DEG_S: float = 1800.0
+    BLADE_FORWARD_OFFSET_M: float = 0.75
+    BLADE_CLEAR_RADIUS_M: float = 1.05
     LIDAR_NUM_RAYS: int = 90
     LIDAR_MIN_RANGE_M: float = 0.25
     LIDAR_MAX_RANGE_M: float = 20.0
@@ -627,6 +636,7 @@ class LiveCleanerController:
         self.cleaning_mode: str = "idle"
         self.cleaning_requested_active: bool = False
         self._last_attachment_active: bool = False
+        self._last_plume_visible: bool | None = None
         self.chute_angle_deg: float = 35.0
         self.led_color: str = "blue"
         self.estop_active: bool = False
@@ -635,13 +645,17 @@ class LiveCleanerController:
         self._wheel_angle_left_deg: float = 0.0
         self._wheel_angle_right_deg: float = 0.0
 
+        # Indexed clearable 3D snow blanket tiles (`/World/SnowBlanket/*`)
+        self._snow_tiles: list[dict[str, Any]] = []
+        self._snow_cleared_count: int = 0
+
         # Closed-loop drive_to_pose controller state (no instant teleportation)
         self._drive_goal: tuple[float, float, float | None] | None = None
         self._drive_status: str = "idle"  # idle|driving|reached|obstacle_waiting|manual|estop
-        self._drive_max_speed_mps: float = 0.55
+        self._drive_max_speed_mps: float = 1.25
         self._drive_pos_tol_m: float = 0.22
         self._drive_yaw_tol_deg: float = 10.0
-        self._drive_prev_heading_err: float = 0.0
+        self._drive_prev_heading_err: float | None = None
 
         # 360-degree 90-ray LiDAR cache
         self._last_lidar_scan: dict[str, Any] = {
@@ -654,15 +668,17 @@ class LiveCleanerController:
         self._last_lidar_pose: tuple[float, float, float] | None = None
         self._last_lidar_ts: float = 0.0
 
-        # Pedestrian patrol state
+        # Pedestrian patrol state (synchronized sidewalk parking pose on street_plaza)
         self._ped_running: bool = False
         self._ped_loop: bool = True
         self._ped_elapsed_s: float = 0.0
         self._ped_clip_time_s: float = 0.0
         self._ped_phase: str = "parked"
         self._ped_clip: str = "Idle"
-        self._ped_pos: list[float] = [-8.0, 8.0, 0.0]
-        self._ped_yaw_deg: float = 0.0
+        self._ped_park_pos: list[float] = list(STREET_PLAZA_PED_PARK_POS)
+        self._ped_park_yaw_deg: float = STREET_PLAZA_PED_PARK_YAW_DEG
+        self._ped_pos: list[float] = list(STREET_PLAZA_PED_PARK_POS)
+        self._ped_yaw_deg: float = STREET_PLAZA_PED_PARK_YAW_DEG
         self._ped_animator: WaypointPatrolAnimator | None = None
         self._ped_sampler: _PedestrianSkelSampler | None = None
 
@@ -695,6 +711,9 @@ class LiveCleanerController:
             self._prev_physx_pose = None
             self._ped_running = False
             self._ped_sampler = None
+            self._snow_tiles = []
+            self._snow_cleared_count = 0
+            self._last_plume_visible = None
             self._explicit_stage = None
 
     def end_stage_switch(self, new_stage: Any | None = None) -> None:
@@ -730,6 +749,9 @@ class LiveCleanerController:
             self.vx = 0.0
             self.wz = 0.0
             self._last_lidar_pose = None
+            self._snow_tiles = []
+            self._snow_cleared_count = 0
+            self._last_plume_visible = None
             if stage is not None:
                 self._sync_from_stage(stage)
 
@@ -806,6 +828,120 @@ class LiveCleanerController:
             tr, rot, _sc, _pv, _ord = UsdGeom.XformCommonAPI(ped).GetXformVectors(0)
             self._ped_pos = [round(float(tr[0]), 4), round(float(tr[1]), 4), round(float(tr[2]), 4)]
             self._ped_yaw_deg = round(float(rot[2]), 2)
+            park_attr = ped.GetAttribute("cleaner:parkPosition")
+            park_yaw_attr = ped.GetAttribute("cleaner:parkYawDeg")
+            if park_attr and park_attr.Get() is not None:
+                pv = park_attr.Get()
+                self._ped_park_pos = [round(float(pv[0]), 4), round(float(pv[1]), 4), round(float(pv[2]), 4)]
+            elif self.site_id == "street_plaza":
+                self._ped_park_pos = list(STREET_PLAZA_PED_PARK_POS)
+            else:
+                self._ped_park_pos = list(self._ped_pos)
+            if park_yaw_attr and park_yaw_attr.Get() is not None:
+                self._ped_park_yaw_deg = round(float(park_yaw_attr.Get()), 2)
+            elif self.site_id == "street_plaza":
+                self._ped_park_yaw_deg = STREET_PLAZA_PED_PARK_YAW_DEG
+            else:
+                self._ped_park_yaw_deg = self._ped_yaw_deg
+        elif self.site_id == "street_plaza":
+            self._ped_park_pos = list(STREET_PLAZA_PED_PARK_POS)
+            self._ped_park_yaw_deg = STREET_PLAZA_PED_PARK_YAW_DEG
+            self._ped_pos = list(STREET_PLAZA_PED_PARK_POS)
+            self._ped_yaw_deg = STREET_PLAZA_PED_PARK_YAW_DEG
+
+        self._index_snow_blanket(stage)
+        self._apply_cleaning_deck_visuals(stage, attachment_active=self._compute_module_status()["attachment_active"])
+
+    def _index_snow_blanket(self, stage: Any) -> int:
+        """Index all `/World/SnowBlanket/*` tile prim paths, world `(x, y)` centers, and cleared status."""
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        tiles: list[dict[str, Any]] = []
+        cleared_cnt = 0
+        blanket = stage.GetPrimAtPath("/World/SnowBlanket") if stage is not None else None
+        if blanket and blanket.IsValid():
+            for child in blanket.GetChildren():
+                cx: float | None = None
+                cy: float | None = None
+                cxy_attr = child.GetAttribute("cleaner:centerXY")
+                if cxy_attr and cxy_attr.Get() is not None:
+                    v = cxy_attr.Get()
+                    cx, cy = float(v[0]), float(v[1])
+                else:
+                    try:
+                        tr, *_ = UsdGeom.XformCommonAPI(child).GetXformVectors(0)
+                        cx, cy = float(tr[0]), float(tr[1])
+                    except Exception:
+                        try:
+                            mat = UsdGeom.Xformable(child).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+                            tr = mat.ExtractTranslation()
+                            cx, cy = float(tr[0]), float(tr[1])
+                        except Exception:
+                            continue
+                c_attr = child.GetAttribute("cleaner:cleared")
+                is_cleared = bool(c_attr.Get()) if c_attr and c_attr.Get() is not None else False
+                if not is_cleared:
+                    try:
+                        if UsdGeom.Imageable(child).ComputeVisibility() == UsdGeom.Tokens.invisible:
+                            is_cleared = True
+                    except Exception:
+                        pass
+                if is_cleared:
+                    cleared_cnt += 1
+                tiles.append(
+                    {
+                        "path": str(child.GetPath()),
+                        "x": float(cx),
+                        "y": float(cy),
+                        "cleared": bool(is_cleared),
+                    }
+                )
+        self._snow_tiles = tiles
+        self._snow_cleared_count = cleared_cnt
+        return len(tiles)
+
+    def _snow_blanket_summary(self) -> dict[str, Any]:
+        total = len(self._snow_tiles)
+        cleared = int(self._snow_cleared_count)
+        pct = round((100.0 * cleared / total), 2) if total > 0 else 0.0
+        return {"total": total, "cleared": cleared, "pct": pct}
+
+    def _clear_snow_blanket_under_blade(self, stage: Any) -> int:
+        """Hide visible `/World/SnowBlanket/*` tiles swept by CleanBot's front plow/auger blade."""
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        if self.site_id != "street_plaza" or stage is None:
+            return 0
+        if not self._snow_tiles:
+            blanket = stage.GetPrimAtPath("/World/SnowBlanket")
+            if blanket and blanket.IsValid():
+                self._index_snow_blanket(stage)
+            if not self._snow_tiles:
+                return 0
+
+        yaw_rad = math.radians(self.pose[2])
+        x_blade = self.pose[0] + self.BLADE_FORWARD_OFFSET_M * math.cos(yaw_rad)
+        y_blade = self.pose[1] + self.BLADE_FORWARD_OFFSET_M * math.sin(yaw_rad)
+        r2 = self.BLADE_CLEAR_RADIUS_M * self.BLADE_CLEAR_RADIUS_M
+
+        hits = [
+            tile
+            for tile in self._snow_tiles
+            if (not tile["cleared"])
+            and ((tile["x"] - x_blade) ** 2 + (tile["y"] - y_blade) ** 2) <= r2
+        ]
+        if not hits:
+            return 0
+
+        with Usd.EditContext(stage, self._session_layer(stage)):
+            for tile in hits:
+                prim = stage.GetPrimAtPath(tile["path"])
+                if prim and prim.IsValid():
+                    UsdGeom.Imageable(prim).MakeInvisible()
+                    c_attr = prim.GetAttribute("cleaner:cleared")
+                    if c_attr:
+                        c_attr.Set(True)
+                tile["cleared"] = True
+                self._snow_cleared_count += 1
+        return len(hits)
 
     def _session_layer(self, stage: Any) -> Any:
         return stage.GetSessionLayer() or stage.GetRootLayer()
@@ -868,8 +1004,9 @@ class LiveCleanerController:
         half_track = self.SKID_STEER_HALF_TRACK_M if use_skid_steer_scale else self.WHEEL_HALF_TRACK_M
         v_left = (vx - wz * half_track) / wheel_r
         v_right = (vx + wz * half_track) / wheel_r
-        deg_l = math.degrees(v_left)
-        deg_r = math.degrees(v_right)
+        max_vel = self.MAX_WHEEL_JOINT_VEL_DEG_S
+        deg_l = max(-max_vel, min(max_vel, math.degrees(v_left)))
+        deg_r = max(-max_vel, min(max_vel, math.degrees(v_right)))
         mapping = {
             "FrontLeftWheelJoint": deg_l,
             "RearLeftWheelJoint": deg_l,
@@ -949,6 +1086,23 @@ class LiveCleanerController:
                 ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
                 op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
                 op.Set(float(self.chute_angle_deg))
+
+            # 3D SnowThrowPlume visibility: strictly ON only when snow_blower/turbo AND base moving (interlock)
+            plume = stage.GetPrimAtPath(f"{att_path}/DischargeChute/SnowThrowPlume")
+            show_plume = bool(
+                eff_active
+                and self.attachment_type == "snow_plow_auger"
+                and self.cleaning_mode in ("snow_blower", "turbo")
+            )
+            if plume and plume.IsValid():
+                plume_img = UsdGeom.Imageable(plume)
+                if show_plume:
+                    plume_img.MakeVisible()
+                else:
+                    plume_img.MakeInvisible()
+                self._last_plume_visible = show_plume
+            else:
+                self._last_plume_visible = None
 
             # Raise/lower PlowBlade strictly gated by hardware interlock (attachment_active)
             blade = stage.GetPrimAtPath(f"{att_path}/PlowBlade")
@@ -1317,21 +1471,30 @@ class LiveCleanerController:
                     target_yaw = math.degrees(math.atan2(dy, dx))
                     err_deg = _wrap_angle_deg(target_yaw - self.pose[2])
                     err_rad = math.radians(err_deg)
-                    d_err = (err_rad - self._drive_prev_heading_err) / max(dt, 0.01) if dt > 0.0 else 0.0
+                    d_err = (
+                        0.0
+                        if (self._drive_prev_heading_err is None or dt <= 0.0)
+                        else (err_rad - self._drive_prev_heading_err) / max(dt, 0.01)
+                    )
                     self._drive_prev_heading_err = err_rad
-                    wz_cmd = max(-1.15, min(1.15, 1.85 * err_rad + 0.12 * d_err))
-                    if abs(err_deg) > 36.0:
-                        # Turn in place first so 4WD skid-steer tracks cleanly without wide arcs
+                    wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.35 * err_rad + 0.14 * d_err))
+                    if abs(err_deg) > self.TURN_IN_PLACE_ERR_DEG:
+                        # Turn in place ONLY for sharp heading errors > 75 deg
                         vx_cmd = 0.0
-                        if abs(wz_cmd) < 0.28:
-                            wz_cmd = math.copysign(0.28, err_rad)
+                        if abs(wz_cmd) < 0.45:
+                            wz_cmd = math.copysign(0.45, err_rad)
                     else:
+                        # Smoothly arc toward waypoint while driving forward (abs(err_deg) <= 75 deg)
                         align = max(0.25, math.cos(err_rad))
                         approach = min(1.0, dist / 0.85)
-                        vx_cmd = max(0.14, self._drive_max_speed_mps * approach * align)
+                        vx_cmd = max(0.18, self._drive_max_speed_mps * approach * align)
                         vx_cmd = min(self._drive_max_speed_mps, vx_cmd)
                         if not physx_active and dt > 0.0:
                             vx_cmd = min(vx_cmd, dist / dt)
+                    if not physx_active and dt > 0.0:
+                        max_step_wz = abs(err_rad) / dt
+                        if abs(wz_cmd) > max_step_wz:
+                            wz_cmd = math.copysign(max_step_wz, err_rad)
 
                     # Forward obstacle safety hold during forward driving (allows turning away)
                     front_obs = bool(scan.get("obstacle_detected"))
@@ -1343,7 +1506,7 @@ class LiveCleanerController:
                     else:
                         self._drive_status = "driving"
                 else:
-                    # Within position tolerance (<= 0.25 m): align final yaw if requested
+                    # Within position tolerance: finish immediately if yaw_deg is None, else align final yaw
                     if gyaw_opt is None:
                         self._drive_goal = None
                         self._drive_status = "reached"
@@ -1358,9 +1521,10 @@ class LiveCleanerController:
                             wz_cmd = 0.0
                         else:
                             yaw_err_rad = math.radians(yaw_err_deg)
-                            wz_cmd = max(-0.95, min(0.95, 1.65 * yaw_err_rad))
-                            if abs(wz_cmd) < 0.22:
-                                wz_cmd = math.copysign(0.22, yaw_err_rad)
+                            max_align_wz = min(1.80, self.MAX_WZ_RPS)
+                            wz_cmd = max(-max_align_wz, min(max_align_wz, 2.10 * yaw_err_rad))
+                            if abs(wz_cmd) < 0.32:
+                                wz_cmd = math.copysign(0.32, yaw_err_rad)
                             if not physx_active and dt > 0.0:
                                 max_step_wz = abs(yaw_err_rad) / dt
                                 if abs(wz_cmd) > max_step_wz:
@@ -1403,7 +1567,7 @@ class LiveCleanerController:
                 else:
                     self._apply_wheel_drives(st, self._cmd_vx, self._cmd_wz, use_skid_steer_scale=True)
 
-            # 5. Strict 3-Module Hardware Interlock: spin auger/brushes ONLY when attachment_active == True!
+            # 5. Strict 3-Module Hardware Interlock: spin auger/brushes & clear snow blanket ONLY when active!
             modules = self._compute_module_status()
             att_active = bool(modules["attachment_active"])
             if att_active:
@@ -1416,8 +1580,10 @@ class LiveCleanerController:
                         rpm = 145.0 if self.cleaning_mode in ("vacuum_turbo", "turbo") else 95.0
                         self._brush_angle_deg = (self._brush_angle_deg + rpm * 6.0 * dt) % 360.0
                 self._apply_cleaning_deck_visuals(st, attachment_active=True)
-            elif self._last_attachment_active:
-                # Immediately lift blade and freeze auger/brushes the instant DriveBase stops!
+                if self.site_id == "street_plaza":
+                    self._clear_snow_blanket_under_blade(st)
+            elif self._last_attachment_active or self._last_plume_visible is True:
+                # Immediately lift blade, freeze auger/brushes, and extinguish SnowThrowPlume when DriveBase stops!
                 self._apply_cleaning_deck_visuals(st, attachment_active=False)
             self._last_attachment_active = att_active
 
@@ -1511,7 +1677,7 @@ class LiveCleanerController:
                 item.done.set()
 
     # ------------------------------------------------------------------
-    # Command Dispatcher (all 14 locked JSON commands)
+    # Command Dispatcher (all 15 locked JSON commands)
     # ------------------------------------------------------------------
     def handle_command(self, request: dict[str, Any], *, allow_deferred: bool = False) -> Any:
         Gf, Sdf, Usd, UsdGeom, _UsdLux, _UsdPhysics, UsdShade, *_ = import_pxr()
@@ -1586,6 +1752,7 @@ class LiveCleanerController:
                         "clip": self._ped_clip,
                     },
                     "targets": self._target_summary(stage),
+                    "snow_blanket": self._snow_blanket_summary(),
                 }
 
             if cmd == "set_robot_velocity":
@@ -1600,8 +1767,8 @@ class LiveCleanerController:
                         self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
                         self._apply_cleaning_deck_visuals(stage, attachment_active=False)
                     return {"ok": False, "cmd": cmd, "error": "estop_active", "vx": 0.0, "wz": 0.0}
-                self._cmd_vx = max(-1.2, min(1.2, vx))
-                self._cmd_wz = max(-1.5, min(1.5, wz))
+                self._cmd_vx = max(-self.MAX_VX_MPS, min(self.MAX_VX_MPS, vx))
+                self._cmd_wz = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, wz))
                 physx_active = self._is_physx_active()
                 if not physx_active:
                     self.vx = self._cmd_vx
@@ -1613,8 +1780,9 @@ class LiveCleanerController:
                 if stage is not None:
                     self._apply_wheel_drives(stage, self._cmd_vx, self._cmd_wz, use_skid_steer_scale=physx_active)
                     mods = self._compute_module_status()
-                    if not mods["attachment_active"]:
-                        self._apply_cleaning_deck_visuals(stage, attachment_active=False)
+                    att_now = bool(mods["attachment_active"])
+                    self._apply_cleaning_deck_visuals(stage, attachment_active=att_now)
+                    self._last_attachment_active = att_now
                 return {"ok": True, "cmd": cmd, "vx": self._cmd_vx, "wz": self._cmd_wz, "drive_status": self._drive_status}
 
             if cmd == "drive_to_pose":
@@ -1623,8 +1791,8 @@ class LiveCleanerController:
                 x = float(params.get("x", self.pose[0]))
                 y = float(params.get("y", self.pose[1]))
                 yaw_raw = params.get("yaw_deg", None)
-                yaw_opt = _wrap_angle_deg(float(yaw_raw)) if yaw_raw is not None else None
-                max_speed = max(0.15, min(0.95, float(params.get("max_speed_mps", 0.55))))
+                yaw_opt = _wrap_angle_deg(float(yaw_raw)) if (yaw_raw is not None and str(yaw_raw).strip() != "") else None
+                max_speed = max(0.15, min(self.MAX_VX_MPS, float(params.get("max_speed_mps", 1.25))))
                 pos_tol = max(0.05, min(0.25, float(params.get("pos_tol_m", 0.22))))
                 yaw_tol = max(2.0, min(45.0, float(params.get("yaw_tol_deg", 10.0))))
 
@@ -1639,17 +1807,20 @@ class LiveCleanerController:
                     self._drive_status = "reached"
                     if stage is not None:
                         self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
+                        self._apply_cleaning_deck_visuals(stage, attachment_active=False)
+                        self._last_attachment_active = False
                 else:
                     self._drive_goal = (x, y, yaw_opt)
                     self._drive_max_speed_mps = max_speed
                     self._drive_pos_tol_m = pos_tol
                     self._drive_yaw_tol_deg = yaw_tol
-                    self._drive_prev_heading_err = 0.0
+                    self._drive_prev_heading_err = None
                     self._drive_status = "driving"
                 return {
                     "ok": True,
                     "cmd": cmd,
                     "drive_status": self._drive_status,
+                    "max_speed_mps": round(max_speed, 3),
                     "goal": {"x": x, "y": y, "yaw_deg": yaw_opt},
                     "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]},
                 }
@@ -1719,6 +1890,8 @@ class LiveCleanerController:
                             if sa:
                                 sa.Set(site_id)
                         set_robot_attachment(stage, default_att, robot_root_path=self.robot_path)
+                    self._apply_cleaning_deck_visuals(stage, attachment_active=False)
+                    self._last_attachment_active = False
                 return _build_site_resp(False)
 
             if cmd == "set_attachment":
@@ -1729,6 +1902,7 @@ class LiveCleanerController:
                 if stage is not None:
                     with Usd.EditContext(stage, self._session_layer(stage)):
                         set_robot_attachment(stage, att, robot_root_path=self.robot_path)
+                    self._apply_cleaning_deck_visuals(stage)
                 return {"ok": True, "cmd": cmd, "attachment_type": self.attachment_type}
 
             if cmd == "set_cleaning_deck":
@@ -1832,6 +2006,44 @@ class LiveCleanerController:
                 self._last_lidar_pose = None
                 return {"ok": True, "cmd": cmd, "target_id": tid, "kind": kind, "x": x, "y": y, "radius_m": radius_m}
 
+            if cmd == "reset_snow_blanket":
+                if stage is None:
+                    return {"ok": False, "cmd": cmd, "error": "no_stage"}
+                tiles_restored = 0
+                targets_restored = 0
+                with Usd.EditContext(stage, self._session_layer(stage)):
+                    blanket = stage.GetPrimAtPath("/World/SnowBlanket")
+                    if blanket and blanket.IsValid():
+                        if not self._snow_tiles:
+                            self._index_snow_blanket(stage)
+                        for child in blanket.GetChildren():
+                            UsdGeom.Imageable(child).MakeVisible()
+                            c_attr = child.GetAttribute("cleaner:cleared")
+                            if c_attr:
+                                c_attr.Set(False)
+                            tiles_restored += 1
+                    for tile in self._snow_tiles:
+                        tile["cleared"] = False
+                    self._snow_cleared_count = 0
+
+                    t_root = stage.GetPrimAtPath("/World/Targets")
+                    if t_root and t_root.IsValid():
+                        for child in t_root.GetChildren():
+                            UsdGeom.Imageable(child).MakeVisible()
+                            c_attr = child.GetAttribute("cleaner:cleared")
+                            if c_attr:
+                                c_attr.Set(False)
+                            targets_restored += 1
+                self._last_lidar_pose = None
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "tiles_restored": tiles_restored,
+                    "targets_restored": targets_restored,
+                    "snow_blanket": self._snow_blanket_summary(),
+                    "targets": self._target_summary(stage),
+                }
+
             if cmd == "set_lighting":
                 preset = str(params.get("preset", "day")).strip().lower()
                 if preset not in VALID_LIGHTING_PRESETS:
@@ -1877,8 +2089,10 @@ class LiveCleanerController:
 
             if cmd == "stop_pedestrian_patrol":
                 self._ped_running = False
-                self._ped_phase = "stopped"
+                self._ped_phase = "parked"
                 self._ped_clip = "Idle"
+                self._ped_pos = list(self._ped_park_pos)
+                self._ped_yaw_deg = float(self._ped_park_yaw_deg)
                 if stage is not None:
                     session = self._session_layer(stage)
                     live_anim_path = f"{self.pedestrian_path}/Animations/LivePose"
@@ -1891,11 +2105,23 @@ class LiveCleanerController:
                             skel_spec.RemoveProperty(skel_spec.properties["skel:animationSource"])
                         ped = stage.GetPrimAtPath(self.pedestrian_path)
                         if ped and ped.IsValid():
+                            xf = UsdGeom.XformCommonAPI(ped)
+                            xf.SetTranslate(Gf.Vec3d(*self._ped_pos))
+                            xf.SetRotate(Gf.Vec3f(0.0, 0.0, self._ped_yaw_deg))
                             a_attr = ped.GetAttribute("cleaner:active")
                             if a_attr:
                                 a_attr.Set(False)
                             set_pedestrian_animation(stage, "idle", prim_path=self.pedestrian_path)
-                return {"ok": True, "cmd": cmd, "running": False, "clip": "Idle"}
+                self._last_lidar_pose = None
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "running": False,
+                    "phase": "parked",
+                    "clip": "Idle",
+                    "position": list(self._ped_pos),
+                    "yaw_deg": self._ped_yaw_deg,
+                }
 
             if cmd == "safe_stop":
                 self.estop_active = True
