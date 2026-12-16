@@ -28,6 +28,8 @@ INCIDENT_KIND_RU: dict[str, str] = {
     "wet_hazard": "Лужа (опасно для пылесоса)",
     "large_obstacle": "Крупное препятствие",
     "sensor_snow_fouled": "Залепление датчиков мокрым снегом",
+    "deep_snow_wall": "Снежный завал > 0.8 м",
+    "deferred_crowd": "Зона отложена из-за толпы",
 }
 
 ACTION_TAKEN_RU: dict[str, str] = {
@@ -38,6 +40,9 @@ ACTION_TAKEN_RU: dict[str, str] = {
     "flagged_ice": "Отмечен участок наледи",
     "bypassed": "Выполнен объезд A*",
     "alerted": "Отправлено оповещение диспетчеру",
+    "deferred_crowd": "Зона отложена из-за толпы",
+    "escalated_wall": "Эскалация оператору (завал > 0.8 м)",
+    "deep_snow_bite": "Пошаговое надкусывание сугроба",
 }
 
 OPERATOR_STATUS_RU: dict[str, str] = {
@@ -92,6 +97,26 @@ class IsaacSpawnTargetRequest(BaseModel):
     y: float | None = None
     radius_m: float | None = None
     target_id: str | None = None
+
+
+class SystemNavEngineRequest(BaseModel):
+    nav_engine: Literal["python_a_star", "ros2_nav2"]
+
+
+class IsaacCrowdRequest(BaseModel):
+    action: Literal["spawn", "clear"]
+    count: int = 4
+    zone_id: str | None = "E1"
+    speed_mps: float | None = 0.9
+
+
+class IsaacDeepSnowRequest(BaseModel):
+    action: Literal["spawn", "clear"]
+    kind: Literal["drift", "wall"] = "drift"
+    x: float | None = None
+    y: float | None = None
+    depth_m: float | None = None
+    radius_m: float | None = None
 
 
 class ZoneConfigItem(BaseModel):

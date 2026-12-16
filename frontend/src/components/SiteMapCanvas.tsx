@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Crosshair, Maximize, Minus, Plus, RotateCcw } from 'lucide-react';
 import { INCIDENT_KIND_META } from '../constants/cleaner';
 import type {
+  DeepSnowHazard,
   IncidentRecord,
   LightingPreset,
   MapData,
   MapTarget,
+  PedestrianTelemetry,
   StaticObstacle,
   TelemetryFrame,
   ZoneConfig,
@@ -15,6 +17,8 @@ import {
   buildPlannedSnakePaths,
   drawArchitecturalBlueprint,
   drawCleanBotRobot,
+  drawCrowdPedestrians,
+  drawDeepSnowHazards,
   drawDockStation,
   drawStandaloneIncidentPin,
   drawStaticObstacles,
@@ -58,6 +62,8 @@ interface SiteMapCanvasProps {
 }
 
 type HoverEntity =
+  | { type: 'pedestrian'; pedestrian: PedestrianTelemetry; sx: number; sy: number }
+  | { type: 'deep_snow'; hazard: DeepSnowHazard; sx: number; sy: number }
   | { type: 'incident'; incident: IncidentRecord; sx: number; sy: number }
   | { type: 'target'; target: MapTarget; linkedIncident: IncidentRecord | null; sx: number; sy: number }
   | { type: 'obstacle'; obstacle: StaticObstacle; sx: number; sy: number }
@@ -386,6 +392,16 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
         const [tx, ty] = toScreen(t.x, t.y);
         const kr = Math.max(12, Math.min(24, t.radius_m * scale * 0.72));
         placer.addKeepout(tx - kr, ty - kr, kr * 2, kr * 2);
+      }
+      for (const hz of telemetry.robot.deep_snow_hazards) {
+        const [hx, hy] = toScreen(hz.x, hz.y);
+        const kr = Math.max(12, Math.min(28, hz.radius_m * scale * 0.75));
+        placer.addKeepout(hx - kr, hy - kr, kr * 2, kr * 2);
+      }
+      for (const ped of telemetry.robot.pedestrians) {
+        if (ped.active === false) continue;
+        const [px, py] = toScreen(ped.x, ped.y);
+        placer.addKeepout(px - 12, py - 12, 24, 24);
       }
 
       // 1. Dark Architectural Blueprint (#08111b) + Metric Grid + Site Architecture + Rulers
@@ -729,49 +745,83 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
         }
       }
 
-      // 10. Dynamic Pedestrian / Obstacle Safety Ring in Front of Robot
+      // 9.5 Stage 5 Deep Snow Hazards (drift amber/violet mounds + wall bold red hazard markers)
+      if (telemetry.robot.deep_snow_hazards.length > 0) {
+        drawDeepSnowHazards(
+          ctx,
+          telemetry.robot.deep_snow_hazards,
+          toScreen,
+          scale,
+          compact,
+          pulse,
+          placer
+        );
+      }
+
+      // 10. Stage 5 Active Crowd Pedestrians (dashed 1.4 m safety stop ring + 2.5–4.0 m social slowdown hint)
+      const activePedestrians = telemetry.robot.pedestrians.filter((p) => p.active !== false);
+      if (activePedestrians.length > 0) {
+        drawCrowdPedestrians(
+          ctx,
+          activePedestrians,
+          telemetry.robot.pose,
+          toScreen,
+          scale,
+          compact,
+          now,
+          pulse,
+          placer
+        );
+      }
+
+      // 10b. Legacy Dynamic Single Pedestrian / Obstacle Safety Ring in Front of Robot (when no crowd ped is right there)
       if (telemetry.robot.obstacle_detected) {
         const rad = (telemetry.robot.pose.yaw_deg * Math.PI) / 180;
         const dist = telemetry.robot.obstacle_distance_m ?? 1.1;
         const ox = telemetry.robot.pose.x + Math.cos(rad) * dist;
         const oy = telemetry.robot.pose.y + Math.sin(rad) * dist;
-        const [osx, osy] = toScreen(ox, oy);
-        const safetyR = Math.max(16, 1.2 * scale);
+        const coveredByCrowdPed = activePedestrians.some(
+          (p) => Math.hypot(p.x - ox, p.y - oy) < 1.2
+        );
+        if (!coveredByCrowdPed) {
+          const [osx, osy] = toScreen(ox, oy);
+          const safetyR = Math.max(16, 1.4 * scale);
 
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(osx, osy, safetyR, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(239, 68, 68, ${0.14 + pulse * 0.14})`;
-        ctx.fill();
-        ctx.strokeStyle = '#F87171';
-        ctx.lineWidth = 2;
-        ctx.setLineDash([5, 4]);
-        ctx.stroke();
-        ctx.setLineDash([]);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(osx, osy, safetyR, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(239, 68, 68, ${0.14 + pulse * 0.14})`;
+          ctx.fill();
+          ctx.strokeStyle = '#F87171';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-        // Expanding radar pulse ring
-        const expandR = safetyR * (0.65 + ((now % 1400) / 1400) * 0.55);
-        const expandAlpha = 1 - (now % 1400) / 1400;
-        ctx.beginPath();
-        ctx.arc(osx, osy, expandR, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(239, 68, 68, ${expandAlpha * 0.7})`;
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
+          // Expanding radar pulse ring
+          const expandR = safetyR * (0.65 + ((now % 1400) / 1400) * 0.55);
+          const expandAlpha = 1 - (now % 1400) / 1400;
+          ctx.beginPath();
+          ctx.arc(osx, osy, expandR, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(239, 68, 68, ${expandAlpha * 0.7})`;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
 
-        ctx.beginPath();
-        ctx.arc(osx, osy, 8, 0, Math.PI * 2);
-        ctx.fillStyle = '#EF4444';
-        ctx.fill();
-        ctx.strokeStyle = '#FEE2E2';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(osx, osy, 8, 0, Math.PI * 2);
+          ctx.fillStyle = '#EF4444';
+          ctx.fill();
+          ctx.strokeStyle = '#FEE2E2';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
 
-        ctx.fillStyle = '#FFFFFF';
-        ctx.font = '800 10px Inter, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('!', osx, osy + 0.5);
-        ctx.restore();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = '800 10px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('!', osx, osy + 0.5);
+          ctx.restore();
+        }
       }
 
       // 11. Live CleanBot S1 (3-Module Silhouette + FOV Cone + Conditional Animated Snow Ejection Stream)
@@ -809,6 +859,24 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
       const sx = clientX - rect.left;
       const sy = clientY - rect.top;
       const { scale, toScreen, toWorld } = getTransform(rect.width, rect.height);
+
+      // 0a. Active Crowd Pedestrians
+      for (const ped of telemetry.robot.pedestrians) {
+        if (ped.active === false) continue;
+        const [px, py] = toScreen(ped.x, ped.y);
+        if (Math.hypot(px - sx, py - sy) <= Math.max(14, 0.7 * scale)) {
+          return { type: 'pedestrian', pedestrian: ped, sx, sy };
+        }
+      }
+
+      // 0b. Deep Snow Hazards
+      for (const hz of telemetry.robot.deep_snow_hazards) {
+        const [hx, hy] = toScreen(hz.x, hz.y);
+        const hitR = Math.max(18, Math.min(40, hz.radius_m * scale + 4));
+        if (Math.hypot(hx - sx, hy - sy) <= hitR) {
+          return { type: 'deep_snow', hazard: hz, sx, sy };
+        }
+      }
 
       // 1. Standalone incidents
       if (layers.showIncidents) {
@@ -884,6 +952,8 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
       mapData.zones,
       standaloneIncidents,
       targetIncidentMap,
+      telemetry.robot.deep_snow_hazards,
+      telemetry.robot.pedestrians,
     ]
   );
 
@@ -981,6 +1051,26 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
   // Hover floating tooltip text for obstacles & targets (keeps blueprint clean!)
   const hoverTooltip = useMemo(() => {
     if (!hoverEntity || compact) return null;
+    if (hoverEntity.type === 'pedestrian') {
+      const p = hoverEntity.pedestrian;
+      const distStr = p.distance_m !== null ? `${p.distance_m.toFixed(1)} м` : '—';
+      return {
+        title: `Пешеход ${p.id}`,
+        sub: `Дистанция: ${distStr} • Стоп-кольцо 1.4 м`,
+        sx: hoverEntity.sx,
+        sy: hoverEntity.sy,
+      };
+    }
+    if (hoverEntity.type === 'deep_snow') {
+      const h = hoverEntity.hazard;
+      const isWall = h.kind === 'wall' || h.depth_m >= 0.8;
+      return {
+        title: isWall ? 'Снежный завал > 0.8 м (стена)' : 'Глубокий сугроб (надкусывание)',
+        sub: `Глубина ${h.depth_m.toFixed(2)} м • r=${h.radius_m.toFixed(2)} м • (${h.x.toFixed(1)}, ${h.y.toFixed(1)})`,
+        sx: hoverEntity.sx,
+        sy: hoverEntity.sy,
+      };
+    }
     if (hoverEntity.type === 'obstacle') {
       return {
         title: hoverEntity.obstacle.label,

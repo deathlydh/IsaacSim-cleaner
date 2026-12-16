@@ -8,6 +8,7 @@ import {
   EyeOff,
   Loader2,
   Moon,
+  MountainSnow,
   OctagonAlert,
   Play,
   Plus,
@@ -17,8 +18,10 @@ import {
   Square,
   Sun,
   Sunrise,
+  Trash2,
   UserRound,
   UserRoundX,
+  Users,
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -74,6 +77,18 @@ function scenarioVisual(id: string): {
         accent: 'text-indigo-200 bg-indigo-500/20 border-indigo-400/45',
         targetView: 'operation',
       };
+    case 'crowd_campus_break':
+      return {
+        icon: Users,
+        accent: 'text-amber-200 bg-amber-500/20 border-amber-400/50',
+        targetView: 'map',
+      };
+    case 'deep_snow_drift':
+      return {
+        icon: MountainSnow,
+        accent: 'text-rose-200 bg-rose-500/20 border-rose-400/50',
+        targetView: 'map',
+      };
     default:
       return {
         icon: Sparkles,
@@ -89,6 +104,8 @@ export const DemoDrawer: React.FC = () => {
     setDemoDrawerOpen,
     demoScenarios,
     systemStatus,
+    telemetry,
+    wsTelemetryConnected,
     activeSiteId,
     activeLighting,
     switchLighting,
@@ -102,12 +119,85 @@ export const DemoDrawer: React.FC = () => {
   const [runningId, setRunningId] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
   const [pedBusy, setPedBusy] = useState<'start' | 'stop' | null>(null);
+  const [crowdBusy, setCrowdBusy] = useState<string | null>(null);
+  const [deepSnowBusy, setDeepSnowBusy] = useState<string | null>(null);
   const [spawningKind, setSpawningKind] = useState<IsaacSpawnKind | null>(null);
 
   if (!demoDrawerOpen) return null;
 
   const isaacOnline = Boolean(systemStatus.isaac_connected);
   const isaacStarting = !isaacOnline && Boolean(systemStatus.isaac_starting);
+  const activeCrowdCount = wsTelemetryConnected
+    ? telemetry.robot.crowd_count
+    : systemStatus.crowd_count ?? 0;
+  const activeDeepSnowCount = wsTelemetryConnected
+    ? telemetry.robot.deep_snow_hazards.length
+    : systemStatus.deep_snow_hazards.length;
+
+  const handleCrowdAction = async (action: 'spawn' | 'clear', count = 5) => {
+    const busyKey = action === 'clear' ? 'clear' : `spawn_${count}`;
+    setCrowdBusy(busyKey);
+    try {
+      const zoneId = activeSiteId === 'campus_hall' ? 'V1' : 'E1';
+      const res = await api.controlIsaacCrowd(
+        action === 'spawn'
+          ? { action: 'spawn', count, zone_id: zoneId, speed_mps: 0.9 }
+          : { action: 'clear' }
+      );
+      pushToast({
+        type: action === 'spawn' ? 'warning' : 'info',
+        title:
+          action === 'spawn'
+            ? `Толпа (${res.crowd_count} чел.) добавлена`
+            : 'Толпа пешеходов убрана',
+        detail: res.message,
+      });
+      void refreshStatus();
+      void refreshMap(activeSiteId);
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Ошибка управления толпой 3D',
+        detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+      });
+    } finally {
+      setCrowdBusy(null);
+    }
+  };
+
+  const handleDeepSnowAction = async (
+    action: 'spawn' | 'clear',
+    kind: 'drift' | 'wall' = 'drift',
+    depth_m?: number
+  ) => {
+    const busyKey = action === 'clear' ? 'clear' : `${kind}_${depth_m ?? ''}`;
+    setDeepSnowBusy(busyKey);
+    try {
+      const res = await api.controlIsaacDeepSnow(
+        action === 'spawn' ? { action: 'spawn', kind, depth_m } : { action: 'clear', kind }
+      );
+      pushToast({
+        type: action === 'clear' ? 'info' : kind === 'wall' ? 'error' : 'warning',
+        title:
+          action === 'clear'
+            ? 'Глубокий снег очищен'
+            : kind === 'wall'
+              ? `Снежная стена (${res.depth_m.toFixed(2)} м)`
+              : `Глубокий сугроб (${res.depth_m.toFixed(2)} м)`,
+        detail: res.message,
+      });
+      void refreshStatus();
+      void refreshMap(activeSiteId);
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Ошибка управления глубоким снегом',
+        detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+      });
+    } finally {
+      setDeepSnowBusy(null);
+    }
+  };
 
   const handlePedestrianAction = async (action: 'start' | 'stop') => {
     setPedBusy(action);
@@ -214,7 +304,7 @@ export const DemoDrawer: React.FC = () => {
               <Sparkles className="w-5 h-5 text-cyan-400" />
               <h2 className="text-base font-bold text-white">Демо в 1 клик</h2>
               <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-[10px] font-bold text-cyan-200">
-                7 сценариев
+                {demoScenarios.length} сценариев
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1">
@@ -337,6 +427,122 @@ export const DemoDrawer: React.FC = () => {
               </button>
             </div>
 
+            {/* Crowd Control (4–5 pedestrians / clear) */}
+            <div className="space-y-1.5 pt-1.5 border-t border-slate-800/80">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-200/90 flex items-center gap-1">
+                  <Users className="w-3 h-3 text-amber-300" />
+                  Толпа студентов (4–5 пешеходов)
+                </span>
+                {activeCrowdCount > 0 && (
+                  <span className="text-[10px] font-mono-num font-bold px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/45 text-amber-200">
+                    Активно: {activeCrowdCount} чел.
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  disabled={crowdBusy !== null}
+                  onClick={() => void handleCrowdAction('spawn', 4)}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                >
+                  {crowdBusy === 'spawn_4' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Users className="w-3 h-3 text-amber-300" />
+                  )}
+                  <span>Толпа (4)</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={crowdBusy !== null}
+                  onClick={() => void handleCrowdAction('spawn', 5)}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-orange-500/20 hover:bg-orange-500/30 border border-orange-400/50 text-orange-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                >
+                  {crowdBusy === 'spawn_5' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Users className="w-3 h-3 text-orange-300" />
+                  )}
+                  <span>Толпа (5)</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={crowdBusy !== null}
+                  onClick={() => void handleCrowdAction('clear')}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                >
+                  {crowdBusy === 'clear' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3 h-3 text-slate-400" />
+                  )}
+                  <span>Убрать</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Deep Snow Controls (0.50 m drift / 0.95 m wall / clear) */}
+            <div className="space-y-1.5 pt-1.5 border-t border-slate-800/80">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-violet-200/90 flex items-center gap-1">
+                  <MountainSnow className="w-3 h-3 text-violet-300" />
+                  Глубокий снег и завалы
+                </span>
+                {activeDeepSnowCount > 0 && (
+                  <span className="text-[10px] font-mono-num font-bold px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/45 text-rose-200">
+                    Очагов: {activeDeepSnowCount}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  disabled={deepSnowBusy !== null}
+                  onClick={() => void handleDeepSnowAction('spawn', 'drift', 0.5)}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/50 text-violet-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                >
+                  {deepSnowBusy === 'drift_0.5' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Snowflake className="w-3 h-3 text-violet-300" />
+                  )}
+                  <span>Сугроб 0.50м</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={deepSnowBusy !== null}
+                  onClick={() => void handleDeepSnowAction('spawn', 'wall', 0.95)}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-400/55 text-red-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                >
+                  {deepSnowBusy === 'wall_0.95' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <AlertTriangle className="w-3 h-3 text-red-300" />
+                  )}
+                  <span>Стена 0.95м</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={deepSnowBusy !== null}
+                  onClick={() => void handleDeepSnowAction('clear')}
+                  className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-200 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                >
+                  {deepSnowBusy === 'clear' ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3 h-3 text-slate-400" />
+                  )}
+                  <span>Очистить</span>
+                </button>
+              </div>
+            </div>
+
             {/* Quick spawn snowdrift / obstacle / hazard in 3D */}
             <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
@@ -406,15 +612,19 @@ export const DemoDrawer: React.FC = () => {
             const vis = scenarioVisual(sc.id);
             const Icon = vis.icon;
             const busy = runningId === sc.id;
-            const isWinterPriority = idx < 2;
+            const isStage5Highlight =
+              sc.id === 'crowd_campus_break' || sc.id === 'deep_snow_drift';
+            const isWinterPriority = idx < 2 || isStage5Highlight;
 
             return (
               <div
                 key={sc.id}
                 className={`rounded-xl border p-3.5 transition-all ${
-                  isWinterPriority
-                    ? 'bg-gradient-to-r from-[#111D35] to-[#11192E] border-sky-500/35 hover:border-sky-400/60'
-                    : 'bg-[#10182A] border-slate-800/90 hover:border-cyan-500/40'
+                  isStage5Highlight
+                    ? 'bg-gradient-to-r from-[#1E1633] via-[#151A30] to-[#11192E] border-amber-400/45 hover:border-amber-300/70'
+                    : isWinterPriority
+                      ? 'bg-gradient-to-r from-[#111D35] to-[#11192E] border-sky-500/35 hover:border-sky-400/60'
+                      : 'bg-[#10182A] border-slate-800/90 hover:border-cyan-500/40'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -432,6 +642,11 @@ export const DemoDrawer: React.FC = () => {
                         <h3 className="text-sm font-semibold text-slate-100 leading-snug">
                           {sc.title}
                         </h3>
+                        {isStage5Highlight && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[9px] font-bold uppercase tracking-wider text-amber-200">
+                            Stage 5
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                         <span

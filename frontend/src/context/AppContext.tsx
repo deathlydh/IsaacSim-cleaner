@@ -15,6 +15,7 @@ import type {
   LightingPreset,
   MapData,
   MissionRecord,
+  NavEngine,
   NavView,
   SiteId,
   SystemEvent,
@@ -44,6 +45,16 @@ const INITIAL_STATUS: SystemStatus = {
   },
   outbox_pending: 0,
   active_mission_id: null,
+  nav_engine: 'python_a_star',
+  requested_nav_engine: 'python_a_star',
+  nav2_wsl_connected: false,
+  nav_fallback_active: false,
+  auger_load_pct: 0,
+  deep_snow_mode: 'normal',
+  crowd_count: 0,
+  chute_safety_override: false,
+  pedestrians: [],
+  deep_snow_hazards: [],
 };
 
 const INITIAL_TELEMETRY: TelemetryFrame = {
@@ -83,6 +94,14 @@ const INITIAL_TELEMETRY: TelemetryFrame = {
     obstacle_distance_m: null,
     lidar_points: [],
     active_path: [],
+    auger_load_pct: 0,
+    deep_snow_mode: 'normal',
+    crowd_count: 0,
+    chute_safety_override: false,
+    nav_engine: 'python_a_star',
+    nav2_wsl_connected: false,
+    pedestrians: [],
+    deep_snow_hazards: [],
   },
   resources: {
     battery_pct: 94.0,
@@ -155,6 +174,7 @@ interface AppContextValue {
   switchAttachment: (attachment: AttachmentType) => Promise<void>;
   switchMode: (mode: AdapterMode) => Promise<void>;
   switchLighting: (lighting: LightingPreset) => Promise<void>;
+  switchNavEngine: (navEngine: NavEngine) => Promise<void>;
   triggerEstop: () => Promise<void>;
   clearEstop: () => Promise<void>;
   toggleSensorHeater: (enabled: boolean) => Promise<void>;
@@ -504,6 +524,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushToast]
   );
 
+  const switchNavEngine = useCallback(
+    async (navEngine: NavEngine) => {
+      try {
+        const res = await api.setNavEngine(navEngine);
+        setSystemStatus((prev) => ({
+          ...prev,
+          nav_engine: res.nav_engine,
+          requested_nav_engine: res.requested_nav_engine,
+          nav2_wsl_connected: res.nav2_wsl_connected,
+          nav_fallback_active: res.fallback_active,
+        }));
+        setTelemetry((prev) => ({
+          ...prev,
+          robot: {
+            ...prev.robot,
+            nav_engine: res.nav_engine,
+            nav2_wsl_connected: res.nav2_wsl_connected,
+          },
+        }));
+        pushToast({
+          type: res.fallback_active ? 'warning' : 'success',
+          title:
+            res.nav_engine === 'ros2_nav2'
+              ? res.nav2_wsl_connected
+                ? 'Навигация: ROS 2 Nav2 (WSL2 подключён)'
+                : 'Навигация: ROS 2 Nav2 (резерв Python A*)'
+              : 'Навигация: Python A*',
+          detail: res.message,
+        });
+        void refreshStatus();
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'Не удалось переключить навигационный движок',
+          detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+        });
+      }
+    },
+    [pushToast, refreshStatus]
+  );
+
   const triggerEstop = useCallback(async () => {
     try {
       if (telemetry.mission_id) {
@@ -672,6 +733,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       switchAttachment,
       switchMode,
       switchLighting,
+      switchNavEngine,
       triggerEstop,
       clearEstop,
       toggleSensorHeater,
@@ -705,6 +767,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       switchAttachment,
       switchLighting,
       switchMode,
+      switchNavEngine,
       switchSite,
       systemStatus,
       telemetry,

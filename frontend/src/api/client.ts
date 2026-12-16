@@ -4,6 +4,8 @@ import type {
   CleaningMode,
   DemoScenario,
   IncidentRecord,
+  IsaacCrowdResponse,
+  IsaacDeepSnowResponse,
   IsaacPedestrianResponse,
   IsaacSpawnKind,
   IsaacSpawnTargetResponse,
@@ -11,6 +13,8 @@ import type {
   MapData,
   MissionRecord,
   MissionReportDetail,
+  NavEngine,
+  NavEngineResponse,
   OperatorStatus,
   SiteId,
   SystemEvent,
@@ -135,6 +139,39 @@ export const api = {
     return requestJson('/system/lighting', {
       method: 'POST',
       body: JSON.stringify({ lighting }),
+    });
+  },
+
+  async setNavEngine(nav_engine: NavEngine): Promise<NavEngineResponse> {
+    return requestJson('/system/nav-engine', {
+      method: 'POST',
+      body: JSON.stringify({ nav_engine }),
+    });
+  },
+
+  async controlIsaacCrowd(payload: {
+    action: 'spawn' | 'clear';
+    count?: number;
+    zone_id?: string | null;
+    speed_mps?: number;
+  }): Promise<IsaacCrowdResponse> {
+    return requestJson('/system/isaac/crowd', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async controlIsaacDeepSnow(payload: {
+    action: 'spawn' | 'clear';
+    kind?: 'drift' | 'wall';
+    x?: number | null;
+    y?: number | null;
+    depth_m?: number | null;
+    radius_m?: number | null;
+  }): Promise<IsaacDeepSnowResponse> {
+    return requestJson('/system/isaac/deep-snow', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 

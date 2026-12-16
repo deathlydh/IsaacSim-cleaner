@@ -372,11 +372,20 @@ export const ThreeModuleWidget: React.FC<ThreeModuleWidgetProps> = ({ compact = 
             {isWinter ? (
               <>
                 <span>
-                  Шнек: <strong className={robot.auger_active ? 'text-emerald-300' : 'text-slate-500'}>{robot.auger_active ? 'ВКЛ' : 'ВЫКЛ'}</strong> · Отвал: <strong className={robot.plow_down ? 'text-cyan-300' : 'text-slate-500'}>{robot.plow_down ? 'ОПУЩЕН' : 'ПОДНЯТ'}</strong>
+                  Шнек: <strong className={robot.auger_active ? 'text-emerald-300' : 'text-slate-500'}>{robot.auger_active ? 'ВКЛ' : 'ВЫКЛ'}</strong>
+                  {' · '}Нагрузка:{' '}
+                  <strong className={robot.auger_load_pct > 85 ? 'text-red-300' : robot.auger_load_pct >= 65 ? 'text-amber-300' : 'text-cyan-300'}>
+                    {Math.round(robot.auger_load_pct)}%
+                  </strong>
                 </span>
-                <span className="inline-flex items-center gap-1 text-violet-200">
+                <span
+                  className={`inline-flex items-center gap-1 ${
+                    robot.chute_safety_override ? 'text-amber-200 font-bold' : 'text-violet-200'
+                  }`}
+                >
                   <Radio className="w-3 h-3" />
-                  Желоб {robot.chute_angle_deg >= 0 ? '+' : ''}
+                  {robot.chute_safety_override ? 'Автоотворот ' : 'Желоб '}
+                  {robot.chute_angle_deg >= 0 ? '+' : ''}
                   {Math.round(robot.chute_angle_deg)}°
                 </span>
               </>

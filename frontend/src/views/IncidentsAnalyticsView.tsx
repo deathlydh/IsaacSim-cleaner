@@ -40,6 +40,8 @@ const ALL_KINDS: IncidentKind[] = [
   'wet_hazard',
   'large_obstacle',
   'sensor_snow_fouled',
+  'deep_snow_wall',
+  'deferred_crowd',
 ];
 
 const IncidentThumb: React.FC<{
@@ -217,7 +219,7 @@ export const IncidentsAnalyticsView: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="scada-card rounded-2xl p-4 space-y-2">
           <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-            Распределение инцидентов по классам CV (7 классов)
+            Распределение инцидентов по классам CV ({ALL_KINDS.length} классов)
           </h2>
           <div className="h-[220px] w-full">
             <ResponsiveContainer width="100%" height="100%">

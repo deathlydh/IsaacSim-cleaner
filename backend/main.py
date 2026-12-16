@@ -26,12 +26,15 @@ from backend.models import (
     CreateMissionRequest,
     DemoTriggerRequest,
     IncidentReviewRequest,
+    IsaacCrowdRequest,
+    IsaacDeepSnowRequest,
     IsaacPedestrianRequest,
     IsaacSpawnTargetRequest,
     SensorHeaterRequest,
     SystemAttachmentRequest,
     SystemLightingRequest,
     SystemModeRequest,
+    SystemNavEngineRequest,
     SystemSiteRequest,
     TeleopRequest,
     ZonesConfigRequest,
@@ -112,6 +115,7 @@ def create_app(
     seed_historical: bool = True,
     frontend_dist_dir: str | Path = FRONTEND_DIST_DIR,
     initial_mode: str | None = None,
+    initial_nav_engine: str | None = None,
     auto_isaac: bool | None = None,
     auto_monitor_interval_s: float = 2.0,
     probe_timeout_s: float = 0.35,
@@ -123,6 +127,7 @@ def create_app(
     eff_outbox = Path(outbox_path) if outbox_path else data_root / "outbox.jsonl"
     eff_dist = Path(frontend_dist_dir)
     eff_mode = initial_mode or os.environ.get("CLEANBOT_MODE", "mock")
+    eff_nav_engine = initial_nav_engine or os.environ.get("CLEANBOT_NAV_ENGINE", "python_a_star")
     if auto_isaac is None:
         eff_auto_isaac = os.environ.get("CLEANBOT_AUTO_ISAAC", "").strip().lower() in ("1", "true", "yes", "on")
     else:
@@ -164,6 +169,7 @@ def create_app(
             auto_isaac=eff_auto_isaac,
             auto_monitor_interval_s=auto_monitor_interval_s,
             probe_timeout_s=probe_timeout_s,
+            initial_nav_engine=eff_nav_engine,
         )
 
         state_holder.update({
@@ -229,6 +235,17 @@ def create_app(
     def get_system_status() -> dict[str, Any]:
         return svc()["system_manager"].get_status()
 
+    @app.get("/api/v1/telemetry")
+    def get_telemetry() -> dict[str, Any]:
+        return svc()["system_manager"].get_telemetry_payload()
+
+    @app.post("/api/v1/system/nav-engine")
+    def post_system_nav_engine(req: SystemNavEngineRequest) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].set_nav_engine(req.nav_engine)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.post("/api/v1/system/mode")
     def post_system_mode(req: SystemModeRequest) -> dict[str, Any]:
         try:
@@ -275,6 +292,32 @@ def create_app(
                 y=req.y,
                 radius_m=req.radius_m,
                 target_id=req.target_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/system/isaac/crowd")
+    def post_isaac_crowd(req: IsaacCrowdRequest) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].control_isaac_crowd(
+                req.action,
+                count=req.count,
+                zone_id=req.zone_id,
+                speed_mps=req.speed_mps,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/system/isaac/deep-snow")
+    def post_isaac_deep_snow(req: IsaacDeepSnowRequest) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].control_isaac_deep_snow(
+                req.action,
+                kind=req.kind,
+                x=req.x,
+                y=req.y,
+                depth_m=req.depth_m,
+                radius_m=req.radius_m,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -704,7 +747,9 @@ def create_app(
 
     @app.post("/api/v1/demo/reset")
     def post_demo_reset() -> dict[str, Any]:
-        return svc()["mission_manager"].reset_demo_faults()
+        s = svc()
+        s["system_manager"].clear_local_stage5_hazards()
+        return s["mission_manager"].reset_demo_faults()
 
     # -----------------------------------------------------------------------
     # 9. WebSockets: /ws/telemetry (~10 Hz) and /ws/events
@@ -712,10 +757,10 @@ def create_app(
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(websocket: WebSocket) -> None:
         await websocket.accept()
-        mm: MissionManager = svc()["mission_manager"]
+        sys_mgr: SystemManager = svc()["system_manager"]
         try:
             while True:
-                payload = mm.get_telemetry_payload()
+                payload = sys_mgr.get_telemetry_payload()
                 await websocket.send_json(payload)
                 await asyncio.sleep(0.1)  # ~10 Hz
         except (WebSocketDisconnect, asyncio.CancelledError):
