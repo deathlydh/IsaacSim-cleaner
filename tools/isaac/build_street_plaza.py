@@ -390,6 +390,65 @@ def build_street_plaza_stage(
             metallic_path=slots.get("metallic"),
             wrap="repeat",
         )
+
+    def _tune_rtx_pbr(
+        mat_path: str,
+        *,
+        albedo_scale: tuple[float, float, float] | None = None,
+        roughness_scale: float | None = None,
+        roughness_bias: float | None = None,
+        ior: float | None = None,
+        clearcoat: float | None = None,
+    ) -> None:
+        if albedo_scale is not None:
+            alb_prim = stage.GetPrimAtPath(f"{mat_path}/AlbedoTex")
+            if alb_prim and alb_prim.IsValid():
+                UsdShade.Shader(alb_prim).CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(
+                    Gf.Vec4f(float(albedo_scale[0]), float(albedo_scale[1]), float(albedo_scale[2]), 1.0)
+                )
+        if roughness_scale is not None or roughness_bias is not None:
+            rgh_prim = stage.GetPrimAtPath(f"{mat_path}/RoughnessTex")
+            if rgh_prim and rgh_prim.IsValid():
+                r_sh = UsdShade.Shader(rgh_prim)
+                if roughness_scale is not None:
+                    rs = float(roughness_scale)
+                    r_sh.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(rs, rs, rs, 1.0))
+                if roughness_bias is not None:
+                    rb = float(roughness_bias)
+                    r_sh.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(rb, rb, rb, 0.0))
+        surf_prim = stage.GetPrimAtPath(f"{mat_path}/Surface")
+        if surf_prim and surf_prim.IsValid():
+            s_sh = UsdShade.Shader(surf_prim)
+            if ior is not None:
+                s_sh.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(float(ior))
+            if clearcoat is not None:
+                s_sh.CreateInput("clearcoat", Sdf.ValueTypeNames.Float).Set(float(clearcoat))
+
+    # RTX anti-glare calibration: keep wet_cobblestone confidently dark charcoal-gray so CV never confuses it with snow!
+    # Maps roughness [0.26..0.88] -> [0.86..0.96], lowers F0 via ior=1.12, and darkens basalt albedo by 45%.
+    _tune_rtx_pbr(
+        "/World/Materials/wet_cobblestone",
+        albedo_scale=(0.55, 0.55, 0.58),
+        roughness_scale=0.16,
+        roughness_bias=0.82,
+        ior=1.12,
+        clearcoat=0.0,
+    )
+    # Keep wet_snow distinct mid-gray slush (prevent specular sun blowout into dry_snow white)
+    _tune_rtx_pbr(
+        "/World/Materials/wet_snow",
+        albedo_scale=(0.94, 0.96, 1.00),
+        roughness_scale=0.55,
+        roughness_bias=0.35,
+        ior=1.24,
+        clearcoat=0.0,
+    )
+    # Preserve glossy blue-cyan ice_patch contrast under toned-down winter daylight
+    _tune_rtx_pbr(
+        "/World/Materials/ice_patch",
+        albedo_scale=(0.80, 0.98, 1.14),
+        ior=1.31,
+    )
     mats["granite_curb"] = define_pbr_material(stage, "/World/Materials/granite_curb", diffuse_color=(0.38, 0.40, 0.43), roughness=0.72)
     mats["concrete_trim"] = define_pbr_material(stage, "/World/Materials/concrete_trim", diffuse_color=(0.68, 0.69, 0.67), roughness=0.76)
     mats["sidewalk_stone"] = define_pbr_material(stage, "/World/Materials/sidewalk_stone", diffuse_color=(0.48, 0.50, 0.54), roughness=0.70)
@@ -857,38 +916,54 @@ def build_street_plaza_stage(
     def _author_lighting_preset(preset: str) -> None:
         dome = UsdLux.DomeLight.Define(stage, "/World/Lights/SkyDome")
         sun = UsdLux.DistantLight.Define(stage, "/World/Lights/SunLight")
+        dome_api = UsdLux.LightAPI(dome.GetPrim())
+        sun_api = UsdLux.LightAPI(sun.GetPrim())
         sun_xf = UsdGeom.XformCommonAPI(sun)
 
         if preset == "day":
-            dome.CreateIntensityAttr(850.0)
-            dome.CreateColorAttr(Gf.Vec3f(0.82, 0.90, 1.0))
-            sun.CreateIntensityAttr(3200.0)
-            sun.CreateColorAttr(Gf.Vec3f(1.0, 0.97, 0.92))
-            sun.CreateAngleAttr(1.2)
-            sun_xf.SetRotate(Gf.Vec3f(-48.0, 22.0, -35.0))
+            # Balanced winter RTX daylight: prevents sky/sun specular blowout on dark wet cobblestone while keeping dry_snow crisp white
+            dome.CreateIntensityAttr(420.0)
+            dome.CreateExposureAttr(-0.35)
+            dome.CreateColorAttr(Gf.Vec3f(0.80, 0.88, 1.0))
+            dome_api.CreateSpecularAttr(0.08)
+            sun.CreateIntensityAttr(1600.0)
+            sun.CreateExposureAttr(-0.30)
+            sun.CreateColorAttr(Gf.Vec3f(0.98, 0.95, 0.90))
+            sun.CreateAngleAttr(2.4)
+            sun_api.CreateSpecularAttr(0.18)
+            sun_xf.SetRotate(Gf.Vec3f(-50.0, 22.0, -35.0))
             lamp_intensity = 0.0
         elif preset == "dusk":
-            dome.CreateIntensityAttr(240.0)
+            dome.CreateIntensityAttr(130.0)
+            dome.CreateExposureAttr(-0.20)
             dome.CreateColorAttr(Gf.Vec3f(0.36, 0.44, 0.72))
-            sun.CreateIntensityAttr(650.0)
-            sun.CreateColorAttr(Gf.Vec3f(1.0, 0.56, 0.28))
-            sun.CreateAngleAttr(2.4)
-            sun_xf.SetRotate(Gf.Vec3f(-16.0, 34.0, -68.0))
-            lamp_intensity = 16000.0
+            dome_api.CreateSpecularAttr(0.08)
+            sun.CreateIntensityAttr(420.0)
+            sun.CreateExposureAttr(-0.20)
+            sun.CreateColorAttr(Gf.Vec3f(1.0, 0.58, 0.30))
+            sun.CreateAngleAttr(2.8)
+            sun_api.CreateSpecularAttr(0.22)
+            sun_xf.SetRotate(Gf.Vec3f(-18.0, 34.0, -68.0))
+            lamp_intensity = 15000.0
         else:  # night
-            dome.CreateIntensityAttr(42.0)
+            dome.CreateIntensityAttr(26.0)
+            dome.CreateExposureAttr(0.0)
             dome.CreateColorAttr(Gf.Vec3f(0.14, 0.22, 0.42))
-            sun.CreateIntensityAttr(45.0)
+            dome_api.CreateSpecularAttr(0.06)
+            sun.CreateIntensityAttr(32.0)
+            sun.CreateExposureAttr(0.0)
             sun.CreateColorAttr(Gf.Vec3f(0.55, 0.68, 0.95))
-            sun.CreateAngleAttr(1.0)
+            sun.CreateAngleAttr(1.4)
+            sun_api.CreateSpecularAttr(0.18)
             sun_xf.SetRotate(Gf.Vec3f(-62.0, 10.0, 40.0))
-            lamp_intensity = 42000.0
+            lamp_intensity = 36000.0
 
         for oid, lx, ly in lamp_positions:
             sl = UsdLux.SphereLight.Define(stage, f"/World/Lights/StreetLamp_{oid}")
             sl.CreateRadiusAttr(0.22)
             sl.CreateIntensityAttr(lamp_intensity)
             sl.CreateColorAttr(Gf.Vec3f(1.0, 0.84, 0.58))
+            UsdLux.LightAPI(sl.GetPrim()).CreateSpecularAttr(0.35)
             UsdGeom.XformCommonAPI(sl).SetTranslate(Gf.Vec3d(lx, ly, 4.25))
 
     lset = world.GetVariantSets().AddVariantSet("lighting")

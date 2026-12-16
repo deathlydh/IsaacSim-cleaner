@@ -411,30 +411,64 @@ def Xform "World"
                 def Camera "FrontCamera"
                 {
                     custom double cleaner:hfovDeg = 78
-                    custom double cleaner:pitchDeg = -22
+                    custom double cleaner:pitchDeg = -20
                     custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = 0
                     float2 clippingRange = (0.05, 80)
                     float focalLength = 22.22815
                     float horizontalAperture = 36
                     token projection = "perspective"
                     float verticalAperture = 20.25
-                    quatd xformOp:orient = (0.5862180894121044, 0.39540909403555957, -0.39540909403555957, -0.5862180894121044)
-                    double3 xformOp:translate = (0.48, 0, 0.74)
+                    quatd xformOp:orient = (0.5792279653395692, 0.40557978767263886, -0.40557978767263886, -0.5792279653395692)
+                    double3 xformOp:translate = (0.46, 0.26, 0.86)
                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
                 }
 
                 def Camera "FloorCamera"
                 {
                     custom double cleaner:hfovDeg = 74
-                    custom double cleaner:pitchDeg = -50
+                    custom double cleaner:pitchDeg = -42
                     custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = 0
                     float2 clippingRange = (0.05, 80)
                     float focalLength = 23.886806
                     float horizontalAperture = 36
                     token projection = "perspective"
                     float verticalAperture = 20.25
-                    quatd xformOp:orient = (0.6644630243886747, 0.24184476264797525, -0.24184476264797525, -0.6644630243886747)
-                    double3 xformOp:translate = (0.9, 0, 0.56)
+                    quatd xformOp:orient = (0.6459741880212511, 0.28760623847595074, -0.28760623847595074, -0.6459741880212511)
+                    double3 xformOp:translate = (0.94, 0.24, 0.56)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+                }
+
+                def Camera "LeftCamera"
+                {
+                    custom double cleaner:hfovDeg = 92
+                    custom double cleaner:pitchDeg = -15
+                    custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = 90
+                    float2 clippingRange = (0.05, 80)
+                    float focalLength = 17.382399
+                    float horizontalAperture = 36
+                    token projection = "perspective"
+                    float verticalAperture = 20.25
+                    quatd xformOp:orient = (0.7933533402912353, 0.6087614290087207, 0, 0)
+                    double3 xformOp:translate = (0.12, 0.34, 0.72)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+                }
+
+                def Camera "RightCamera"
+                {
+                    custom double cleaner:hfovDeg = 92
+                    custom double cleaner:pitchDeg = -15
+                    custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = -90
+                    float2 clippingRange = (0.05, 80)
+                    float focalLength = 17.382399
+                    float horizontalAperture = 36
+                    token projection = "perspective"
+                    float verticalAperture = 20.25
+                    quatd xformOp:orient = (0, 0, -0.6087614290087207, -0.7933533402912353)
+                    double3 xformOp:translate = (0.12, -0.34, 0.72)
                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
                 }
 
@@ -477,8 +511,8 @@ def Xform "World"
                 prepend references = @../assets/meshes/snow_chute.usdc@
             )
             {
-                double xformOp:rotateZ = 35
-                double3 xformOp:translate = (0.68, 0, 0.48)
+                double xformOp:rotateZ = -30
+                double3 xformOp:translate = (0.68, -0.22, 0.48)
                 uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
             }
 

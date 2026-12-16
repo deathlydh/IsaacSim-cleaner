@@ -7,7 +7,8 @@ Reads `robots/cleanbot_s1.json` and builds the modular Sim-to-Real CleanBot S1 a
     Clearpath Husky/Jackal CAD asset when `isaac_assets_root` is provided, automatically picks up
     `custom_glb_overrides` when present on disk, and uses Blender 5.0 `drive_base_shell.usdc` offline)
   - `/World/Robot/PerceptionDeck` (fixed to DriveBase; `LedStatusBar`, `SafetyBeacon`,
-    `Sensors/Lidar360`, `Sensors/FrontCamera`, `Sensors/FloorCamera`, `Sensors/IMU`)
+    `Sensors/Lidar360`, `Sensors/FrontCamera`, `Sensors/FloorCamera`, `Sensors/LeftCamera`,
+    `Sensors/RightCamera`, `Sensors/IMU`)
   - `/World/Robot/CleaningAttachment` (fixed at front quick-hitch `[0.50, 0.0, 0.28]`; contains
     `SnowShell`, `SnowAuger`, `DischargeChute`, `PlowBlade`, `VacuumShell`, `LeftSideBrush`,
     `RightSideBrush`, with clean visibility toggling between `snow_plow_auger` and `indoor_vacuum`)
@@ -58,14 +59,28 @@ def load_robot_config(cfg_path: Path = ROBOT_CFG_PATH) -> dict[str, Any]:
     return json.loads(cfg_path.read_text(encoding="utf-8"))
 
 
-def camera_orientation_wxyz(pitch_deg: float = 0.0) -> tuple[float, float, float, float]:
-    """Return local `(w, x, y, z)` quaternion for a USD Camera looking along robot `+X` pitched by `pitch_deg`.
+def camera_orientation_wxyz(pitch_deg: float = 0.0, yaw_deg: float = 0.0) -> tuple[float, float, float, float]:
+    """Return local `(w, x, y, z)` quaternion for a USD Camera looking along `yaw_deg` pitched by `pitch_deg`.
 
-    Positive `pitch_deg` tilts upward toward `+Z`; negative `pitch_deg` (e.g. `-22`, `-50`) tilts downward.
+    `yaw_deg = 0` looks along robot `+X` (Front/Floor); `+90` looks along `+Y` (Left); `-90` looks along `-Y` (Right).
+    Positive `pitch_deg` tilts upward toward `+Z`; negative `pitch_deg` (e.g. `-20`, `-42`, `-15`) tilts downward.
     """
-    half = math.radians(float(pitch_deg)) * 0.5
-    c, s = math.cos(half), math.sin(half)
-    return (0.5 * (c - s), 0.5 * (c + s), -0.5 * (c + s), -0.5 * (c - s))
+    half_p = math.radians(float(pitch_deg)) * 0.5
+    cp, sp = math.cos(half_p), math.sin(half_p)
+    w2 = 0.5 * (cp - sp)
+    x2 = 0.5 * (cp + sp)
+    y2 = -0.5 * (cp + sp)
+    z2 = -0.5 * (cp - sp)
+
+    half_y = math.radians(float(yaw_deg)) * 0.5
+    cy, sy = math.cos(half_y), math.sin(half_y)
+    # Left-multiply by Z-axis yaw quaternion (cy, 0, 0, sy)
+    return (
+        cy * w2 - sy * z2,
+        cy * x2 - sy * y2,
+        cy * y2 + sy * x2,
+        cy * z2 + sy * w2,
+    )
 
 
 def focal_length_for_hfov(hfov_deg: float, horizontal_aperture_mm: float = 36.0) -> float:
@@ -138,13 +153,15 @@ def _author_camera(
     pitch_deg: float,
     hfov_deg: float,
     resolution: tuple[int, int],
+    *,
+    yaw_deg: float = 0.0,
 ) -> Any:
     Gf, Sdf, _Usd, UsdGeom, _UsdLux, _UsdPhysics, _UsdShade, _UsdSkel, _UsdUtils, _Vt = import_pxr()
 
     cam = UsdGeom.Camera.Define(stage, prim_path)
     xf = UsdGeom.Xformable(cam)
     xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*[float(v) for v in mount_xyz]))
-    qw, qx, qy, qz = camera_orientation_wxyz(pitch_deg)
+    qw, qx, qy, qz = camera_orientation_wxyz(pitch_deg, yaw_deg)
     xf.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Quatd(qw, Gf.Vec3d(qx, qy, qz)))
 
     h_ap = 36.0
@@ -159,6 +176,7 @@ def _author_camera(
     cam.CreateClippingRangeAttr(Gf.Vec2f(0.05, 80.0))
 
     prim = cam.GetPrim()
+    prim.CreateAttribute("cleaner:yawDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(yaw_deg))
     prim.CreateAttribute("cleaner:pitchDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(pitch_deg))
     prim.CreateAttribute("cleaner:hfovDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(hfov_deg))
     prim.CreateAttribute("cleaner:resolution", Sdf.ValueTypeNames.Int2, custom=True).Set(Gf.Vec2i(w_px, h_px))
@@ -416,26 +434,20 @@ def author_cleanbot_into_stage(
     lp.CreateAttribute("cleaner:rangeMaxM", Sdf.ValueTypeNames.Double, custom=True).Set(float(lidar_cfg["range_max_m"]))
     lp.CreateAttribute("cleaner:numRaysTelemetry", Sdf.ValueTypeNames.Int, custom=True).Set(int(lidar_cfg["num_rays_telemetry"]))
 
-    # FrontCamera & FloorCamera (exact USD pinhole optics & pitch)
-    fc_cfg = sensors["front_camera"]
-    _author_camera(
-        stage,
-        f"{pd_path}/{fc_cfg['prim_rel_path']}",
-        tuple(fc_cfg["mount_xyz_m"]),
-        float(fc_cfg["pitch_deg"]),
-        float(fc_cfg["hfov_deg"]),
-        tuple(fc_cfg["resolution"]),
-    )
-
-    fl_cfg = sensors["floor_camera"]
-    _author_camera(
-        stage,
-        f"{pd_path}/{fl_cfg['prim_rel_path']}",
-        tuple(fl_cfg["mount_xyz_m"]),
-        float(fl_cfg["pitch_deg"]),
-        float(fl_cfg["hfov_deg"]),
-        tuple(fl_cfg["resolution"]),
-    )
+    # FrontCamera, FloorCamera & Flush Side Cameras (LeftCamera, RightCamera)
+    for cam_key in ("front_camera", "floor_camera", "left_camera", "right_camera"):
+        c_cfg = sensors.get(cam_key)
+        if not c_cfg:
+            continue
+        _author_camera(
+            stage,
+            f"{pd_path}/{c_cfg['prim_rel_path']}",
+            tuple(c_cfg["mount_xyz_m"]),
+            float(c_cfg["pitch_deg"]),
+            float(c_cfg["hfov_deg"]),
+            tuple(c_cfg["resolution"]),
+            yaw_deg=float(c_cfg.get("yaw_deg", 0.0)),
+        )
 
     imu_xf = UsdGeom.Xform.Define(stage, f"{pd_path}/Sensors/IMU")
     UsdGeom.XformCommonAPI(imu_xf).SetTranslate(Gf.Vec3d(*[float(v) for v in sensors["imu"]["mount_xyz_m"]]))
@@ -474,9 +486,13 @@ def author_cleanbot_into_stage(
     auger_xf.AddRotateYOp(UsdGeom.XformOp.PrecisionDouble).Set(0.0)
     _add_asset_reference(auger_xf.GetPrim(), (root / "assets" / "meshes" / "snow_auger.usdc").resolve().as_posix())
 
+    chute_xyz = tuple(
+        float(v)
+        for v in cfg["modules"]["attachments"]["snow_plow_auger"].get("chute_mount_xyz_m", [0.68, -0.22, 0.48])
+    )
     chute_xf = UsdGeom.Xform.Define(stage, f"{att_path}/DischargeChute")
-    chute_xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(0.68, 0.0, 0.48))
-    chute_xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble).Set(35.0)
+    chute_xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*chute_xyz))
+    chute_xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble).Set(-30.0)
     _add_asset_reference(chute_xf.GetPrim(), (root / "assets" / "meshes" / "snow_chute.usdc").resolve().as_posix())
 
     blade_xf = UsdGeom.Xform.Define(stage, f"{att_path}/PlowBlade")

@@ -451,6 +451,15 @@ def build_campus_hall_stage(
             metallic_path=slots.get("metallic"),
             wrap="repeat",
         )
+    # Balance polished porcelain tile specular so overhead LED panels don't wash out indoor dry_trash vs wet_puddle
+    porc_rgh = stage.GetPrimAtPath("/World/Materials/campus_porcelain/RoughnessTex")
+    if porc_rgh and porc_rgh.IsValid():
+        r_sh = UsdShade.Shader(porc_rgh)
+        r_sh.CreateInput("scale", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.70, 0.70, 0.70, 1.0))
+        r_sh.CreateInput("bias", Sdf.ValueTypeNames.Float4).Set(Gf.Vec4f(0.24, 0.24, 0.24, 0.0))
+    porc_surf = stage.GetPrimAtPath("/World/Materials/campus_porcelain/Surface")
+    if porc_surf and porc_surf.IsValid():
+        UsdShade.Shader(porc_surf).CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.32)
     mats["curtain_glass"] = define_pbr_material(stage, "/World/Materials/curtain_glass", diffuse_color=(0.74, 0.85, 0.94), roughness=0.05, opacity=0.24)
     mats["ceiling_diffuser"] = define_pbr_material(
         stage, "/World/Materials/ceiling_diffuser", diffuse_color=(0.98, 0.98, 1.0), roughness=0.22, emissive_color=(1.15, 1.16, 1.20)
@@ -779,20 +788,30 @@ def build_campus_hall_stage(
 
     def _author_lighting_preset(preset: str) -> None:
         dome = UsdLux.DomeLight.Define(stage, "/World/Lights/AtriumDome")
+        dome_api = UsdLux.LightAPI(dome.GetPrim())
         if preset == "day":
-            dome.CreateIntensityAttr(420.0)
-            dome.CreateColorAttr(Gf.Vec3f(0.95, 0.98, 1.0))
-            panel_int = 14500.0
+            dome.CreateIntensityAttr(190.0)
+            dome.CreateExposureAttr(-0.15)
+            dome.CreateColorAttr(Gf.Vec3f(0.94, 0.97, 1.0))
+            dome_api.CreateSpecularAttr(0.08)
+            panel_int = 9500.0
+            panel_spec = 0.35
             panel_col = Gf.Vec3f(0.98, 0.99, 1.0)
         elif preset == "dusk":
-            dome.CreateIntensityAttr(120.0)
-            dome.CreateColorAttr(Gf.Vec3f(0.98, 0.78, 0.56))
-            panel_int = 10500.0
+            dome.CreateIntensityAttr(75.0)
+            dome.CreateExposureAttr(-0.10)
+            dome.CreateColorAttr(Gf.Vec3f(0.96, 0.78, 0.56))
+            dome_api.CreateSpecularAttr(0.06)
+            panel_int = 7200.0
+            panel_spec = 0.30
             panel_col = Gf.Vec3f(1.0, 0.90, 0.76)
         else:  # night
-            dome.CreateIntensityAttr(24.0)
+            dome.CreateIntensityAttr(20.0)
+            dome.CreateExposureAttr(0.0)
             dome.CreateColorAttr(Gf.Vec3f(0.18, 0.24, 0.38))
-            panel_int = 4200.0
+            dome_api.CreateSpecularAttr(0.04)
+            panel_int = 3400.0
+            panel_spec = 0.25
             panel_col = Gf.Vec3f(1.0, 0.84, 0.62)
 
         for i, (fx, fy) in enumerate(fixture_coords):
@@ -802,6 +821,7 @@ def build_campus_hall_stage(
             rl.CreateNormalizeAttr(True)
             rl.CreateIntensityAttr(panel_int)
             rl.CreateColorAttr(panel_col)
+            UsdLux.LightAPI(rl.GetPrim()).CreateSpecularAttr(panel_spec)
             UsdGeom.XformCommonAPI(rl).SetTranslate(Gf.Vec3d(fx, fy, ceil_z - 0.12))
 
     lset = world.GetVariantSets().AddVariantSet("lighting")
