@@ -25,7 +25,12 @@ for _p in (str(ROOT), str(ISAAC_DIR)):
 
 from build_cleanbot import author_cleanbot_into_stage
 from generate_textures import ensure_textures
-from humanoid_actor import add_pedestrian_actor
+from humanoid_actor import (
+    CROWD_ACTOR_IDS,
+    STREET_PLAZA_CROWD_PARK_POSES,
+    add_pedestrian_actor,
+    build_crowd_patrol_routes,
+)
 from usd_env import import_pxr
 from usd_helpers import (
     define_pbr_material,
@@ -427,10 +432,10 @@ def _author_snow_heightfield_and_ejecta(
     # entrance steps, and parked Pedestrian01 on clean flat cobblestone z = 0.0!)
     keep *= _smoothstep_np(12.15, 11.65, Y)
 
-    # Explicit clearing around EntranceLanding + EntranceStep & parked Pedestrian01
-    ped_px, ped_py = float(PEDESTRIAN_PARK_POS[0]), float(PEDESTRIAN_PARK_POS[1])
-    r_ped = np.hypot(X - ped_px, Y - ped_py)
-    keep *= _smoothstep_np(0.75, 1.25, r_ped)
+    # Explicit clearing around EntranceLanding + EntranceStep & parked crowd pedestrians (z = 0.0)
+    for _cid, (park_pos, _park_yaw) in STREET_PLAZA_CROWD_PARK_POSES.items():
+        r_ped = np.hypot(X - float(park_pos[0]), Y - float(park_pos[1]))
+        keep *= _smoothstep_np(0.75, 1.25, r_ped)
 
     # EntranceLanding x in [-4.0, 1.6], y in [12.5, 14.5]
     ent_dx = np.maximum(0.0, np.abs(X - (-1.2)) - 2.95)
@@ -1319,6 +1324,8 @@ def build_street_plaza_stage(
         active=False,
         animation="idle",
         waypoints=ped["waypoints"],
+        visible=True,
+        collision_enabled=True,
     )
     ped_prim.CreateAttribute("cleaner:parkPosition", Sdf.ValueTypeNames.Double3, custom=True).Set(
         Gf.Vec3d(*PEDESTRIAN_PARK_POS)
@@ -1326,6 +1333,34 @@ def build_street_plaza_stage(
     ped_prim.CreateAttribute("cleaner:parkYawDeg", Sdf.ValueTypeNames.Double, custom=True).Set(
         float(PEDESTRIAN_PARK_YAW_DEG)
     )
+
+    # Pre-author crowd standby slots Pedestrian02..Pedestrian05 on flat pavement z=0.0
+    # (invisible + collision disabled until activated via `spawn_crowd` over TCP :8227)
+    crowd_routes = {r["id"]: r for r in build_crowd_patrol_routes(site, count=len(CROWD_ACTOR_IDS), zone_id="E1")}
+    shared_anims = f"/World/Actors/{actor_id}/Animations"
+    for cid in CROWD_ACTOR_IDS:
+        if cid == actor_id:
+            continue
+        park_pos, park_yaw = STREET_PLAZA_CROWD_PARK_POSES[cid]
+        c_route = crowd_routes.get(cid, {})
+        c_prim = add_pedestrian_actor(
+            stage,
+            prim_path=f"/World/Actors/{cid}",
+            position=park_pos,
+            yaw_deg=park_yaw,
+            active=False,
+            animation="idle",
+            waypoints=c_route.get("waypoints"),
+            shared_anims_scope=shared_anims,
+            visible=False,
+            collision_enabled=False,
+        )
+        c_prim.CreateAttribute("cleaner:parkPosition", Sdf.ValueTypeNames.Double3, custom=True).Set(
+            Gf.Vec3d(*park_pos)
+        )
+        c_prim.CreateAttribute("cleaner:parkYawDeg", Sdf.ValueTypeNames.Double, custom=True).Set(
+            float(park_yaw)
+        )
 
     # ------------------------------------------------------------------
     # 8. 3 USD Lighting Variants (`day`, `dusk`, `night`) on `/World`

@@ -1,5 +1,6 @@
 """CleanBot S1 MissionManager: Coverage execution, CV verification, 3-module interlock,
-wet-snow sensor de-icing, dock service + exact-cell resume, and 7 1-click demo scenarios.
+wet-snow sensor de-icing, crowd social safety, 3-tier deep snow handling, dock service + exact-cell resume,
+and 9 1-click demo scenarios.
 """
 from __future__ import annotations
 
@@ -19,15 +20,17 @@ from adapters.base import AttachmentType, CleanerHAL, CleaningMode
 from backend.database import DatabaseWriteError, DataService, utc_now_iso
 from mission._fallbacks import (
     CoveragePlanner,
+    DEEP_SNOW_WALL_CRITICAL_MSG_RU,
     ObstacleAvoider,
     analyze_floor_frame,
     annotate_frame,
+    classify_deep_snow,
     compare_before_after,
     load_robot_config,
     load_site_config,
 )
 from mission.demo_scenarios import get_demo_scenario
-from mission.faults import FaultController
+from mission.faults import SUPPORTED_FAULTS, FaultController
 from mission.fsm import (
     InvalidTransitionError,
     MissionFSM,
@@ -98,6 +101,7 @@ class MissionManager:
             "active_detections": 0,
         }
         self._last_mission_summary: dict[str, Any] = {}
+        self._scenario_triggers: dict[str, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
     # Safe durable logging (DB + Outbox fallback)
@@ -306,6 +310,14 @@ class MissionManager:
                 "pedestrian": ped_state,
                 "lidar_points": tel.lidar_points,
                 "active_path": tel.active_path,
+                "auger_load_pct": float(getattr(tel, "auger_load_pct", 0.0)),
+                "deep_snow_mode": str(getattr(tel, "deep_snow_mode", "normal")),
+                "crowd_count": int(getattr(tel, "crowd_count", 0)),
+                "chute_safety_override": bool(getattr(tel, "chute_safety_override", False)),
+                "nav_engine": str(getattr(tel, "nav_engine", "python_a_star")),
+                "nav2_wsl_connected": bool(getattr(tel, "nav2_wsl_connected", False)),
+                "pedestrians": list(getattr(tel, "pedestrians", []) or []),
+                "deep_snow_hazards": list(getattr(tel, "deep_snow_hazards", []) or []),
             },
             "resources": tel.resources.to_dict(),
             "coverage": cov,
@@ -498,7 +510,7 @@ class MissionManager:
         return {"ok": True, "estop_active": False}
 
     # ------------------------------------------------------------------
-    # 7 1-Click Demo Scenarios
+    # 9 1-Click Demo Scenarios
     # ------------------------------------------------------------------
     def trigger_demo_scenario(
         self,
@@ -516,6 +528,8 @@ class MissionManager:
             self.wait_for_mission(timeout_s=5.0)
 
         self.faults.clear_all()
+        with self._lock:
+            self._scenario_triggers.clear()
         self.adapter.clear_faults()
         self.adapter.clear_safe_stop()
 
@@ -544,11 +558,20 @@ class MissionManager:
             else:
                 set_light_fn(spec.lighting)
 
-        # Arm scenario faults
+        # Arm scenario faults (standard FaultController + Stage 5 scenario triggers)
         for fname, fparams in spec.faults.items():
             merged = dict(fparams)
-            merged.update(extra.get(fname, {}) if isinstance(extra.get(fname), dict) else {})
-            self.faults.arm(fname, merged)
+            if isinstance(extra.get(fname), dict):
+                merged.update(extra[fname])
+            else:
+                for k, v in extra.items():
+                    if k in merged and not isinstance(v, dict):
+                        merged[k] = v
+            if fname in SUPPORTED_FAULTS:
+                self.faults.arm(fname, merged)
+            else:
+                with self._lock:
+                    self._scenario_triggers[fname] = {"params": merged, "consumed": False}
 
         # Pick appropriate cleaning mode for active site
         eff_mode = spec.cleaning_mode
@@ -599,6 +622,8 @@ class MissionManager:
             self.cancel_mission(self._active_mission_id)
             self.wait_for_mission(timeout_s=5.0)
         self.faults.clear_all()
+        with self._lock:
+            self._scenario_triggers.clear()
         self.adapter.clear_faults()
         self.adapter.clear_safe_stop()
         reset_fn = getattr(self.adapter, "reset_site_state", None)
@@ -902,6 +927,18 @@ class MissionManager:
         estop_tested = False
         collected_items = 0
         swept_cb_attached = False
+        deferred_zones: list[str] = []
+        defer_counts: dict[str, int] = {}
+        chute_deflections_logged = 0
+        social_slowdowns_logged = 0
+        ped_stops_logged = 0
+        deep_snow_bites = 0
+        auger_unload_reliefs = 0
+        deep_snow_walls_bypassed = 0
+        init_social = getattr(self.adapter, "get_social_metrics", lambda: {})()
+        prev_chute_def = int(init_social.get("chute_deflections", 0))
+        prev_soc_slow = int(init_social.get("social_slowdowns", 0))
+        prev_ped_stop = int(init_social.get("pedestrian_stops", 0))
 
         try:
             self._transition(MissionState.PREPARING, "Проверка 3 модулей CleanBot S1")
@@ -1023,12 +1060,33 @@ class MissionManager:
                 with self._lock:
                     self._current_zone_id = seg_zone
 
+                # Revisit of a previously deferred zone (after cleaning a free zone)
+                if seg_zone in deferred_zones and prev_zone_id is not None and prev_zone_id != seg_zone:
+                    self._emit_event(
+                        category="mission",
+                        code="ZONE_DEFERRED_REVISIT",
+                        message=f"Возврат в ранее отложенную зону {seg_zone} после уборки свободной зоны {prev_zone_id}",
+                        mission_id=mission_id,
+                        zone_id=seg_zone,
+                        payload={"deferred_zone": seg_zone, "previous_zone": prev_zone_id},
+                    )
+                    if scenario_name == "crowd_campus_break" and callable(getattr(self.adapter, "clear_crowd", None)):
+                        self.adapter.clear_crowd()  # type: ignore[attr-defined]
+                        self._emit_event(
+                            category="safety",
+                            code="CROWD_DISPERSED",
+                            message=f"Перемена завершилась — толпа в зоне {seg_zone} разошлась, продолжаем доуборку",
+                            mission_id=mission_id,
+                            zone_id=seg_zone,
+                        )
+
                 # Trigger scheduled scenario faults at exact step_counter
                 fault_ret = self._apply_scheduled_faults(
                     mission_id=mission_id,
                     step_counter=step_counter,
                     site_id=site_id,
                     target_cell=target_cell,
+                    stripe=seg,
                 )
                 if fault_ret.get("estop_demo_tested"):
                     estop_tested = True
@@ -1079,6 +1137,41 @@ class MissionManager:
                             cell_index=nearest_ci,
                         )
 
+                # Process Stage 5 deep snow hazards (Tier 3 wall > 0.65m A* bypass + photo; Tier 2 drift 0.30..0.65m Bite & Retract)
+                stripe_drifts: list[dict[str, Any]] = []
+                get_ds_fn = getattr(self.adapter, "get_deep_snow_hazards", None)
+                if callable(get_ds_fn) and att_type == AttachmentType.SNOW_PLOW_AUGER.value:
+                    for haz in get_ds_fn():
+                        if haz.get("cleared") or haz.get("handled"):
+                            continue
+                        hx, hy = float(haz["x"]), float(haz["y"])
+                        hrad = float(haz.get("radius_m", 1.25))
+                        hdepth = float(haz.get("depth_m", 0.50))
+                        dist_h = _point_to_segment_distance(
+                            hx,
+                            hy,
+                            float(seg["start_x"]),
+                            float(seg["start_y"]),
+                            float(seg["end_x"]),
+                            float(seg["end_y"]),
+                        )
+                        if dist_h > hrad + 0.55:
+                            continue
+                        tier = classify_deep_snow(hdepth)
+                        if str(haz.get("kind", "")).lower() == "wall" or tier["mode"] == "deep_snow_wall":
+                            warnings_count += 1
+                            deep_snow_walls_bypassed += 1
+                            self._handle_deep_snow_wall(
+                                mission_id=mission_id,
+                                site_id=site_id,
+                                zone_id=seg_zone,
+                                hazard=haz,
+                                media_subdir=media_subdir,
+                                planner=planner,
+                            )
+                        elif tier["mode"] == "deep_snow_bite":
+                            stripe_drifts.append(haz)
+
                 # Refresh pending cells after hazard marking
                 pending_in_seg = [ci for ci in seg_indices if planner.cells[ci].status == "pending"]
                 if not pending_in_seg:
@@ -1092,6 +1185,89 @@ class MissionManager:
                     step_counter += 1
                     stripe_cursor += 1
                     continue
+
+                # Execute Tier 2 deep snow Bite & Retract (0.30..0.65m) before completing remaining stripe cells
+                if stripe_drifts and callable(getattr(self.adapter, "execute_bite_and_retract", None)):
+                    for dhaz in stripe_drifts:
+                        hid = str(dhaz["id"])
+                        hx, hy = float(dhaz["x"]), float(dhaz["y"])
+                        hdepth = float(dhaz.get("depth_m", 0.50))
+                        dir_sign = 1.0 if bool(seg.get("going_east", True)) else -1.0
+                        app_x = hx - dir_sign * 1.1
+                        app_y = hy
+                        app_yaw = 0.0 if dir_sign > 0 else 180.0
+                        self.adapter.set_cleaning_mode(CleaningMode.SNOW_BLOWER.value, chute_angle_deg=float(seg.get("chute_angle_deg", 62.0)))
+                        app_nav = self._navigate_adapter(
+                            app_x,
+                            app_y,
+                            app_yaw,
+                            zone_id=seg_zone,
+                            cleaning_mode=CleaningMode.SNOW_BLOWER.value,
+                            timeout_s=self._compute_nav_timeout_s(app_x, app_y),
+                            cancel_check=self._cancel_check,
+                        )
+                        self._drain_and_apply_swept_path(
+                            mission_id=mission_id,
+                            planner=planner,
+                            cleaning_mode=CleaningMode.SNOW_BLOWER.value,
+                            persist_db=True,
+                        )
+                        if app_nav.status == "cancelled":
+                            self._transition(MissionState.CANCELLED, "Отменена перед глубоким сугробом")
+                            return
+                        if self._fsm is not None and self._fsm.state == MissionState.RUNNING:
+                            self._transition(
+                                MissionState.SPOT_CLEANING,
+                                f"Надкусывание и откат (глубокий сугроб {hdepth:.2f} м)",
+                            )
+                        bite_res = self.adapter.execute_bite_and_retract(hid, cancel_check=self._cancel_check)  # type: ignore[attr-defined]
+                        self._drain_and_apply_swept_path(
+                            mission_id=mission_id,
+                            planner=planner,
+                            cleaning_mode=CleaningMode.TURBO.value,
+                            persist_db=True,
+                        )
+                        deep_snow_bites += int(bite_res.get("bites", 0))
+                        reliefs_now = int(bite_res.get("unload_reliefs", 0))
+                        auger_unload_reliefs += reliefs_now
+                        self._emit_event(
+                            category="cleaning",
+                            code="DEEP_SNOW_BITE_RETRACT",
+                            message=(
+                                f"Режим «Надкусывание и откат» завершён для сугроба {hid} ({hdepth:.2f} м): "
+                                f"циклов={bite_res.get('bites', 0)}, пик нагрузки шнека={bite_res.get('peak_auger_load_pct', 0.0):.1f}%"
+                            ),
+                            mission_id=mission_id,
+                            zone_id=seg_zone,
+                            payload=dict(bite_res, initial_depth_m=hdepth),
+                        )
+                        if reliefs_now > 0:
+                            self._emit_event(
+                                category="safety",
+                                severity="warning",
+                                code="AUGER_OVERLOAD_RELIEF",
+                                message=(
+                                    f"Нагрузка шнека превысила 85% ({bite_res.get('peak_auger_load_pct', 0.0):.1f}%) — "
+                                    f"выполнена короткая разгрузка и реверс ({reliefs_now} раз)"
+                                ),
+                                mission_id=mission_id,
+                                zone_id=seg_zone,
+                                payload={"hazard_id": hid, "unload_reliefs": reliefs_now, "peak_auger_load_pct": bite_res.get("peak_auger_load_pct", 0.0)},
+                            )
+                        if self._fsm is not None and self._fsm.state == MissionState.SPOT_CLEANING:
+                            self._transition(MissionState.RUNNING, "Сугроб разработан — продолжение полосы")
+                    pending_in_seg = [ci for ci in seg_indices if planner.cells[ci].status == "pending"]
+                    if not pending_in_seg:
+                        self._persist_honest_mission_progress(
+                            mission_id=mission_id,
+                            planner=planner,
+                            collected_items=collected_items,
+                            service_cycles_done=service_cycles_done,
+                        )
+                        prev_zone_id = seg_zone
+                        step_counter += 1
+                        stripe_cursor += 1
+                        continue
 
                 # Choose cleaning mode & smart directional chute angle (NEVER throws onto cleared lanes!)
                 zone_mode = zone_mode_map.get(seg_zone, default_mode)
@@ -1184,8 +1360,11 @@ class MissionManager:
                     )
                     eff_timeout = self._compute_nav_timeout_s(leg_x, leg_y, start_pose=cur_pose)
 
-                    # If pedestrian fault is armed on adapter, transition to waiting_for_clear_path around navigation
-                    had_ped_fault = bool(getattr(self.adapter, "_pedestrian_active", False))
+                    # If single-pedestrian fault is armed on adapter, transition to waiting_for_clear_path around navigation
+                    had_ped_fault = bool(
+                        getattr(self.adapter, "_pedestrian_active", False)
+                        and not getattr(self.adapter, "_crowd_pedestrians", None)
+                    )
                     if had_ped_fault and self._fsm is not None and self._fsm.can_transition(MissionState.WAITING_FOR_CLEAR_PATH):
                         pedestrian_events += 1
                         self._transition(MissionState.WAITING_FOR_CLEAR_PATH, "Обнаружен пешеход на маршруте (<1.2 м)")
@@ -1207,6 +1386,57 @@ class MissionManager:
                         cancel_check=self._cancel_check,
                         pass_through=leg_pass_through,
                     )
+
+                    # Sync social safety metrics from adapter (crowd slowdown, chute auto-deflection, <1.4m stops)
+                    soc_now = getattr(self.adapter, "get_social_metrics", lambda: {})()
+                    cur_chute_def = int(soc_now.get("chute_deflections", prev_chute_def))
+                    cur_soc_slow = int(soc_now.get("social_slowdowns", prev_soc_slow))
+                    cur_ped_stop = int(soc_now.get("pedestrian_stops", prev_ped_stop))
+                    if cur_chute_def > prev_chute_def:
+                        delta_d = cur_chute_def - prev_chute_def
+                        chute_deflections_logged += delta_d
+                        prev_chute_def = cur_chute_def
+                        tel_soc = self.adapter.get_telemetry()
+                        self._emit_event(
+                            category="safety",
+                            severity="warning",
+                            code="CHUTE_SAFETY_DEFLECTED",
+                            message=(
+                                f"Автоотворот жёлоба выброса от пешеходов в зоне {seg_zone} "
+                                f"(угол={tel_soc.chute_angle_deg:+.0f}°)"
+                            ),
+                            mission_id=mission_id,
+                            zone_id=seg_zone,
+                            payload={"chute_angle_deg": tel_soc.chute_angle_deg, "count": delta_d},
+                        )
+                    if cur_soc_slow > prev_soc_slow:
+                        delta_s = cur_soc_slow - prev_soc_slow
+                        social_slowdowns_logged += delta_s
+                        prev_soc_slow = cur_soc_slow
+                        self._emit_event(
+                            category="safety",
+                            severity="info",
+                            code="SOCIAL_SLOWDOWN",
+                            message=f"Социальное замедление до 0.45 м/с рядом с пешеходами (2.5–4.0 м) в зоне {seg_zone}",
+                            mission_id=mission_id,
+                            zone_id=seg_zone,
+                            payload={"max_speed_mps": 0.45, "ticks": delta_s},
+                        )
+                    if cur_ped_stop > prev_ped_stop:
+                        delta_p = cur_ped_stop - prev_ped_stop
+                        ped_stops_logged += delta_p
+                        prev_ped_stop = cur_ped_stop
+                        if not had_ped_fault:
+                            pedestrian_events += delta_p
+                            self._emit_event(
+                                category="safety",
+                                severity="warning",
+                                code="PEDESTRIAN_STOP",
+                                message="Мгновенная остановка перед пешеходом (<1.4 м); шнек и EjectaParticles отключены по interlock",
+                                mission_id=mission_id,
+                                zone_id=seg_zone,
+                                payload={"stops": delta_p, "threshold_m": 1.4},
+                            )
 
                     # Always drain any remaining real swept bucket samples (even on partial/interrupted legs!)
                     self._drain_and_apply_swept_path(
@@ -1287,6 +1517,69 @@ class MissionManager:
                             return
                         service_cycles_done += 1
                         resumed_indices.append(eff_resume)
+                        seg_interrupted = True
+                        break
+
+                    if nav_res.status == "zone_deferred":
+                        if self._fsm is not None and self._fsm.state in (
+                            MissionState.WAITING_FOR_CLEAR_PATH,
+                            MissionState.SPOT_CLEANING,
+                        ):
+                            self._transition(MissionState.RUNNING, f"Зона {seg_zone} отложена — переход к свободной зоне")
+                        warnings_count += 1
+                        defer_counts[seg_zone] = defer_counts.get(seg_zone, 0) + 1
+                        if seg_zone not in deferred_zones:
+                            deferred_zones.append(seg_zone)
+                        tel_def = self.adapter.get_telemetry()
+                        self._emit_event(
+                            category="safety",
+                            severity="warning",
+                            code="ZONE_DEFERRED",
+                            message=(
+                                f"Зона {seg_zone} отложена (zone_deferred): >=3 пешеходов блокируют проход >6 с — "
+                                f"уходим на свободную зону и вернёмся позже"
+                            ),
+                            mission_id=mission_id,
+                            zone_id=seg_zone,
+                            payload={
+                                "zone_id": seg_zone,
+                                "crowd_count": tel_def.crowd_count,
+                                "defer_count": defer_counts[seg_zone],
+                                "reason": nav_res.error_message,
+                            },
+                        )
+                        self._emit_incident({
+                            "mission_id": mission_id,
+                            "site_id": site_id,
+                            "zone_id": seg_zone,
+                            "target_id": f"crowd_defer_{seg_zone}_{defer_counts[seg_zone]}",
+                            "kind": "deferred_crowd",
+                            "action_taken": "bypassed",
+                            "x": float(tel_def.pose.x),
+                            "y": float(tel_def.pose.y),
+                            "confidence": 0.95,
+                            "before_score": 70.0,
+                            "after_score": 70.0,
+                            "operator_note": f"Зона {seg_zone} отложена из-за толпы (>=3 пешеходов >6 с) — запланирован повторный заход",
+                        })
+                        self._persist_honest_mission_progress(
+                            mission_id=mission_id,
+                            planner=planner,
+                            collected_items=collected_items,
+                            service_cycles_done=service_cycles_done,
+                        )
+                        tail = stripe_plan[stripe_cursor:]
+                        same_zone_tail = [s for s in tail if str(s["zone_id"]) == seg_zone]
+                        other_zone_tail = [s for s in tail if str(s["zone_id"]) != seg_zone]
+                        if other_zone_tail and defer_counts[seg_zone] <= 2:
+                            stripe_plan[stripe_cursor:] = other_zone_tail + same_zone_tail
+                            with self._lock:
+                                self._active_stripe_plan = list(stripe_plan)
+                            prev_zone_id = seg_zone
+                            seg_interrupted = True
+                            break
+                        if scenario_name == "crowd_campus_break" and callable(getattr(self.adapter, "clear_crowd", None)):
+                            self.adapter.clear_crowd()  # type: ignore[attr-defined]
                         seg_interrupted = True
                         break
 
@@ -1497,6 +1790,12 @@ class MissionManager:
                 "deicing_count": deicing_count,
                 "pedestrian_events": pedestrian_events,
                 "estop_tested": estop_tested,
+                "deferred_zones": list(deferred_zones),
+                "chute_deflections": chute_deflections_logged,
+                "social_slowdowns": social_slowdowns_logged,
+                "deep_snow_bites": deep_snow_bites,
+                "auger_unload_reliefs": auger_unload_reliefs,
+                "deep_snow_walls_bypassed": deep_snow_walls_bypassed,
                 "final_battery_pct": tel_end.resources.battery_pct,
                 "final_sensor_occlusion_pct": tel_end.resources.sensor_occlusion_pct,
                 "final_hopper_fill_pct": tel_end.resources.hopper_fill_pct,
@@ -1672,6 +1971,17 @@ class MissionManager:
                 pass
         return res
 
+    def _consume_scenario_trigger(self, name: str, step_counter: int) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._scenario_triggers.get(name)
+            if not entry or entry.get("consumed"):
+                return None
+            trig_step = int(entry.get("params", {}).get("trigger_step", 0))
+            if step_counter >= trig_step:
+                entry["consumed"] = True
+                return dict(entry.get("params", {}))
+            return None
+
     def _apply_scheduled_faults(
         self,
         *,
@@ -1679,6 +1989,7 @@ class MissionManager:
         step_counter: int,
         site_id: str,
         target_cell: Any,
+        stripe: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         info: dict[str, Any] = {}
 
@@ -1777,6 +2088,72 @@ class MissionManager:
                 self._transition(MissionState.RUNNING, "Возобновление после проверки E-STOP и Teleop")
                 self._pause_event.set()
             info["estop_demo_tested"] = True
+
+        f_crowd = self._consume_scenario_trigger("crowd_campus_break", step_counter)
+        if f_crowd is not None:
+            cnt = int(f_crowd.get("count", 4))
+            zid = str(f_crowd.get("zone_id", target_cell.zone_id))
+            spd = float(f_crowd.get("speed_mps", 0.9))
+            hold = float(f_crowd.get("hold_s", 2.0))
+            loop = bool(f_crowd.get("loop", True))
+            if callable(getattr(self.adapter, "spawn_crowd", None)):
+                c_res = self.adapter.spawn_crowd(count=cnt, zone_id=zid, speed_mps=spd, hold_s=hold, loop=loop)  # type: ignore[attr-defined]
+            else:
+                self.adapter.inject_fault("spawn_crowd", {"count": cnt, "zone_id": zid, "speed_mps": spd, "hold_s": hold, "loop": loop})
+                c_res = {"crowd_count": cnt}
+            self._emit_event(
+                category="safety",
+                severity="warning",
+                code="CROWD_SPAWNED",
+                message=f"Перемена в кампусе: в зоне {zid} появилось {c_res.get('crowd_count', cnt)} пешеходов",
+                mission_id=mission_id,
+                zone_id=zid,
+                payload={"crowd_count": c_res.get("crowd_count", cnt), "zone_id": zid},
+            )
+
+        f_deep = self._consume_scenario_trigger("deep_snow_drift", step_counter)
+        if f_deep is not None:
+            drift_depth = float(f_deep.get("drift_depth_m", 0.50))
+            wall_depth = float(f_deep.get("wall_depth_m", 0.95))
+            base_x = float(stripe["mid_x"]) if stripe is not None else float(target_cell.x)
+            base_y = float(stripe["mid_y"]) if stripe is not None else float(target_cell.y)
+            drift_x = float(f_deep.get("drift_x", base_x))
+            drift_y = float(f_deep.get("drift_y", base_y))
+            wall_x = float(f_deep.get("wall_x", base_x))
+            wall_y = float(f_deep.get("wall_y", min(1.8, base_y + 2.22)))
+            if callable(getattr(self.adapter, "spawn_deep_snow", None)):
+                d_res = self.adapter.spawn_deep_snow(
+                    kind="drift",
+                    x=drift_x,
+                    y=drift_y,
+                    depth_m=drift_depth,
+                    radius_m=1.20,
+                    hazard_id="demo_deep_drift",
+                )  # type: ignore[attr-defined]
+                w_res = self.adapter.spawn_deep_snow(
+                    kind="wall",
+                    x=wall_x,
+                    y=wall_y,
+                    depth_m=wall_depth,
+                    radius_m=1.35,
+                    hazard_id="demo_deep_wall",
+                )  # type: ignore[attr-defined]
+            else:
+                self.adapter.inject_fault("spawn_deep_snow", {"kind": "drift", "x": drift_x, "y": drift_y, "depth_m": drift_depth, "hazard_id": "demo_deep_drift"})
+                self.adapter.inject_fault("spawn_deep_snow", {"kind": "wall", "x": wall_x, "y": wall_y, "depth_m": wall_depth, "hazard_id": "demo_deep_wall"})
+                d_res, w_res = {"hazard_id": "demo_deep_drift"}, {"hazard_id": "demo_deep_wall"}
+            self._emit_event(
+                category="cleaning",
+                severity="warning",
+                code="DEEP_SNOW_HAZARDS_SPAWNED",
+                message=(
+                    f"Сформированы глубокие сугробы: наносы {drift_depth:.2f} м (Надкусывание и откат) "
+                    f"и снежный завал {wall_depth:.2f} м (A* объезд)"
+                ),
+                mission_id=mission_id,
+                zone_id=target_cell.zone_id,
+                payload={"drift": d_res, "wall": w_res},
+            )
 
         return info
 
@@ -1902,6 +2279,109 @@ class MissionManager:
             mission_id=mission_id,
             zone_id=target.get("zone_id"),
             payload={"target_id": tid, "kind": tkind, "action_taken": action_taken},
+        )
+
+    def _handle_deep_snow_wall(
+        self,
+        *,
+        mission_id: int,
+        site_id: str,
+        zone_id: str,
+        hazard: dict[str, Any],
+        media_subdir: Path,
+        planner: CoveragePlanner,
+    ) -> None:
+        """Tier 3 deep snow wall (>0.65-0.85 m): NEVER ram — mark inaccessible cells skipped_obstacle,
+        capture photo evidence, log critical Russian incident, and let A* detour clear reachable snow around it.
+        """
+        hid = str(hazard["id"])
+        hx = float(hazard["x"])
+        hy = float(hazard["y"])
+        hrad = float(hazard.get("radius_m", 1.35))
+        hdepth = float(hazard.get("depth_m", 0.95))
+
+        # Mark cells inside wall footprint as skipped_obstacle so A* clears reachable snow AROUND it
+        skipped_ids: list[int] = []
+        skip_r = hrad + 0.35
+        for cell in planner.cells:
+            if cell.status != "pending":
+                continue
+            if math.hypot(float(cell.x) - hx, float(cell.y) - hy) <= skip_r:
+                planner.mark_cell(cell.cell_index, "skipped_obstacle")
+                try:
+                    self.db.update_coverage_cell(mission_id, cell.cell_index, "skipped_obstacle", passes=0)
+                except DatabaseWriteError:
+                    pass
+                skipped_ids.append(cell.cell_index)
+
+        # Capture front camera photo evidence
+        cap_fn = self.adapter.capture_frame
+        synth_target = {
+            "id": hid,
+            "zone_id": zone_id,
+            "kind": "large_obstacle",
+            "label": f"Снежный завал ({hdepth:.2f} м)",
+            "x": hx,
+            "y": hy,
+            "radius_m": hrad,
+        }
+        if self.adapter.mode_name == "mock":
+            frame = cap_fn(camera_role="front", zone_id=zone_id, lighting=self._get_lighting(), override_targets=[synth_target], cleaned=False)  # type: ignore[call-arg]
+        else:
+            frame = cap_fn(camera_role="front", zone_id=zone_id, lighting=self._get_lighting())
+
+        before_name = f"before_wall_{hid}.jpg"
+        ann_name = f"annotated_wall_{hid}.jpg"
+        before_path = media_subdir / before_name
+        ann_path = media_subdir / ann_name
+        cv2.imwrite(str(before_path), cv2.cvtColor(frame.image_rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+        cv_res = analyze_floor_frame(
+            frame.image_rgb,
+            site_id=site_id,
+            camera_role="front",
+            lighting=self._get_lighting(),
+            save_annotated_path=str(ann_path),
+        )
+        self._run_live_cv_update(frame.image_rgb, site_id=site_id)
+
+        if callable(getattr(self.adapter, "mark_deep_snow_hazard", None)):
+            self.adapter.mark_deep_snow_hazard(hid, handled=True)  # type: ignore[attr-defined]
+
+        self._emit_incident({
+            "mission_id": mission_id,
+            "site_id": site_id,
+            "zone_id": zone_id,
+            "target_id": hid,
+            "kind": "deep_snow_wall",
+            "action_taken": "bypassed",
+            "x": hx,
+            "y": hy,
+            "confidence": 0.96,
+            "before_score": float(cv_res.get("cleanliness_score", 45.0)),
+            "after_score": float(cv_res.get("cleanliness_score", 45.0)),
+            "before_image_url": f"/api/v1/media/mission_{mission_id}/{before_name}",
+            "after_image_url": None,
+            "annotated_image_url": f"/api/v1/media/mission_{mission_id}/{ann_name}",
+            "operator_note": DEEP_SNOW_WALL_CRITICAL_MSG_RU,
+        })
+        self._emit_event(
+            category="safety",
+            severity="critical",
+            code="DEEP_SNOW_WALL_CRITICAL",
+            message=(
+                f"{DEEP_SNOW_WALL_CRITICAL_MSG_RU} "
+                f"(высота {hdepth:.2f} м, выполнен A* объезд, пропущено клеток завала: {len(skipped_ids)})"
+            ),
+            mission_id=mission_id,
+            zone_id=zone_id,
+            payload={
+                "hazard_id": hid,
+                "depth_m": hdepth,
+                "radius_m": hrad,
+                "x": hx,
+                "y": hy,
+                "skipped_cells": len(skipped_ids),
+            },
         )
 
     def _verify_and_record_cleaned_target(

@@ -34,7 +34,8 @@ from adapters.resource_sim import ResourceSimulator
 from mission._fallbacks import (
     DebrisSceneSimulator,
     ObstacleAvoider,
-    SafetySupervisor,
+    SocialSafetySupervisor,
+    classify_deep_snow,
     load_robot_config,
     load_site_config,
 )
@@ -187,7 +188,14 @@ class MockCleanerAdapter(CleanerHAL):
         self._attachment_coupled = True
         self._scanning_active = False
         self._cleaning_mode = CleaningMode.IDLE.value
+        self._nominal_chute_angle_deg = 45.0
         self._chute_angle_deg = 45.0
+        self._chute_safety_override = False
+        self._auger_load_pct = 0.0
+        self._deep_snow_mode = "normal"
+        self._nav_engine = "python_a_star"
+        self._nav2_bridge: Any = None
+        self._nav2_wsl_connected = False
 
         self._vx = 0.0
         self._vy = 0.0
@@ -214,10 +222,15 @@ class MockCleanerAdapter(CleanerHAL):
         )
         self._scene_sim = DebrisSceneSimulator(site_id=site_id, seed=self.seed)
         self._avoider = ObstacleAvoider(self._site_cfg)
-        self._safety = SafetySupervisor(
+        self._safety = SocialSafetySupervisor(
             stop_distance_m=1.2,
             wait_limit_s=self.obstacle_wait_limit_s,
             occlusion_threshold_pct=45.0,
+            pedestrian_stop_distance_m=1.4,
+            pedestrian_slow_distance_m=4.0,
+            social_slow_speed_mps=0.45,
+            crowd_defer_count=3,
+            crowd_defer_wait_s=6.0,
         )
 
         self._targets: list[dict[str, Any]] = []
@@ -228,11 +241,20 @@ class MockCleanerAdapter(CleanerHAL):
         self._on_swept_progress: Callable[[str], None] | None = None
         self._lidar_dirty: bool = True
 
-        # Pedestrian & obstacle fault state
+        # Pedestrian, multi-pedestrian crowd (1..5), deep snow hazards & obstacle fault state
         self._pedestrian_active: bool = False
         self._pedestrian_xy: tuple[float, float] | None = None
         self._pedestrian_until_sim_s: float = 0.0
         self._pedestrian_persistent: bool = False
+        self._crowd_pedestrians: list[dict[str, Any]] = []
+        self._crowd_zone_id: str | None = None
+        self._crowd_block_elapsed_s: float = 0.0
+        self._crowd_sim_t: float = 0.0
+        self._chute_deflection_events: int = 0
+        self._social_slowdown_events: int = 0
+        self._pedestrian_stop_events: int = 0
+        self._deep_snow_hazards: list[dict[str, Any]] = []
+        self._deep_snow_seq: int = 0
         self._obstacle_detected: bool = False
         self._obstacle_distance_m: float | None = None
         self._obstacle_xy: tuple[float, float] | None = None
@@ -407,8 +429,17 @@ class MockCleanerAdapter(CleanerHAL):
                 continue
             if t.get("kind") == "large_obstacle":
                 circles.append((float(t["x"]), float(t["y"]), max(0.35, float(t.get("radius_m", 0.4))), "obstacle"))
-        if self._pedestrian_active and self._pedestrian_xy is not None:
+        if self._crowd_pedestrians:
+            for p in self._crowd_pedestrians:
+                if p.get("active", True):
+                    circles.append((float(p["x"]), float(p["y"]), 0.42, "pedestrian"))
+        elif self._pedestrian_active and self._pedestrian_xy is not None:
             circles.append((self._pedestrian_xy[0], self._pedestrian_xy[1], 0.42, "pedestrian"))
+        for h in self._deep_snow_hazards:
+            if h.get("cleared"):
+                continue
+            if h.get("kind") == "wall" or float(h.get("depth_m", 0.0)) > 0.65:
+                circles.append((float(h["x"]), float(h["y"]), max(0.55, float(h.get("radius_m", 1.35))), "deep_snow_wall"))
 
         points: list[list[float]] = []
         min_front_dist: float | None = None
@@ -562,9 +593,415 @@ class MockCleanerAdapter(CleanerHAL):
                 continue
             if t.get("kind") in ("large_obstacle", "wet_hazard"):
                 dyn.append({"x": float(t["x"]), "y": float(t["y"]), "radius_m": float(t.get("radius_m", 0.45))})
-        if self._pedestrian_active and self._pedestrian_xy is not None:
+        if self._crowd_pedestrians:
+            for p in self._crowd_pedestrians:
+                if p.get("active", True):
+                    dyn.append({"x": float(p["x"]), "y": float(p["y"]), "radius_m": 0.55})
+        elif self._pedestrian_active and self._pedestrian_xy is not None:
             dyn.append({"x": self._pedestrian_xy[0], "y": self._pedestrian_xy[1], "radius_m": 0.55})
+        for h in self._deep_snow_hazards:
+            if h.get("cleared"):
+                continue
+            if h.get("kind") == "wall" or float(h.get("depth_m", 0.0)) > 0.65:
+                dyn.append({
+                    "x": float(h["x"]),
+                    "y": float(h["y"]),
+                    "radius_m": max(0.75, float(h.get("radius_m", 1.35)) + 0.25),
+                })
         return dyn
+
+    def _zone_rect_unlocked(self, zone_id: str | None) -> tuple[float, float, float, float] | None:
+        if not zone_id:
+            return None
+        for z in self._site_cfg.get("zones", []):
+            if str(z.get("id")) == str(zone_id):
+                r = z.get("rect_m")
+                if isinstance(r, (list, tuple)) and len(r) == 4:
+                    return (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+        return None
+
+    def _pedestrians_snapshot_unlocked(self) -> list[dict[str, Any]]:
+        rx, ry = self._pose.x, self._pose.y
+        out: list[dict[str, Any]] = []
+        if self._crowd_pedestrians:
+            for p in self._crowd_pedestrians:
+                px, py = float(p["x"]), float(p["y"])
+                active = bool(p.get("active", True))
+                out.append({
+                    "id": str(p["id"]),
+                    "x": round(px, 3),
+                    "y": round(py, 3),
+                    "yaw_deg": round(float(p.get("yaw_deg", 0.0)), 2),
+                    "distance_m": round(math.hypot(px - rx, py - ry), 3) if active else None,
+                    "active": active,
+                })
+            return out
+        if self._pedestrian_active and self._pedestrian_xy is not None:
+            px, py = self._pedestrian_xy
+            out.append({
+                "id": "Pedestrian01",
+                "x": round(px, 3),
+                "y": round(py, 3),
+                "yaw_deg": 0.0,
+                "distance_m": round(math.hypot(px - rx, py - ry), 3),
+                "active": True,
+            })
+        return out
+
+    def _deep_snow_hazards_snapshot_unlocked(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for h in self._deep_snow_hazards:
+            if h.get("cleared"):
+                continue
+            out.append({
+                "id": str(h["id"]),
+                "x": round(float(h["x"]), 3),
+                "y": round(float(h["y"]), 3),
+                "radius_m": round(float(h["radius_m"]), 3),
+                "depth_m": round(float(h["depth_m"]), 3),
+                "kind": str(h["kind"]),
+            })
+        return out
+
+    def _step_crowd_unlocked(self, dt_s: float) -> None:
+        if not self._crowd_pedestrians:
+            return
+        self._crowd_sim_t += max(0.0, float(dt_s))
+        for p in self._crowd_pedestrians:
+            if not p.get("active", True):
+                continue
+            wps = p.get("waypoints")
+            if not wps or len(wps) < 2:
+                continue
+            speed = max(0.25, float(p.get("speed_mps", 0.9)))
+            seg_lengths = [
+                max(0.1, math.hypot(wps[(i + 1) % len(wps)][0] - wps[i][0], wps[(i + 1) % len(wps)][1] - wps[i][1]))
+                for i in range(len(wps))
+            ]
+            total_len = sum(seg_lengths)
+            if total_len <= 1e-6:
+                continue
+            s = (self._crowd_sim_t * speed + float(p.get("phase_m", 0.0))) % total_len
+            acc = 0.0
+            for i, sl in enumerate(seg_lengths):
+                if s <= acc + sl + 1e-6:
+                    u = max(0.0, min(1.0, (s - acc) / sl))
+                    a = wps[i]
+                    b = wps[(i + 1) % len(wps)]
+                    p["x"] = round(a[0] + (b[0] - a[0]) * u, 3)
+                    p["y"] = round(a[1] + (b[1] - a[1]) * u, 3)
+                    p["yaw_deg"] = round(math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])), 2)
+                    break
+                acc += sl
+
+    def _evaluate_local_deep_snow_unlocked(self) -> tuple[str, float, dict[str, Any] | None]:
+        """Return (deep_snow_mode, local_depth_m, nearest_hazard) at/ahead of robot pose."""
+        best_wall: dict[str, Any] | None = None
+        best_drift: dict[str, Any] | None = None
+        rx, ry = self._pose.x, self._pose.y
+        for h in self._deep_snow_hazards:
+            if h.get("cleared"):
+                continue
+            d = math.hypot(float(h["x"]) - rx, float(h["y"]) - ry)
+            rad = float(h.get("radius_m", 1.25))
+            depth = float(h.get("depth_m", 0.50))
+            if h.get("kind") == "wall" or depth > 0.65:
+                if d <= rad + 2.4:
+                    best_wall = h
+            elif d <= rad + 1.1:
+                if best_drift is None or depth > float(best_drift.get("depth_m", 0.0)):
+                    best_drift = h
+        if best_wall is not None:
+            return ("deep_snow_wall", float(best_wall["depth_m"]), best_wall)
+        if best_drift is not None:
+            tier = classify_deep_snow(float(best_drift["depth_m"]), self._auger_load_pct)
+            return (str(tier["mode"]), float(best_drift["depth_m"]), best_drift)
+        return ("normal", 0.11, None)
+
+    def _update_auger_load_unlocked(self, *, auger_active: bool, in_wet_snow: bool, local_depth_m: float) -> None:
+        if not auger_active or self._estop_active or self._attachment_type != AttachmentType.SNOW_PLOW_AUGER.value:
+            self._auger_load_pct = 0.0
+            return
+        speed_factor = min(1.3, max(0.3, abs(self._vx) / 1.0))
+        base = 24.0 + local_depth_m * 110.0 * speed_factor
+        if self._cleaning_mode == CleaningMode.TURBO.value:
+            base += 10.0
+        if in_wet_snow:
+            base += 14.0
+        self._auger_load_pct = round(max(0.0, min(100.0, base)), 2)
+
+    # ------------------------------------------------------------------
+    # Stage 5 Shared Cross-Worker Contract Helpers
+    # ------------------------------------------------------------------
+    def set_nav_engine(self, nav_engine: str, nav2_bridge: Any = None) -> dict[str, Any]:
+        eng = str(nav_engine).strip()
+        if eng not in ("python_a_star", "ros2_nav2"):
+            raise ValueError(f"Unsupported nav_engine {eng!r}; expected 'python_a_star' or 'ros2_nav2'")
+        with self._lock:
+            self._nav_engine = eng
+            if nav2_bridge is not None:
+                self._nav2_bridge = nav2_bridge
+            connected = False
+            if self._nav2_bridge is not None:
+                is_conn = getattr(self._nav2_bridge, "is_connected", None)
+                if callable(is_conn):
+                    try:
+                        connected = bool(is_conn())
+                    except Exception:
+                        connected = False
+            self._nav2_wsl_connected = bool(connected)
+            return {
+                "ok": True,
+                "nav_engine": self._nav_engine,
+                "nav2_wsl_connected": self._nav2_wsl_connected,
+                "fallback_active": bool(self._nav_engine == "ros2_nav2" and not self._nav2_wsl_connected),
+            }
+
+    def spawn_crowd(
+        self,
+        count: int = 4,
+        zone_id: str | None = "E1",
+        speed_mps: float = 0.9,
+        hold_s: float = 2.0,
+        loop: bool = True,
+    ) -> dict[str, Any]:
+        n = max(1, min(5, int(count)))
+        with self._lock:
+            self._crowd_zone_id = zone_id
+            self._crowd_block_elapsed_s = 0.0
+            self._crowd_sim_t = 0.0
+            zone_rect = self._zone_rect_unlocked(zone_id) or (-18.0, -8.0, -7.5, 3.0)
+            x0, y0, x1, y1 = zone_rect
+            curated_e1 = (
+                [[-13.4, -6.4], [-10.2, -6.4], [-10.2, -5.0], [-13.4, -5.0]],
+                [[-11.4, -4.4], [-15.2, -4.4], [-15.2, -2.4], [-11.4, -2.4]],
+                [[-13.0, -2.1], [-9.2, -2.1], [-9.2, -0.4], [-13.0, -0.4]],
+                [[-15.4, -0.8], [-10.4, -0.8], [-10.4, 1.1], [-15.4, 1.1]],
+                [[-9.6, 1.6], [-14.8, 1.6], [-14.8, -0.1], [-9.6, -0.1]],
+            )
+            peds: list[dict[str, Any]] = []
+            for idx in range(n):
+                if self._site_id == "street_plaza" and (zone_id is None or str(zone_id) == "E1"):
+                    wps = [list(pt) for pt in curated_e1[idx]]
+                else:
+                    frac = (idx + 0.5) / float(n + 0.5)
+                    ya = y0 + 1.0 + (max(1.0, (y1 - y0) - 2.0)) * frac
+                    yb = min(y1 - 0.8, ya + 1.2)
+                    xa = x0 + 1.2 if idx % 2 == 0 else x1 - 1.2
+                    xb = x1 - 1.2 if idx % 2 == 0 else x0 + 1.2
+                    wps = [[round(xa, 3), round(ya, 3)], [round(xb, 3), round(ya, 3)], [round(xb, 3), round(yb, 3)], [round(xa, 3), round(yb, 3)]]
+                peds.append({
+                    "id": f"Pedestrian0{idx + 1}",
+                    "x": round(float(wps[0][0]), 3),
+                    "y": round(float(wps[0][1]), 3),
+                    "yaw_deg": 0.0,
+                    "active": True,
+                    "waypoints": wps,
+                    "speed_mps": round(max(0.3, float(speed_mps)) * (0.92 + 0.04 * idx), 3),
+                    "hold_s": float(hold_s),
+                    "loop": bool(loop),
+                    "phase_m": round(idx * 1.1, 2),
+                })
+            self._crowd_pedestrians = peds
+            self._pedestrian_active = True
+            self._pedestrian_xy = (peds[0]["x"], peds[0]["y"])
+            self._update_lidar_unlocked()
+            snap = self._pedestrians_snapshot_unlocked()
+            return {"ok": True, "crowd_count": len(snap), "pedestrians": snap}
+
+    def clear_crowd(self) -> dict[str, Any]:
+        with self._lock:
+            self._crowd_pedestrians = []
+            self._crowd_zone_id = None
+            self._crowd_block_elapsed_s = 0.0
+            self._pedestrian_active = False
+            self._pedestrian_xy = None
+            self._chute_safety_override = False
+            self._chute_angle_deg = self._nominal_chute_angle_deg
+            self._obstacle_wait_elapsed_s = 0.0
+            self._update_lidar_unlocked()
+            return {"ok": True, "crowd_count": 0, "pedestrians": []}
+
+    def spawn_deep_snow(
+        self,
+        kind: str = "drift",
+        x: float | None = None,
+        y: float | None = None,
+        depth_m: float | None = None,
+        radius_m: float | None = None,
+        hazard_id: str | None = None,
+    ) -> dict[str, Any]:
+        k = str(kind).strip().lower()
+        if k not in ("drift", "wall"):
+            raise ValueError(f"Unsupported deep snow kind {k!r}; expected 'drift' or 'wall'")
+        with self._lock:
+            default_depth = 0.95 if k == "wall" else 0.50
+            default_rad = 1.45 if k == "wall" else 1.25
+            default_x, default_y = (-10.0, -1.5) if k == "wall" else (-12.5, -4.5)
+            eff_depth = max(0.18, min(1.80, float(depth_m if depth_m is not None else default_depth)))
+            eff_rad = max(0.55, min(3.50, float(radius_m if radius_m is not None else default_rad)))
+            eff_x = float(x if x is not None else default_x)
+            eff_y = float(y if y is not None else default_y)
+            self._deep_snow_seq += 1
+            hid = str(hazard_id or f"deep_snow_{k}_{self._deep_snow_seq}").strip()
+            self._deep_snow_hazards = [h for h in self._deep_snow_hazards if h["id"] != hid]
+            rec = {
+                "id": hid,
+                "kind": k,
+                "x": round(eff_x, 3),
+                "y": round(eff_y, 3),
+                "depth_m": round(eff_depth, 3),
+                "radius_m": round(eff_rad, 3),
+                "handled": False,
+                "cleared": False,
+            }
+            self._deep_snow_hazards.append(rec)
+            self._update_lidar_unlocked()
+            return {
+                "ok": True,
+                "hazard_id": hid,
+                "kind": k,
+                "x": rec["x"],
+                "y": rec["y"],
+                "depth_m": rec["depth_m"],
+                "radius_m": rec["radius_m"],
+                "hazards": self._deep_snow_hazards_snapshot_unlocked(),
+            }
+
+    def clear_deep_snow(self, hazard_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if hazard_id is None or str(hazard_id).strip() == "":
+                self._deep_snow_hazards = []
+            else:
+                self._deep_snow_hazards = [h for h in self._deep_snow_hazards if h["id"] != str(hazard_id).strip()]
+            if not self._deep_snow_hazards:
+                self._deep_snow_mode = "normal"
+            self._update_lidar_unlocked()
+            hazards = self._deep_snow_hazards_snapshot_unlocked()
+            return {"ok": True, "remaining": len(hazards), "hazards": hazards}
+
+    def get_deep_snow_hazards(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(h) for h in self._deep_snow_hazards]
+
+    def mark_deep_snow_hazard(
+        self,
+        hazard_id: str,
+        *,
+        handled: bool | None = None,
+        cleared: bool | None = None,
+        depth_m: float | None = None,
+    ) -> None:
+        with self._lock:
+            for h in self._deep_snow_hazards:
+                if h["id"] == hazard_id:
+                    if handled is not None:
+                        h["handled"] = bool(handled)
+                    if cleared is not None:
+                        h["cleared"] = bool(cleared)
+                    if depth_m is not None:
+                        h["depth_m"] = round(max(0.0, float(depth_m)), 3)
+                    break
+
+    def get_social_metrics(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "chute_deflections": self._chute_deflection_events,
+                "social_slowdowns": self._social_slowdown_events,
+                "pedestrian_stops": self._pedestrian_stop_events,
+            }
+
+    def execute_bite_and_retract(
+        self,
+        hazard_id: str,
+        *,
+        cancel_check: Any = None,
+    ) -> dict[str, Any]:
+        """Tier 2 deep snow (0.30..0.65 m) Bite & Retract: 0.25 m/s turbo, +0.45 m / -0.35 m, >85% unload relief."""
+        with self._lock:
+            haz = next((h for h in self._deep_snow_hazards if h["id"] == hazard_id and not h.get("cleared")), None)
+            if haz is None:
+                return {"ok": False, "hazard_id": hazard_id, "bites": 0, "unload_reliefs": 0, "peak_auger_load_pct": 0.0, "cleared": False}
+            hx, hy = float(haz["x"]), float(haz["y"])
+            rem_depth = float(haz["depth_m"])
+            if rem_depth > 0.65 or haz.get("kind") == "wall":
+                self._deep_snow_mode = "deep_snow_wall"
+                return {"ok": False, "hazard_id": hazard_id, "bites": 0, "unload_reliefs": 0, "peak_auger_load_pct": 0.0, "cleared": False, "wall_refused": True}
+
+        bites = 0
+        unload_reliefs = 0
+        peak_load = 0.0
+        max_bites = 4
+
+        while rem_depth > 0.22 and bites < max_bites:
+            if callable(cancel_check) and cancel_check() in ("cancelled", "paused"):
+                break
+            bites += 1
+            with self._lock:
+                self._deep_snow_mode = "deep_snow_bite"
+                self._cleaning_mode = CleaningMode.TURBO.value
+                # Aim toward drift center
+                dx, dy = hx - self._pose.x, hy - self._pose.y
+                if math.hypot(dx, dy) > 0.05:
+                    self._pose.yaw_deg = _wrap_angle_deg(math.degrees(math.atan2(dy, dx)))
+                rad = math.radians(self._pose.yaw_deg)
+                # 1. Bite advance 0.45 m at 0.25 m/s in turbo mode
+                prev_x, prev_y = self._pose.x, self._pose.y
+                self._vx = 0.25
+                self._wz = 0.0
+                adv = 0.45
+                self._pose.x += math.cos(rad) * adv
+                self._pose.y += math.sin(rad) * adv
+                self._record_swept_segment_unlocked(prev_x, prev_y, self._pose.x, self._pose.y)
+                # Auger load surges into >85% on deep drift (>0.40 m) -> triggers unload/reverse relief
+                bite_load = min(98.0, 56.0 + rem_depth * 74.0)
+                self._auger_load_pct = round(bite_load, 2)
+                peak_load = max(peak_load, self._auger_load_pct)
+                self._res.step(
+                    adv / 0.25,
+                    vx=0.25,
+                    wz=0.0,
+                    cleaning_mode=CleaningMode.TURBO.value,
+                    attachment_active=True,
+                    in_wet_snow=False,
+                    environment=str(self._site_cfg.get("environment", "outdoor_winter")),
+                )
+
+                # 2. Check overload (>85%) & Retract reverse 0.35 m to collapse overhang and unload auger
+                tier = classify_deep_snow(rem_depth, self._auger_load_pct)
+                if tier["auger_unload_required"]:
+                    unload_reliefs += 1
+                self._vx = -0.25
+                rev = 0.35
+                self._pose.x -= math.cos(rad) * rev
+                self._pose.y -= math.sin(rad) * rev
+                self._auger_load_pct = round(max(18.0, self._auger_load_pct - 48.0), 2)
+                rem_depth = max(0.10, round(rem_depth - 0.14, 3))
+                haz["depth_m"] = rem_depth
+                self._update_lidar_unlocked()
+            if self.step_sleep_s > 0.0:
+                time.sleep(self.step_sleep_s)
+
+        with self._lock:
+            self._vx = 0.0
+            self._wz = 0.0
+            self._auger_load_pct = 0.0
+            cleared = rem_depth <= 0.22
+            if cleared:
+                haz["cleared"] = True
+                haz["handled"] = True
+                self._res.record_target_cleared("dry_snow", radius_m=float(haz["radius_m"]), depth_cm=50.0)
+            self._deep_snow_mode = "normal"
+            self._update_lidar_unlocked()
+            return {
+                "ok": True,
+                "hazard_id": hazard_id,
+                "bites": bites,
+                "unload_reliefs": unload_reliefs,
+                "peak_auger_load_pct": round(peak_load, 2),
+                "remaining_depth_m": rem_depth,
+                "cleared": cleared,
+            }
 
     # ------------------------------------------------------------------
     # CleanerHAL interface implementation
@@ -606,6 +1043,13 @@ class MockCleanerAdapter(CleanerHAL):
             self._coverage_pct = 0.0
             self._pedestrian_active = False
             self._pedestrian_xy = None
+            self._crowd_pedestrians = []
+            self._crowd_zone_id = None
+            self._crowd_block_elapsed_s = 0.0
+            self._chute_safety_override = False
+            self._auger_load_pct = 0.0
+            self._deep_snow_mode = "normal"
+            self._deep_snow_hazards = []
             self._obstacle_wait_elapsed_s = 0.0
             self._rerouting = False
 
@@ -682,6 +1126,24 @@ class MockCleanerAdapter(CleanerHAL):
             mods, auger_active, plow_down, brushes_active = self._compute_modules_unlocked()
             res = self._res.snapshot()
             led = self._compute_led_color_unlocked(mods)
+            peds_snap = self._pedestrians_snapshot_unlocked()
+            haz_snap = self._deep_snow_hazards_snapshot_unlocked()
+            if not auger_active:
+                auger_load = 0.0
+            else:
+                if self._auger_load_pct <= 0.0:
+                    _, loc_d, _ = self._evaluate_local_deep_snow_unlocked()
+                    self._update_auger_load_unlocked(
+                        auger_active=True,
+                        in_wet_snow=self._near_target_kind_unlocked("wet_snow", radius_extra=0.65),
+                        local_depth_m=loc_d,
+                    )
+                auger_load = self._auger_load_pct
+            if self._nav2_bridge is not None and callable(getattr(self._nav2_bridge, "is_connected", None)):
+                try:
+                    self._nav2_wsl_connected = bool(self._nav2_bridge.is_connected())
+                except Exception:
+                    self._nav2_wsl_connected = False
             return CleanerTelemetry(
                 pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 resources=res,
@@ -717,6 +1179,14 @@ class MockCleanerAdapter(CleanerHAL):
                 cleaned_area_m2=self._cleaned_area_m2,
                 coverage_pct=self._coverage_pct,
                 mode=self.mode_name,
+                auger_load_pct=round(float(auger_load), 2),
+                deep_snow_mode=self._deep_snow_mode,
+                crowd_count=len([p for p in peds_snap if p.get("active", True)]),
+                chute_safety_override=bool(self._chute_safety_override),
+                nav_engine=self._nav_engine,
+                nav2_wsl_connected=bool(self._nav2_wsl_connected),
+                pedestrians=peds_snap,
+                deep_snow_hazards=haz_snap,
             )
 
     def set_cleaning_mode(self, mode: CleaningMode | str, chute_angle_deg: float | None = None) -> bool:
@@ -726,7 +1196,10 @@ class MockCleanerAdapter(CleanerHAL):
         with self._lock:
             self._cleaning_mode = mode_s
             if chute_angle_deg is not None:
-                self._chute_angle_deg = max(-75.0, min(75.0, float(chute_angle_deg)))
+                clamped_c = max(-75.0, min(75.0, float(chute_angle_deg)))
+                self._nominal_chute_angle_deg = clamped_c
+                if not self._chute_safety_override:
+                    self._chute_angle_deg = clamped_c
             return True
 
     def activate_sensor_heater(self, enabled: bool = True) -> bool:
@@ -873,41 +1346,87 @@ class MockCleanerAdapter(CleanerHAL):
                         error_message=f"Требуется возврат на станцию: {dock_reason}",
                     )
 
-                # Heading toward current waypoint
+                # Step animated crowd (if active) and update heading toward current waypoint
+                if self._crowd_pedestrians:
+                    self._step_crowd_unlocked(dt_sim)
                 tx, ty = waypoints[wp_idx]
                 dx = tx - self._pose.x
                 dy = ty - self._pose.y
                 dist = math.hypot(dx, dy)
                 if dist > 1e-4:
                     self._pose.yaw_deg = _wrap_angle_deg(math.degrees(math.atan2(dy, dx)))
-                if self._pedestrian_active or not self.fast_sim:
+                if self._pedestrian_active or self._crowd_pedestrians or not self.fast_sim:
                     self._update_lidar_unlocked()
                 else:
                     self._lidar_dirty = True
 
-                # Safety supervisor evaluation (pedestrian / dynamic obstacle)
-                ped_dist: float | None = None
-                if self._pedestrian_active and self._pedestrian_xy is not None:
-                    ped_dist = math.hypot(self._pedestrian_xy[0] - self._pose.x, self._pedestrian_xy[1] - self._pose.y)
-                    if ped_dist < 1.35:
-                        self._obstacle_detected = True
-                        self._obstacle_distance_m = round(ped_dist, 3)
-                        self._obstacle_xy = self._pedestrian_xy
+                # Social safety supervisor evaluation (crowd 1..5, chute auto-deflection, <1.4m stop, >6s zone_deferred)
+                peds_now = self._pedestrians_snapshot_unlocked()
+                zone_rect = self._zone_rect_unlocked(zone_id)
+                nearest_ped_d: float | None = None
+                nearest_ped_xy: tuple[float, float] | None = None
+                for p_item in peds_now:
+                    if not p_item.get("active", True):
+                        continue
+                    pd = p_item.get("distance_m")
+                    if pd is not None and (nearest_ped_d is None or float(pd) < nearest_ped_d):
+                        nearest_ped_d = float(pd)
+                        nearest_ped_xy = (float(p_item["x"]), float(p_item["y"]))
+                if nearest_ped_d is not None and nearest_ped_d < self._safety.pedestrian_stop_distance_m:
+                    self._obstacle_detected = True
+                    self._obstacle_distance_m = round(nearest_ped_d, 3)
+                    self._obstacle_xy = nearest_ped_xy
 
-                eff_dist = ped_dist if (ped_dist is not None and ped_dist < self._safety.stop_distance_m) else None
-                sup = self._safety.evaluate(
+                eff_dist = nearest_ped_d if (nearest_ped_d is not None and nearest_ped_d < self._safety.stop_distance_m) else None
+                prev_chute_override = self._chute_safety_override
+                sup = self._safety.evaluate_social(
+                    robot_pose=(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                    pedestrians=peds_now,
+                    nominal_chute_angle_deg=self._nominal_chute_angle_deg,
+                    zone_rect=zone_rect,
+                    crowd_block_elapsed_s=self._crowd_block_elapsed_s,
                     obstacle_distance_m=eff_dist,
                     wait_elapsed_s=self._obstacle_wait_elapsed_s,
                     sensor_occlusion_pct=res_snap.sensor_occlusion_pct,
                     estop_active=self._estop_active,
                 )
+                self._chute_safety_override = bool(sup["chute_safety_override"])
+                self._chute_angle_deg = float(sup["safe_chute_angle_deg"])
+                if self._chute_safety_override and not prev_chute_override:
+                    self._chute_deflection_events += 1
 
-                if sup["action"] == "stop_wait":
-                    # HARD INTERLOCK: base stops -> attachment immediately disengages
+                if sup["action"] == "zone_deferred":
                     self._vx = 0.0
                     self._wz = 0.0
+                    self._auger_load_pct = 0.0
+                    self._crowd_block_elapsed_s = 0.0
+                    self._active_path = []
+                    return NavigationResult(
+                        status="zone_deferred",
+                        final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                        duration_s=round(time.monotonic() - t0, 3),
+                        rerouted=rerouted,
+                        cleared_target_ids=cleared_ids,
+                        error_code="CROWD_ZONE_DEFERRED",
+                        error_message=str(sup["reason"]),
+                    )
+
+                if sup["action"] == "stop_wait":
+                    # HARD INTERLOCK: base stops -> attachment & auger immediately disengage
+                    if abs(self._vx) > 0.03 or self._obstacle_wait_elapsed_s <= 0.01:
+                        self._pedestrian_stop_events += 1
+                    self._vx = 0.0
+                    self._wz = 0.0
+                    self._auger_load_pct = 0.0
                     self._obstacle_wait_elapsed_s += 1.0
-                    if (not self._pedestrian_persistent) and self._pedestrian_until_sim_s > 0 and self._obstacle_wait_elapsed_s >= self._pedestrian_until_sim_s:
+                    if int(sup.get("crowd_in_zone", 0)) >= self._safety.crowd_defer_count:
+                        self._crowd_block_elapsed_s += 1.5
+                    if (
+                        (not self._crowd_pedestrians)
+                        and (not self._pedestrian_persistent)
+                        and self._pedestrian_until_sim_s > 0
+                        and self._obstacle_wait_elapsed_s >= self._pedestrian_until_sim_s
+                    ):
                         self._pedestrian_active = False
                         self._pedestrian_xy = None
                         self._obstacle_wait_elapsed_s = 0.0
@@ -917,6 +1436,7 @@ class MockCleanerAdapter(CleanerHAL):
                     self._rerouting = True
                     rerouted = True
                     self._obstacle_wait_elapsed_s = 0.0
+                    self._auger_load_pct = 0.0
                     waypoints = _simplify_waypoints(
                         self._avoider.plan_path(
                             (self._pose.x, self._pose.y),
@@ -927,32 +1447,72 @@ class MockCleanerAdapter(CleanerHAL):
                     if not waypoints:
                         waypoints = [(self._pose.x, self._pose.y), goal_xy]
                     self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
-                    # Clear temporary pedestrian after reroute begins if it was blocking the exact goal
-                    if self._pedestrian_xy is not None and math.hypot(self._pedestrian_xy[0] - goal_xy[0], self._pedestrian_xy[1] - goal_xy[1]) < 1.2:
-                        self._pedestrian_active = False
-                        self._pedestrian_xy = None
-                    else:
-                        # Move robot sideways around pedestrian along bypass leg
-                        perp_rad = math.radians(self._pose.yaw_deg + 90.0)
-                        self._pose.x += math.cos(perp_rad) * 1.15
-                        self._pose.y += math.sin(perp_rad) * 1.15
-                        self._pedestrian_active = False
-                        self._pedestrian_xy = None
+                    # Clear temporary single pedestrian after reroute begins if it was blocking the path
+                    if not self._crowd_pedestrians:
+                        if self._pedestrian_xy is not None and math.hypot(self._pedestrian_xy[0] - goal_xy[0], self._pedestrian_xy[1] - goal_xy[1]) < 1.2:
+                            self._pedestrian_active = False
+                            self._pedestrian_xy = None
+                        else:
+                            perp_rad = math.radians(self._pose.yaw_deg + 90.0)
+                            self._pose.x += math.cos(perp_rad) * 1.15
+                            self._pose.y += math.sin(perp_rad) * 1.15
+                            self._pedestrian_active = False
+                            self._pedestrian_xy = None
                     wp_idx = 1 if len(waypoints) > 1 else 0
                     sleep_now = self.step_sleep_s
                 else:
                     self._obstacle_wait_elapsed_s = 0.0
                     self._rerouting = False
-                    prev_x, prev_y = self._pose.x, self._pose.y
-                    if self.fast_sim and not self._pedestrian_active:
-                        max_step_m = max(2.2, cruise_v * 1.8)
-                        step_dist = min(dist, max_step_m)
-                        dt_res = max(0.05, step_dist / max(0.35, cruise_v * 2.8))
+                    eff_cruise_v = cruise_v
+                    if sup["action"] == "slow_deflect" and sup.get("max_speed_mps") is not None:
+                        eff_cruise_v = min(eff_cruise_v, float(sup["max_speed_mps"]))
+                        self._social_slowdown_events += 1
+                        if int(sup.get("crowd_in_zone", 0)) >= self._safety.crowd_defer_count:
+                            self._crowd_block_elapsed_s += 0.45
+                    elif int(sup.get("crowd_in_zone", 0)) >= self._safety.crowd_defer_count:
+                        # Crowd present in zone, keep accumulated timer from decaying rapidly
+                        self._crowd_block_elapsed_s = max(0.0, self._crowd_block_elapsed_s)
                     else:
-                        step_dist = min(dist, cruise_v * dt_sim * 2.8)
+                        self._crowd_block_elapsed_s = max(0.0, self._crowd_block_elapsed_s - 0.5)
+
+                    # Deep snow 3-tier speed & mode check
+                    ds_mode, local_depth_m, _ds_haz = self._evaluate_local_deep_snow_unlocked()
+                    self._deep_snow_mode = ds_mode
+                    if ds_mode == "deep_snow_bite":
+                        eff_cruise_v = min(eff_cruise_v, 0.25)
+
+                    # Optional ROS 2 Nav2 bridge velocity consultation (graceful fallback to Python A*)
+                    nav2_wz = 0.0
+                    if self._nav_engine == "ros2_nav2" and self._nav2_bridge is not None:
+                        is_conn = getattr(self._nav2_bridge, "is_connected", None)
+                        self._nav2_wsl_connected = bool(callable(is_conn) and is_conn())
+                        if self._nav2_wsl_connected and callable(getattr(self._nav2_bridge, "compute_cmd_vel", None)):
+                            try:
+                                nv = self._nav2_bridge.compute_cmd_vel(
+                                    (self._pose.x, self._pose.y, self._pose.yaw_deg),
+                                    (tx, ty, yaw_deg),
+                                    self._last_lidar_points,
+                                    fallback_fn=lambda: (eff_cruise_v, 0.0),
+                                )
+                                if isinstance(nv, dict) and nv.get("source") == "ros2_nav2":
+                                    eff_cruise_v = min(eff_cruise_v, max(0.15, abs(float(nv.get("vx", eff_cruise_v)))))
+                                    nav2_wz = float(nv.get("wz", 0.0))
+                                elif isinstance(nv, (tuple, list)) and len(nv) >= 2:
+                                    eff_cruise_v = min(eff_cruise_v, max(0.15, abs(float(nv[0]))))
+                                    nav2_wz = float(nv[1])
+                            except Exception:
+                                self._nav2_wsl_connected = False
+
+                    prev_x, prev_y = self._pose.x, self._pose.y
+                    if self.fast_sim and not self._pedestrian_active and not self._crowd_pedestrians and ds_mode == "normal":
+                        max_step_m = max(2.2, eff_cruise_v * 1.8)
+                        step_dist = min(dist, max_step_m)
+                        dt_res = max(0.05, step_dist / max(0.35, eff_cruise_v * 2.8))
+                    else:
+                        step_dist = min(dist, eff_cruise_v * dt_sim * 2.8)
                         dt_res = dt_sim
-                    self._vx = cruise_v
-                    self._wz = 0.0
+                    self._vx = eff_cruise_v
+                    self._wz = nav2_wz
                     if dist <= step_dist + 0.12:
                         self._pose.x = tx
                         self._pose.y = ty
@@ -963,8 +1523,13 @@ class MockCleanerAdapter(CleanerHAL):
                     moved_m = math.hypot(self._pose.x - prev_x, self._pose.y - prev_y)
                     self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
 
-                    mods, _, _, _ = self._compute_modules_unlocked()
+                    mods, auger_now, _, _ = self._compute_modules_unlocked()
                     in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.75)
+                    self._update_auger_load_unlocked(
+                        auger_active=auger_now,
+                        in_wet_snow=in_wet,
+                        local_depth_m=local_depth_m,
+                    )
                     self._res.step(
                         dt_res,
                         vx=self._vx,
@@ -1013,7 +1578,7 @@ class MockCleanerAdapter(CleanerHAL):
                                     depth_cm=float(t.get("depth_cm", 10.0)),
                                 )
 
-                    if not self.fast_sim or self._pedestrian_active:
+                    if not self.fast_sim or self._pedestrian_active or self._crowd_pedestrians:
                         self._update_lidar_unlocked()
                     else:
                         self._lidar_dirty = True
@@ -1063,6 +1628,7 @@ class MockCleanerAdapter(CleanerHAL):
             self._vx = 0.0
             self._vy = 0.0
             self._wz = 0.0
+            self._auger_load_pct = 0.0
             self._vel_until_mono = 0.0
             self._active_path = []
 
@@ -1072,6 +1638,7 @@ class MockCleanerAdapter(CleanerHAL):
             self._vx = 0.0
             self._vy = 0.0
             self._wz = 0.0
+            self._auger_load_pct = 0.0
             self._vel_until_mono = 0.0
             self._active_path = []
 
@@ -1265,6 +1832,27 @@ class MockCleanerAdapter(CleanerHAL):
                     "bypassed": False,
                 })
                 self._update_lidar_unlocked()
+            elif fault_type == "spawn_crowd":
+                self.spawn_crowd(
+                    count=int(p.get("count", 4)),
+                    zone_id=p.get("zone_id", "E1"),
+                    speed_mps=float(p.get("speed_mps", 0.9)),
+                    hold_s=float(p.get("hold_s", 2.0)),
+                    loop=bool(p.get("loop", True)),
+                )
+            elif fault_type == "clear_crowd":
+                self.clear_crowd()
+            elif fault_type == "spawn_deep_snow":
+                self.spawn_deep_snow(
+                    kind=str(p.get("kind", "drift")),
+                    x=p.get("x"),
+                    y=p.get("y"),
+                    depth_m=p.get("depth_m"),
+                    radius_m=p.get("radius_m"),
+                    hazard_id=p.get("hazard_id"),
+                )
+            elif fault_type == "clear_deep_snow":
+                self.clear_deep_snow(hazard_id=p.get("hazard_id"))
             elif fault_type == "set_lighting":
                 self.set_lighting(str(p.get("lighting", p.get("preset", "night"))))
             elif fault_type == "estop":
@@ -1277,6 +1865,17 @@ class MockCleanerAdapter(CleanerHAL):
             self._pedestrian_active = False
             self._pedestrian_xy = None
             self._pedestrian_persistent = False
+            self._crowd_pedestrians = []
+            self._crowd_zone_id = None
+            self._crowd_block_elapsed_s = 0.0
+            self._chute_safety_override = False
+            self._chute_angle_deg = self._nominal_chute_angle_deg
+            self._chute_deflection_events = 0
+            self._social_slowdown_events = 0
+            self._pedestrian_stop_events = 0
+            self._auger_load_pct = 0.0
+            self._deep_snow_mode = "normal"
+            self._deep_snow_hazards = []
             self._obstacle_wait_elapsed_s = 0.0
             self._rerouting = False
             self._res.set_drain_multiplier(1.0)

@@ -34,10 +34,61 @@ PLANNER_REAL_LOADED = False
 try:
     from planner.coverage_planner import CoverageCell, CoveragePlanner, load_site_config  # type: ignore
     from planner.obstacle_avoidance import ObstacleAvoider  # type: ignore
-    from planner.safety_supervisor import SafetySupervisor  # type: ignore
+    from planner.safety_supervisor import (  # type: ignore
+        DEEP_SNOW_WALL_CRITICAL_MSG_RU,
+        SafetySupervisor,
+        SocialSafetySupervisor,
+        classify_deep_snow,
+    )
 
     PLANNER_REAL_LOADED = True
 except ImportError:
+    DEEP_SNOW_WALL_CRITICAL_MSG_RU = "Снежный завал > 0.8 м — требуется тяжёлая техника"
+
+    def classify_deep_snow(depth_m: float, auger_load_pct: float = 0.0) -> dict[str, Any]:
+        d = max(0.0, float(depth_m))
+        load = max(0.0, min(100.0, float(auger_load_pct)))
+        if d > 0.65:
+            return {
+                "mode": "deep_snow_wall",
+                "depth_m": round(d, 3),
+                "allow_ram": False,
+                "bypass_required": True,
+                "max_speed_mps": 0.45,
+                "recommended_mode": "idle",
+                "advance_m": 0.0,
+                "retract_m": 0.0,
+                "auger_unload_required": False,
+                "incident_kind": "deep_snow_wall",
+                "reason": DEEP_SNOW_WALL_CRITICAL_MSG_RU,
+            }
+        if d > 0.30:
+            return {
+                "mode": "deep_snow_bite",
+                "depth_m": round(d, 3),
+                "allow_ram": True,
+                "bypass_required": False,
+                "max_speed_mps": 0.25,
+                "recommended_mode": "turbo",
+                "advance_m": 0.45,
+                "retract_m": 0.35,
+                "auger_unload_required": load > 85.0,
+                "incident_kind": None,
+                "reason": f"Глубокий сугроб ({d:.2f} м): режим «Надкусывание и откат»",
+            }
+        return {
+            "mode": "normal",
+            "depth_m": round(d, 3),
+            "allow_ram": True,
+            "bypass_required": False,
+            "max_speed_mps": None,
+            "recommended_mode": "snow_blower",
+            "advance_m": 0.0,
+            "retract_m": 0.0,
+            "auger_unload_required": False,
+            "incident_kind": None,
+            "reason": f"Штатный слой снега ({d:.2f} м)",
+        }
 
     def load_site_config(site_id: str) -> dict[str, Any]:
         site_path = REPO_ROOT / "sites" / site_id / "site.json"
@@ -398,6 +449,100 @@ except ImportError:
                 "allow_motion": True,
                 "allow_attachment": True,
             }
+
+    class SocialSafetySupervisor(SafetySupervisor):
+        """Fallback SocialSafetySupervisor mirroring planner.safety_supervisor."""
+
+        def __init__(
+            self,
+            stop_distance_m: float = 1.2,
+            wait_limit_s: float = 8.0,
+            occlusion_threshold_pct: float = 45.0,
+            *,
+            pedestrian_stop_distance_m: float = 1.4,
+            pedestrian_slow_distance_m: float = 4.0,
+            social_slow_speed_mps: float = 0.45,
+            crowd_defer_count: int = 3,
+            crowd_defer_wait_s: float = 6.0,
+            chute_deflect_mag_deg: float = 65.0,
+        ) -> None:
+            super().__init__(stop_distance_m, wait_limit_s, occlusion_threshold_pct)
+            self.pedestrian_stop_distance_m = float(pedestrian_stop_distance_m)
+            self.pedestrian_slow_distance_m = float(pedestrian_slow_distance_m)
+            self.social_slow_speed_mps = float(social_slow_speed_mps)
+            self.crowd_defer_count = max(1, int(crowd_defer_count))
+            self.crowd_defer_wait_s = max(0.5, float(crowd_defer_wait_s))
+            self.chute_deflect_mag_deg = max(30.0, min(75.0, float(chute_deflect_mag_deg)))
+
+        def compute_safe_chute_angle(
+            self,
+            robot_pose: Any,
+            pedestrians: Any,
+            nominal_chute_angle_deg: float,
+            *,
+            chute_range_deg: tuple[float, float] = (-75.0, 75.0),
+        ) -> tuple[float, bool, dict[str, Any] | None]:
+            rx, ry, yaw_deg = float(robot_pose[0]), float(robot_pose[1]), float(robot_pose[2])
+            lo, hi = float(chute_range_deg[0]), float(chute_range_deg[1])
+            nearest: dict[str, Any] | None = None
+            min_d = float("inf")
+            for p in pedestrians:
+                if not p.get("active", True):
+                    continue
+                px, py = float(p["x"]), float(p["y"])
+                d = math.hypot(px - rx, py - ry)
+                if d < min_d:
+                    min_d = d
+                    nearest = {"id": str(p.get("id", "Pedestrian")), "x": px, "y": py, "distance_m": round(d, 3)}
+            if nearest is None or min_d > self.pedestrian_slow_distance_m:
+                return (round(max(lo, min(hi, float(nominal_chute_angle_deg))), 2), False, nearest)
+            rel_deg = (math.degrees(math.atan2(nearest["y"] - ry, nearest["x"] - rx)) - yaw_deg + 180.0) % 360.0 - 180.0
+            opp = -1.0 if rel_deg >= 0.0 else 1.0
+            return (round(max(lo, min(hi, opp * self.chute_deflect_mag_deg)), 2), True, nearest)
+
+        def evaluate_social(
+            self,
+            *,
+            robot_pose: Any,
+            pedestrians: Any,
+            nominal_chute_angle_deg: float = 45.0,
+            zone_rect: tuple[float, float, float, float] | None = None,
+            crowd_block_elapsed_s: float = 0.0,
+            obstacle_distance_m: float | None = None,
+            wait_elapsed_s: float = 0.0,
+            sensor_occlusion_pct: float = 0.0,
+            estop_active: bool = False,
+            chute_range_deg: tuple[float, float] = (-75.0, 75.0),
+        ) -> dict[str, Any]:
+            rx, ry = float(robot_pose[0]), float(robot_pose[1])
+            active_peds = [p for p in pedestrians if p.get("active", True)]
+            safe_chute, chute_override, nearest = self.compute_safe_chute_angle(
+                robot_pose, active_peds, nominal_chute_angle_deg, chute_range_deg=chute_range_deg
+            )
+            nearest_d = float(nearest["distance_m"]) if nearest is not None else None
+            in_zone = 0
+            for p in active_peds:
+                px, py = float(p["x"]), float(p["y"])
+                if zone_rect is not None:
+                    if (zone_rect[0] - 0.8) <= px <= (zone_rect[2] + 0.8) and (zone_rect[1] - 0.8) <= py <= (zone_rect[3] + 0.8):
+                        in_zone += 1
+                elif math.hypot(px - rx, py - ry) <= 6.0:
+                    in_zone += 1
+            if estop_active or float(sensor_occlusion_pct) >= self.occlusion_threshold_pct:
+                base = self.evaluate(obstacle_distance_m, wait_elapsed_s, sensor_occlusion_pct, estop_active)
+                base.update({"max_speed_mps": 0.0, "safe_chute_angle_deg": safe_chute, "chute_safety_override": False, "nearest_pedestrian_m": nearest_d, "crowd_in_zone": in_zone, "zone_deferred": False})
+                return base
+            if in_zone >= self.crowd_defer_count and float(crowd_block_elapsed_s) > self.crowd_defer_wait_s:
+                return {"action": "zone_deferred", "reason": "Зона отложена из-за толпы", "allow_motion": True, "allow_attachment": False, "max_speed_mps": self.social_slow_speed_mps, "safe_chute_angle_deg": safe_chute, "chute_safety_override": True, "nearest_pedestrian_m": nearest_d, "crowd_in_zone": in_zone, "zone_deferred": True}
+            if nearest_d is not None and nearest_d < self.pedestrian_stop_distance_m:
+                if float(wait_elapsed_s) >= self.wait_limit_s and in_zone < self.crowd_defer_count:
+                    return {"action": "reroute", "reason": "A* объезд пешехода", "allow_motion": True, "allow_attachment": False, "max_speed_mps": self.social_slow_speed_mps, "safe_chute_angle_deg": safe_chute, "chute_safety_override": True, "nearest_pedestrian_m": nearest_d, "crowd_in_zone": in_zone, "zone_deferred": False}
+                return {"action": "stop_wait", "reason": "Стоп перед пешеходом <1.4 м", "allow_motion": False, "allow_attachment": False, "max_speed_mps": 0.0, "safe_chute_angle_deg": safe_chute, "chute_safety_override": True, "nearest_pedestrian_m": nearest_d, "crowd_in_zone": in_zone, "zone_deferred": False}
+            if nearest_d is not None and nearest_d <= self.pedestrian_slow_distance_m:
+                return {"action": "slow_deflect", "reason": "Социальное замедление и отворот жёлоба", "allow_motion": True, "allow_attachment": True, "max_speed_mps": self.social_slow_speed_mps, "safe_chute_angle_deg": safe_chute, "chute_safety_override": True, "nearest_pedestrian_m": nearest_d, "crowd_in_zone": in_zone, "zone_deferred": False}
+            base = self.evaluate(obstacle_distance_m, wait_elapsed_s, sensor_occlusion_pct, False)
+            base.update({"max_speed_mps": None if base["allow_motion"] else 0.0, "safe_chute_angle_deg": safe_chute, "chute_safety_override": chute_override, "nearest_pedestrian_m": nearest_d, "crowd_in_zone": in_zone, "zone_deferred": False})
+            return base
 
 
 # ---------------------------------------------------------------------------

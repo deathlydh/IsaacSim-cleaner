@@ -145,6 +145,15 @@ class CleanerTelemetry:
     cleaned_area_m2: float = 0.0
     coverage_pct: float = 0.0
     mode: str = "mock"  # mock|isaac|real_cleanbot
+    # Stage 5: Deep snow 3-tier, social crowd safety, and ROS 2 Nav2 bridge status
+    auger_load_pct: float = 0.0
+    deep_snow_mode: str = "normal"  # normal|deep_snow_bite|deep_snow_wall
+    crowd_count: int = 0
+    chute_safety_override: bool = False
+    nav_engine: str = "python_a_star"  # python_a_star|ros2_nav2
+    nav2_wsl_connected: bool = False
+    pedestrians: list[dict[str, Any]] = field(default_factory=list)
+    deep_snow_hazards: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
