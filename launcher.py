@@ -40,6 +40,7 @@ CLEANBOT_STATUS_REQUIRED_KEYS = frozenset({
 })
 
 ALLOWED_RESTART_IMAGE_NAMES = frozenset({"python.exe"})
+NAV_ENGINE_CHOICES = ("python_a_star", "ros2_nav2")
 
 
 def _probe_host_for(host: str) -> str:
@@ -345,11 +346,17 @@ def wait_for_server(url: str, timeout_s: float = 25.0) -> bool:
     return False
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="CleanBot S1 Modular Cleaner SCADA Launcher")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
     parser.add_argument("--mode", choices=("mock", "isaac"), default="mock", help="Initial HAL mode (default: mock)")
+    parser.add_argument(
+        "--nav-engine",
+        choices=NAV_ENGINE_CHOICES,
+        default="python_a_star",
+        help="Navigation engine: python_a_star (default) or ros2_nav2 (WSL2 ROS 2 Humble Nav2)",
+    )
     parser.add_argument(
         "--auto-isaac",
         action="store_true",
@@ -362,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not open web browser automatically")
     parser.add_argument("--check-only", action="store_true", help="Verify environment & dependencies and exit")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     missing = check_dependencies()
@@ -375,9 +387,13 @@ def main(argv: list[str] | None = None) -> int:
 
     env_auto_isaac = os.environ.get("CLEANBOT_AUTO_ISAAC", "").strip().lower() in ("1", "true", "yes", "on")
     auto_isaac = bool(args.auto_isaac or env_auto_isaac)
+    nav_engine = str(args.nav_engine)
 
     if args.check_only:
-        print(f"[OK] Python environment verified (mode={args.mode}, auto_isaac={auto_isaac}).")
+        print(
+            f"[OK] Python environment verified (mode={args.mode}, auto_isaac={auto_isaac}, "
+            f"nav_engine={nav_engine})."
+        )
         return 0
 
     if args.restart_existing:
@@ -390,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
 
     os.environ["CLEANBOT_MODE"] = args.mode
     os.environ["CLEANBOT_AUTO_ISAAC"] = "1" if auto_isaac else "0"
+    os.environ["CLEANBOT_NAV_ENGINE"] = nav_engine
 
     base_url = f"http://localhost:{args.port}"
     status_url = f"http://{args.host}:{args.port}/api/v1/system/status"
@@ -398,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
         def _open_when_ready() -> None:
             if wait_for_server(status_url, timeout_s=30.0):
                 mode_label = f"{args.mode} + auto-isaac" if auto_isaac else args.mode
-                print(f"[CleanBot S1] Ready ({mode_label}) -> opening {base_url}")
+                print(f"[CleanBot S1] Ready ({mode_label}, nav_engine={nav_engine}) -> opening {base_url}")
                 try:
                     webbrowser.open(base_url)
                 except Exception:
@@ -408,11 +425,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if auto_isaac:
         print(
-            f"[CleanBot S1] Starting SCADA backend (mode={args.mode}, auto-isaac watcher ON -> 127.0.0.1:8227) "
-            f"on {base_url} ..."
+            f"[CleanBot S1] Starting SCADA backend (mode={args.mode}, nav_engine={nav_engine}, "
+            f"auto-isaac watcher ON -> 127.0.0.1:8227) on {base_url} ..."
         )
     else:
-        print(f"[CleanBot S1] Starting SCADA backend (mode={args.mode}) on {base_url} ...")
+        print(
+            f"[CleanBot S1] Starting SCADA backend (mode={args.mode}, nav_engine={nav_engine}) "
+            f"on {base_url} ..."
+        )
+    if nav_engine == "ros2_nav2":
+        bridge_host = os.environ.get("CLEANBOT_NAV2_HOST", "127.0.0.1")
+        tx_port = os.environ.get("CLEANBOT_NAV2_TX_PORT", "19610")
+        rx_port = os.environ.get("CLEANBOT_NAV2_RX_PORT", "19611")
+        dom_bridge = os.environ.get("CLEANBOT_BRIDGE_DOMAIN_ID", "46")
+        dom_nav2 = os.environ.get("CLEANBOT_NAV2_DOMAIN_ID", "47")
+        print(
+            f"[CleanBot S1] WSL2 ROS 2 Nav2 bridge configured: UDP {bridge_host}:{tx_port} <-> :{rx_port} "
+            f"(ROS_DOMAIN_ID bridge={dom_bridge}, nav2={dom_nav2}; auto-fallback=python_a_star)"
+        )
     import uvicorn
 
     uvicorn.run(
