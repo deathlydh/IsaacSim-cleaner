@@ -26,7 +26,9 @@ def Xform "World" (
             def Shader "Surface"
             {
                 uniform token info:id = "UsdPreviewSurface"
+                float inputs:clearcoat = 0
                 color3f inputs:diffuseColor.connect = </World/Materials/wet_cobblestone/AlbedoTex.outputs:rgb>
+                float inputs:ior = 1.12
                 float inputs:metallic = 0
                 normal3f inputs:normal.connect = </World/Materials/wet_cobblestone/NormalTex.outputs:rgb>
                 float inputs:roughness.connect = </World/Materials/wet_cobblestone/RoughnessTex.outputs:r>
@@ -44,6 +46,7 @@ def Xform "World" (
             {
                 uniform token info:id = "UsdUVTexture"
                 asset inputs:file = @../assets/textures/wet_cobblestone_albedo.png@
+                float4 inputs:scale = (0.55, 0.55, 0.58, 1)
                 token inputs:sourceColorSpace = "sRGB"
                 float2 inputs:st.connect = </World/Materials/wet_cobblestone/StReader.outputs:result>
                 token inputs:wrapS = "repeat"
@@ -67,7 +70,9 @@ def Xform "World" (
             def Shader "RoughnessTex"
             {
                 uniform token info:id = "UsdUVTexture"
+                float4 inputs:bias = (0.82, 0.82, 0.82, 0)
                 asset inputs:file = @../assets/textures/wet_cobblestone_roughness.png@
+                float4 inputs:scale = (0.16, 0.16, 0.16, 1)
                 token inputs:sourceColorSpace = "raw"
                 float2 inputs:st.connect = </World/Materials/wet_cobblestone/StReader.outputs:result>
                 token inputs:wrapS = "repeat"
@@ -197,7 +202,9 @@ def Xform "World" (
             def Shader "Surface"
             {
                 uniform token info:id = "UsdPreviewSurface"
+                float inputs:clearcoat = 0
                 color3f inputs:diffuseColor.connect = </World/Materials/wet_snow/AlbedoTex.outputs:rgb>
+                float inputs:ior = 1.24
                 float inputs:metallic = 0
                 normal3f inputs:normal.connect = </World/Materials/wet_snow/NormalTex.outputs:rgb>
                 float inputs:roughness.connect = </World/Materials/wet_snow/RoughnessTex.outputs:r>
@@ -215,6 +222,7 @@ def Xform "World" (
             {
                 uniform token info:id = "UsdUVTexture"
                 asset inputs:file = @../assets/textures/wet_snow_albedo.png@
+                float4 inputs:scale = (0.94, 0.96, 1, 1)
                 token inputs:sourceColorSpace = "sRGB"
                 float2 inputs:st.connect = </World/Materials/wet_snow/StReader.outputs:result>
                 token inputs:wrapS = "repeat"
@@ -238,7 +246,9 @@ def Xform "World" (
             def Shader "RoughnessTex"
             {
                 uniform token info:id = "UsdUVTexture"
+                float4 inputs:bias = (0.35, 0.35, 0.35, 0)
                 asset inputs:file = @../assets/textures/wet_snow_roughness.png@
+                float4 inputs:scale = (0.55, 0.55, 0.55, 1)
                 token inputs:sourceColorSpace = "raw"
                 float2 inputs:st.connect = </World/Materials/wet_snow/StReader.outputs:result>
                 token inputs:wrapS = "repeat"
@@ -255,6 +265,7 @@ def Xform "World" (
             {
                 uniform token info:id = "UsdPreviewSurface"
                 color3f inputs:diffuseColor.connect = </World/Materials/ice_patch/AlbedoTex.outputs:rgb>
+                float inputs:ior = 1.31
                 float inputs:metallic = 0
                 normal3f inputs:normal.connect = </World/Materials/ice_patch/NormalTex.outputs:rgb>
                 float inputs:roughness.connect = </World/Materials/ice_patch/RoughnessTex.outputs:r>
@@ -272,6 +283,7 @@ def Xform "World" (
             {
                 uniform token info:id = "UsdUVTexture"
                 asset inputs:file = @../assets/textures/ice_patch_albedo.png@
+                float4 inputs:scale = (0.8, 0.98, 1.14, 1)
                 token inputs:sourceColorSpace = "sRGB"
                 float2 inputs:st.connect = </World/Materials/ice_patch/StReader.outputs:result>
                 token inputs:wrapS = "repeat"
@@ -8131,30 +8143,64 @@ def Xform "World" (
                 def Camera "FrontCamera"
                 {
                     custom double cleaner:hfovDeg = 78
-                    custom double cleaner:pitchDeg = -22
+                    custom double cleaner:pitchDeg = -20
                     custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = 0
                     float2 clippingRange = (0.05, 80)
                     float focalLength = 22.22815
                     float horizontalAperture = 36
                     token projection = "perspective"
                     float verticalAperture = 20.25
-                    quatd xformOp:orient = (0.5862180894121044, 0.39540909403555957, -0.39540909403555957, -0.5862180894121044)
-                    double3 xformOp:translate = (0.48, 0, 0.74)
+                    quatd xformOp:orient = (0.5792279653395692, 0.40557978767263886, -0.40557978767263886, -0.5792279653395692)
+                    double3 xformOp:translate = (0.46, 0.26, 0.86)
                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
                 }
 
                 def Camera "FloorCamera"
                 {
                     custom double cleaner:hfovDeg = 74
-                    custom double cleaner:pitchDeg = -50
+                    custom double cleaner:pitchDeg = -42
                     custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = 0
                     float2 clippingRange = (0.05, 80)
                     float focalLength = 23.886806
                     float horizontalAperture = 36
                     token projection = "perspective"
                     float verticalAperture = 20.25
-                    quatd xformOp:orient = (0.6644630243886747, 0.24184476264797525, -0.24184476264797525, -0.6644630243886747)
-                    double3 xformOp:translate = (0.9, 0, 0.56)
+                    quatd xformOp:orient = (0.6459741880212511, 0.28760623847595074, -0.28760623847595074, -0.6459741880212511)
+                    double3 xformOp:translate = (0.94, 0.24, 0.56)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+                }
+
+                def Camera "LeftCamera"
+                {
+                    custom double cleaner:hfovDeg = 92
+                    custom double cleaner:pitchDeg = -15
+                    custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = 90
+                    float2 clippingRange = (0.05, 80)
+                    float focalLength = 17.382399
+                    float horizontalAperture = 36
+                    token projection = "perspective"
+                    float verticalAperture = 20.25
+                    quatd xformOp:orient = (0.7933533402912353, 0.6087614290087207, 0, 0)
+                    double3 xformOp:translate = (0.12, 0.34, 0.72)
+                    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+                }
+
+                def Camera "RightCamera"
+                {
+                    custom double cleaner:hfovDeg = 92
+                    custom double cleaner:pitchDeg = -15
+                    custom int2 cleaner:resolution = (1280, 720)
+                    custom double cleaner:yawDeg = -90
+                    float2 clippingRange = (0.05, 80)
+                    float focalLength = 17.382399
+                    float horizontalAperture = 36
+                    token projection = "perspective"
+                    float verticalAperture = 20.25
+                    quatd xformOp:orient = (0, 0, -0.6087614290087207, -0.7933533402912353)
+                    double3 xformOp:translate = (0.12, -0.34, 0.72)
                     uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
                 }
 
@@ -8197,8 +8243,8 @@ def Xform "World" (
                 prepend references = @../assets/meshes/snow_chute.usdc@
             )
             {
-                double xformOp:rotateZ = 35
-                double3 xformOp:translate = (0.68, 0, 0.48)
+                double xformOp:rotateZ = -30
+                double3 xformOp:translate = (0.68, -0.22, 0.48)
                 uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ"]
             }
 
@@ -8576,16 +8622,20 @@ def Xform "World" (
             {
                 def DomeLight "SkyDome"
                 {
-                    color3f inputs:color = (0.82, 0.9, 1)
-                    float inputs:intensity = 850
+                    color3f inputs:color = (0.8, 0.88, 1)
+                    float inputs:exposure = -0.35
+                    float inputs:intensity = 420
+                    float inputs:specular = 0.08
                 }
 
                 def DistantLight "SunLight"
                 {
-                    float inputs:angle = 1.2
-                    color3f inputs:color = (1, 0.97, 0.92)
-                    float inputs:intensity = 3200
-                    float3 xformOp:rotateXYZ = (-48, 22, -35)
+                    float inputs:angle = 2.4
+                    color3f inputs:color = (0.98, 0.95, 0.9)
+                    float inputs:exposure = -0.3
+                    float inputs:intensity = 1600
+                    float inputs:specular = 0.18
+                    float3 xformOp:rotateXYZ = (-50, 22, -35)
                     uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
                 }
 
@@ -8594,6 +8644,7 @@ def Xform "World" (
                     color3f inputs:color = (1, 0.84, 0.58)
                     float inputs:intensity = 0
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (-11, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8603,6 +8654,7 @@ def Xform "World" (
                     color3f inputs:color = (1, 0.84, 0.58)
                     float inputs:intensity = 0
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (0, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8612,6 +8664,7 @@ def Xform "World" (
                     color3f inputs:color = (1, 0.84, 0.58)
                     float inputs:intensity = 0
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (11, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8624,23 +8677,28 @@ def Xform "World" (
                 def DomeLight "SkyDome"
                 {
                     color3f inputs:color = (0.36, 0.44, 0.72)
-                    float inputs:intensity = 240
+                    float inputs:exposure = -0.2
+                    float inputs:intensity = 130
+                    float inputs:specular = 0.08
                 }
 
                 def DistantLight "SunLight"
                 {
-                    float inputs:angle = 2.4
-                    color3f inputs:color = (1, 0.56, 0.28)
-                    float inputs:intensity = 650
-                    float3 xformOp:rotateXYZ = (-16, 34, -68)
+                    float inputs:angle = 2.8
+                    color3f inputs:color = (1, 0.58, 0.3)
+                    float inputs:exposure = -0.2
+                    float inputs:intensity = 420
+                    float inputs:specular = 0.22
+                    float3 xformOp:rotateXYZ = (-18, 34, -68)
                     uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
                 }
 
                 def SphereLight "StreetLamp_lamp_1"
                 {
                     color3f inputs:color = (1, 0.84, 0.58)
-                    float inputs:intensity = 16000
+                    float inputs:intensity = 15000
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (-11, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8648,8 +8706,9 @@ def Xform "World" (
                 def SphereLight "StreetLamp_lamp_2"
                 {
                     color3f inputs:color = (1, 0.84, 0.58)
-                    float inputs:intensity = 16000
+                    float inputs:intensity = 15000
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (0, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8657,8 +8716,9 @@ def Xform "World" (
                 def SphereLight "StreetLamp_lamp_3"
                 {
                     color3f inputs:color = (1, 0.84, 0.58)
-                    float inputs:intensity = 16000
+                    float inputs:intensity = 15000
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (11, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8671,14 +8731,18 @@ def Xform "World" (
                 def DomeLight "SkyDome"
                 {
                     color3f inputs:color = (0.14, 0.22, 0.42)
-                    float inputs:intensity = 42
+                    float inputs:exposure = 0
+                    float inputs:intensity = 26
+                    float inputs:specular = 0.06
                 }
 
                 def DistantLight "SunLight"
                 {
-                    float inputs:angle = 1
+                    float inputs:angle = 1.4
                     color3f inputs:color = (0.55, 0.68, 0.95)
-                    float inputs:intensity = 45
+                    float inputs:exposure = 0
+                    float inputs:intensity = 32
+                    float inputs:specular = 0.18
                     float3 xformOp:rotateXYZ = (-62, 10, 40)
                     uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
                 }
@@ -8686,8 +8750,9 @@ def Xform "World" (
                 def SphereLight "StreetLamp_lamp_1"
                 {
                     color3f inputs:color = (1, 0.84, 0.58)
-                    float inputs:intensity = 42000
+                    float inputs:intensity = 36000
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (-11, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8695,8 +8760,9 @@ def Xform "World" (
                 def SphereLight "StreetLamp_lamp_2"
                 {
                     color3f inputs:color = (1, 0.84, 0.58)
-                    float inputs:intensity = 42000
+                    float inputs:intensity = 36000
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (0, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }
@@ -8704,8 +8770,9 @@ def Xform "World" (
                 def SphereLight "StreetLamp_lamp_3"
                 {
                     color3f inputs:color = (1, 0.84, 0.58)
-                    float inputs:intensity = 42000
+                    float inputs:intensity = 36000
                     float inputs:radius = 0.22
+                    float inputs:specular = 0.35
                     double3 xformOp:translate = (11, 2.98, 4.25)
                     uniform token[] xformOpOrder = ["xformOp:translate"]
                 }

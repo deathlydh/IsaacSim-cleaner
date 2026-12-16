@@ -98,17 +98,37 @@
         "front_camera": {
           "preferred_cad": "Intel_RealSense_D455",
           "prim_rel_path": "Sensors/FrontCamera",
-          "mount_xyz_m": [0.48, 0.0, 0.74],
-          "pitch_deg": -22.0,
+          "mount_xyz_m": [0.46, 0.26, 0.86],
+          "yaw_deg": 0.0,
+          "pitch_deg": -20.0,
           "resolution": [1280, 720],
           "hfov_deg": 78.0
         },
         "floor_camera": {
           "prim_rel_path": "Sensors/FloorCamera",
-          "mount_xyz_m": [0.90, 0.0, 0.56],
-          "pitch_deg": -50.0,
+          "mount_xyz_m": [0.94, 0.24, 0.56],
+          "yaw_deg": 0.0,
+          "pitch_deg": -42.0,
           "resolution": [1280, 720],
           "hfov_deg": 74.0
+        },
+        "left_camera": {
+          "preferred_cad": "Flush_Wide_Side_Cam",
+          "prim_rel_path": "Sensors/LeftCamera",
+          "mount_xyz_m": [0.12, 0.34, 0.72],
+          "yaw_deg": 90.0,
+          "pitch_deg": -15.0,
+          "resolution": [1280, 720],
+          "hfov_deg": 92.0
+        },
+        "right_camera": {
+          "preferred_cad": "Flush_Wide_Side_Cam",
+          "prim_rel_path": "Sensors/RightCamera",
+          "mount_xyz_m": [0.12, -0.34, 0.72],
+          "yaw_deg": -90.0,
+          "pitch_deg": -15.0,
+          "resolution": [1280, 720],
+          "hfov_deg": 92.0
         },
         "imu": {
           "mount_xyz_m": [0.0, 0.0, 0.60]
@@ -139,6 +159,7 @@
         "overlap_ratio": 0.15,
         "auger_rpm_normal": 180,
         "auger_rpm_turbo": 260,
+        "chute_mount_xyz_m": [0.68, -0.22, 0.48],
         "chute_angle_range_deg": [-75.0, 75.0],
         "throw_distance_m": 3.5,
         "uses_hopper": false,

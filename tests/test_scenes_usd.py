@@ -176,24 +176,55 @@ class TestCleanBotS1Usd(unittest.TestCase):
             self.assertGreaterEqual(float(drv.GetDampingAttr().Get()), 150.0)
             self.assertGreaterEqual(float(drv.GetMaxForceAttr().Get()), 500.0)
 
-        # PerceptionDeck sensors
-        for rel in ("Sensors/Lidar360", "Sensors/FrontCamera", "Sensors/FloorCamera", "Sensors/IMU"):
+        # PerceptionDeck sensors (including flush LeftCamera & RightCamera)
+        for rel in (
+            "Sensors/Lidar360",
+            "Sensors/FrontCamera",
+            "Sensors/FloorCamera",
+            "Sensors/LeftCamera",
+            "Sensors/RightCamera",
+            "Sensors/IMU",
+        ):
             sp = stage.GetPrimAtPath(f"/World/Robot/PerceptionDeck/{rel}")
             self.assertTrue(sp and sp.IsValid(), f"Missing sensor prim: {rel}")
 
-        front_cam = stage.GetPrimAtPath("/World/Robot/PerceptionDeck/Sensors/FrontCamera")
-        floor_cam = stage.GetPrimAtPath("/World/Robot/PerceptionDeck/Sensors/FloorCamera")
-        self.assertEqual(front_cam.GetTypeName(), "Camera")
-        self.assertEqual(floor_cam.GetTypeName(), "Camera")
-        self.assertAlmostEqual(front_cam.GetAttribute("cleaner:pitchDeg").Get(), -22.0, places=2)
-        self.assertAlmostEqual(floor_cam.GetAttribute("cleaner:pitchDeg").Get(), -50.0, places=2)
+        expected_cams = {
+            "FrontCamera": ((0.46, 0.26, 0.86), 0.0, -20.0),
+            "FloorCamera": ((0.94, 0.24, 0.56), 0.0, -42.0),
+            "LeftCamera": ((0.12, 0.34, 0.72), 90.0, -15.0),
+            "RightCamera": ((0.12, -0.34, 0.72), -90.0, -15.0),
+        }
+        for cam_name, (exp_xyz, exp_yaw, exp_pitch) in expected_cams.items():
+            c_prim = stage.GetPrimAtPath(f"/World/Robot/PerceptionDeck/Sensors/{cam_name}")
+            self.assertEqual(c_prim.GetTypeName(), "Camera")
+            self.assertAlmostEqual(c_prim.GetAttribute("cleaner:yawDeg").Get(), exp_yaw, places=2)
+            self.assertAlmostEqual(c_prim.GetAttribute("cleaner:pitchDeg").Get(), exp_pitch, places=2)
+            xf_ops = UsdGeom.Xformable(c_prim).GetOrderedXformOps()
+            t_op = next(op for op in xf_ops if op.GetOpType() == UsdGeom.XformOp.TypeTranslate)
+            tr = t_op.Get()
+            for idx_axis in range(3):
+                self.assertAlmostEqual(float(tr[idx_axis]), exp_xyz[idx_axis], places=3)
 
-        # Verify camera orientation math (pitch -22 deg tilts optical axis -Z downward along +X/-Z)
-        qw, qx, qy, qz = camera_orientation_wxyz(-22.0)
-        q = Gf.Quatd(qw, Gf.Vec3d(qx, qy, qz))
-        fwd = q.Transform(Gf.Vec3d(0.0, 0.0, -1.0))
-        self.assertAlmostEqual(fwd[0], math.cos(math.radians(22.0)), places=5)
-        self.assertAlmostEqual(fwd[2], -math.sin(math.radians(22.0)), places=5)
+        # Verify camera orientation math for front, floor, and outward left/right side cameras
+        for pitch_deg, yaw_deg in ((-20.0, 0.0), (-42.0, 0.0), (-15.0, 90.0), (-15.0, -90.0)):
+            qw, qx, qy, qz = camera_orientation_wxyz(pitch_deg, yaw_deg)
+            q = Gf.Quatd(qw, Gf.Vec3d(qx, qy, qz))
+            fwd = q.Transform(Gf.Vec3d(0.0, 0.0, -1.0))
+            pr, yr = math.radians(pitch_deg), math.radians(yaw_deg)
+            self.assertAlmostEqual(fwd[0], math.cos(pr) * math.cos(yr), places=5)
+            self.assertAlmostEqual(fwd[1], math.cos(pr) * math.sin(yr), places=5)
+            self.assertAlmostEqual(fwd[2], math.sin(pr), places=5)
+
+        # Verify off-center DischargeChute at y = -0.22 m (clear of FrontCamera at y = +0.26 m)
+        chute_prim = stage.GetPrimAtPath("/World/Robot/CleaningAttachment/DischargeChute")
+        chute_t_op = next(
+            op for op in UsdGeom.Xformable(chute_prim).GetOrderedXformOps()
+            if op.GetOpType() == UsdGeom.XformOp.TypeTranslate
+        )
+        chute_tr = chute_t_op.Get()
+        self.assertAlmostEqual(float(chute_tr[0]), 0.68, places=3)
+        self.assertAlmostEqual(float(chute_tr[1]), -0.22, places=3)
+        self.assertAlmostEqual(float(chute_tr[2]), 0.48, places=3)
 
         # Verify snow_plow_auger vs indoor_vacuum visibility toggling
         auger = UsdGeom.Imageable(stage.GetPrimAtPath("/World/Robot/CleaningAttachment/SnowAuger"))
@@ -329,15 +360,28 @@ class TestStreetPlazaAndCampusHallScenes(unittest.TestCase):
         self.assertEqual(set(lset.GetVariantNames()), {"day", "dusk", "night"})
         if site_id == "street_plaza":
             lset.SetVariantSelection("day")
-            sun_day = UsdLux.DistantLight(stage.GetPrimAtPath("/World/Lights/SunLight")).GetIntensityAttr().Get()
+            sun_prim = stage.GetPrimAtPath("/World/Lights/SunLight")
+            dome_prim = stage.GetPrimAtPath("/World/Lights/SkyDome")
+            sun_day = UsdLux.DistantLight(sun_prim).GetIntensityAttr().Get()
+            dome_day = UsdLux.DomeLight(dome_prim).GetIntensityAttr().Get()
             lamp_day = UsdLux.SphereLight(stage.GetPrimAtPath("/World/Lights/StreetLamp_lamp_1")).GetIntensityAttr().Get()
             lset.SetVariantSelection("night")
             sun_night = UsdLux.DistantLight(stage.GetPrimAtPath("/World/Lights/SunLight")).GetIntensityAttr().Get()
             lamp_night = UsdLux.SphereLight(stage.GetPrimAtPath("/World/Lights/StreetLamp_lamp_1")).GetIntensityAttr().Get()
             lset.SetVariantSelection("day")
             self.assertGreater(sun_day, sun_night * 10.0)
+            self.assertLessEqual(sun_day, 2000.0)
+            self.assertLessEqual(dome_day, 500.0)
             self.assertEqual(lamp_day, 0.0)
             self.assertGreater(lamp_night, 20000.0)
+
+            # Verify RTX anti-glare calibration on wet_cobblestone (darkened albedo, raised roughness, reduced IOR)
+            cobble_alb = stage.GetPrimAtPath("/World/Materials/wet_cobblestone/AlbedoTex")
+            cobble_rgh = stage.GetPrimAtPath("/World/Materials/wet_cobblestone/RoughnessTex")
+            cobble_srf = stage.GetPrimAtPath("/World/Materials/wet_cobblestone/Surface")
+            self.assertLessEqual(float(cobble_alb.GetAttribute("inputs:scale").Get()[0]), 0.65)
+            self.assertGreaterEqual(float(cobble_rgh.GetAttribute("inputs:bias").Get()[0]), 0.75)
+            self.assertLessEqual(float(cobble_srf.GetAttribute("inputs:ior").Get()), 1.20)
         else:
             lset.SetVariantSelection("day")
             dome_day = UsdLux.DomeLight(stage.GetPrimAtPath("/World/Lights/AtriumDome")).GetIntensityAttr().Get()
@@ -345,6 +389,7 @@ class TestStreetPlazaAndCampusHallScenes(unittest.TestCase):
             dome_night = UsdLux.DomeLight(stage.GetPrimAtPath("/World/Lights/AtriumDome")).GetIntensityAttr().Get()
             lset.SetVariantSelection("day")
             self.assertGreater(dome_day, dome_night * 5.0)
+            self.assertLessEqual(dome_day, 250.0)
 
     def test_street_plaza_usda_matches_site_json(self) -> None:
         self._assert_site_scene_matches_json("street_plaza")
