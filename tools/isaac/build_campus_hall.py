@@ -462,7 +462,7 @@ def build_campus_hall_stage(
         UsdShade.Shader(porc_surf).CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.32)
     mats["curtain_glass"] = define_pbr_material(stage, "/World/Materials/curtain_glass", diffuse_color=(0.74, 0.85, 0.94), roughness=0.05, opacity=0.24)
     mats["ceiling_diffuser"] = define_pbr_material(
-        stage, "/World/Materials/ceiling_diffuser", diffuse_color=(0.98, 0.98, 1.0), roughness=0.22, emissive_color=(1.15, 1.16, 1.20)
+        stage, "/World/Materials/ceiling_diffuser", diffuse_color=(0.98, 0.99, 1.0), roughness=0.20, emissive_color=(2.25, 2.30, 2.40)
     )
     mats["zone_line"] = define_pbr_material(stage, "/World/Materials/zone_line", diffuse_color=(0.14, 0.62, 0.50), roughness=0.45)
     mats["floor_inlay"] = define_pbr_material(stage, "/World/Materials/floor_inlay", diffuse_color=(0.24, 0.27, 0.31), roughness=0.32)
@@ -614,9 +614,9 @@ def build_campus_hall_stage(
             continue
         uv_box_mesh(stage, f"/World/Environment/AcousticBaffle_{bi}", (float(bx_baf), cy, ceil_z - 0.26), (0.09, h_m - 1.0, 0.26), mats["wood_slats"], tile_m=2.0)
 
-    fixture_coords = [(fx, fy) for fx in (-11.0, -3.5, 4.0, 11.0) for fy in (-7.0, 0.0, 7.0)]
+    fixture_coords = [(fx, fy) for fx in (-11.5, -4.0, 3.5, 11.0) for fy in (-8.0, -2.5, 2.5, 8.0)]
     for i, (fx, fy) in enumerate(fixture_coords):
-        uv_box_mesh(stage, f"/World/Environment/LedPanel_{i}", (fx, fy, ceil_z - 0.04), (2.4, 0.55, 0.06), mats["ceiling_diffuser"], no_shadow=True)
+        uv_box_mesh(stage, f"/World/Environment/LedPanel_{i}", (fx, fy, ceil_z - 0.04), (2.65, 0.65, 0.06), mats["ceiling_diffuser"], no_shadow=True)
 
     # ------------------------------------------------------------------
     # 2. Cleaning Zones (`/World/Zones/<zone_id>`)
@@ -786,43 +786,113 @@ def build_campus_hall_stage(
     # ------------------------------------------------------------------
     stage.DefinePrim("/World/Lights", "Scope")
 
+    skylight_coords = (
+        (-8.5, -2.5),  # V1 Entrance Vestibule
+        (1.0, -2.5),   # A1 Main Atrium & Columns
+        (10.5, -3.5),  # K1 Coffee Point & Coworking
+        (0.0, 7.5),    # C1 Lecture Hall Corridor
+    )
+
     def _author_lighting_preset(preset: str) -> None:
         dome = UsdLux.DomeLight.Define(stage, "/World/Lights/AtriumDome")
         dome_api = UsdLux.LightAPI(dome.GetPrim())
-        if preset == "day":
-            dome.CreateIntensityAttr(190.0)
-            dome.CreateExposureAttr(-0.15)
-            dome.CreateColorAttr(Gf.Vec3f(0.94, 0.97, 1.0))
-            dome_api.CreateSpecularAttr(0.08)
-            panel_int = 9500.0
-            panel_spec = 0.35
-            panel_col = Gf.Vec3f(0.98, 0.99, 1.0)
-        elif preset == "dusk":
-            dome.CreateIntensityAttr(75.0)
-            dome.CreateExposureAttr(-0.10)
-            dome.CreateColorAttr(Gf.Vec3f(0.96, 0.78, 0.56))
-            dome_api.CreateSpecularAttr(0.06)
-            panel_int = 7200.0
-            panel_spec = 0.30
-            panel_col = Gf.Vec3f(1.0, 0.90, 0.76)
-        else:  # night
-            dome.CreateIntensityAttr(20.0)
-            dome.CreateExposureAttr(0.0)
-            dome.CreateColorAttr(Gf.Vec3f(0.18, 0.24, 0.38))
-            dome_api.CreateSpecularAttr(0.04)
-            panel_int = 3400.0
-            panel_spec = 0.25
-            panel_col = Gf.Vec3f(1.0, 0.84, 0.62)
+        sun = UsdLux.DistantLight.Define(stage, "/World/Lights/AtriumSun")
+        sun_api = UsdLux.LightAPI(sun.GetPrim())
+        sun_xf = UsdGeom.XformCommonAPI(sun)
 
+        if preset == "day":
+            # Bright, airy modern atrium daylight: boosted DomeLight + soft overhead RectLight canopy + skylight wash
+            dome.CreateIntensityAttr(650.0)
+            dome.CreateExposureAttr(0.0)
+            dome.CreateColorAttr(Gf.Vec3f(0.95, 0.98, 1.0))
+            dome_api.CreateSpecularAttr(0.14)
+            sun.CreateIntensityAttr(1400.0)
+            sun.CreateExposureAttr(0.0)
+            sun.CreateColorAttr(Gf.Vec3f(1.0, 0.97, 0.92))
+            sun.CreateAngleAttr(3.5)
+            sun_api.CreateSpecularAttr(0.20)
+            sun_xf.SetRotate(Gf.Vec3f(-38.0, -26.0, 145.0))
+            panel_int = 28000.0
+            panel_spec = 0.28
+            panel_col = Gf.Vec3f(0.98, 0.99, 1.0)
+            sky_int = 42000.0
+            sky_spec = 0.14
+            sky_col = Gf.Vec3f(0.96, 0.98, 1.0)
+            kiosk_int = 6500.0
+            kiosk_col = Gf.Vec3f(1.0, 0.89, 0.70)
+        elif preset == "dusk":
+            dome.CreateIntensityAttr(180.0)
+            dome.CreateExposureAttr(-0.05)
+            dome.CreateColorAttr(Gf.Vec3f(0.98, 0.80, 0.58))
+            dome_api.CreateSpecularAttr(0.08)
+            sun.CreateIntensityAttr(340.0)
+            sun.CreateExposureAttr(-0.10)
+            sun.CreateColorAttr(Gf.Vec3f(1.0, 0.68, 0.42))
+            sun.CreateAngleAttr(3.8)
+            sun_api.CreateSpecularAttr(0.16)
+            sun_xf.SetRotate(Gf.Vec3f(-18.0, -28.0, 130.0))
+            panel_int = 14500.0
+            panel_spec = 0.26
+            panel_col = Gf.Vec3f(1.0, 0.91, 0.78)
+            sky_int = 15500.0
+            sky_spec = 0.12
+            sky_col = Gf.Vec3f(1.0, 0.89, 0.74)
+            kiosk_int = 7800.0
+            kiosk_col = Gf.Vec3f(1.0, 0.86, 0.64)
+        else:  # night
+            dome.CreateIntensityAttr(35.0)
+            dome.CreateExposureAttr(0.0)
+            dome.CreateColorAttr(Gf.Vec3f(0.18, 0.25, 0.42))
+            dome_api.CreateSpecularAttr(0.05)
+            sun.CreateIntensityAttr(20.0)
+            sun.CreateExposureAttr(0.0)
+            sun.CreateColorAttr(Gf.Vec3f(0.45, 0.58, 0.85))
+            sun.CreateAngleAttr(1.8)
+            sun_api.CreateSpecularAttr(0.08)
+            sun_xf.SetRotate(Gf.Vec3f(-55.0, 12.0, 45.0))
+            panel_int = 6500.0
+            panel_spec = 0.24
+            panel_col = Gf.Vec3f(1.0, 0.85, 0.66)
+            sky_int = 4500.0
+            sky_spec = 0.08
+            sky_col = Gf.Vec3f(0.80, 0.84, 0.94)
+            kiosk_int = 6200.0
+            kiosk_col = Gf.Vec3f(1.0, 0.84, 0.58)
+
+        # Ceiling RectLights positioned at z = ceil_z - 0.42 m (cleanly below baffles/trusses for zero self-shadowing)
         for i, (fx, fy) in enumerate(fixture_coords):
             rl = UsdLux.RectLight.Define(stage, f"/World/Lights/CeilingLight_{i}")
-            rl.CreateWidthAttr(2.35)
-            rl.CreateHeightAttr(0.52)
+            rl.CreateWidthAttr(2.65)
+            rl.CreateHeightAttr(0.85)
             rl.CreateNormalizeAttr(True)
             rl.CreateIntensityAttr(panel_int)
+            rl.CreateExposureAttr(0.0)
             rl.CreateColorAttr(panel_col)
             UsdLux.LightAPI(rl.GetPrim()).CreateSpecularAttr(panel_spec)
-            UsdGeom.XformCommonAPI(rl).SetTranslate(Gf.Vec3d(fx, fy, ceil_z - 0.12))
+            UsdGeom.XformCommonAPI(rl).SetTranslate(Gf.Vec3d(fx, fy, ceil_z - 0.42))
+
+        # Soft broad Atrium Skylight RectLight wash across V1, A1, K1, C1
+        for i, (sx, sy) in enumerate(skylight_coords):
+            sl = UsdLux.RectLight.Define(stage, f"/World/Lights/AtriumSkylight_{i}")
+            sl.CreateWidthAttr(6.0)
+            sl.CreateHeightAttr(4.5)
+            sl.CreateNormalizeAttr(True)
+            sl.CreateIntensityAttr(sky_int)
+            sl.CreateExposureAttr(0.0)
+            sl.CreateColorAttr(sky_col)
+            UsdLux.LightAPI(sl.GetPrim()).CreateSpecularAttr(sky_spec)
+            UsdGeom.XformCommonAPI(sl).SetTranslate(Gf.Vec3d(sx, sy, ceil_z - 0.48))
+
+        # Warm architectural café fill light beneath the coffee kiosk canopy
+        kl = UsdLux.RectLight.Define(stage, "/World/Lights/CoffeeKioskLight")
+        kl.CreateWidthAttr(1.20)
+        kl.CreateHeightAttr(2.80)
+        kl.CreateNormalizeAttr(True)
+        kl.CreateIntensityAttr(kiosk_int)
+        kl.CreateExposureAttr(0.0)
+        kl.CreateColorAttr(kiosk_col)
+        UsdLux.LightAPI(kl.GetPrim()).CreateSpecularAttr(0.22)
+        UsdGeom.XformCommonAPI(kl).SetTranslate(Gf.Vec3d(11.6, -4.0, 2.72))
 
     lset = world.GetVariantSets().AddVariantSet("lighting")
     for preset in ("day", "dusk", "night"):

@@ -38,6 +38,10 @@ from usd_helpers import (
 SITE_JSON_PATH = ROOT / "sites" / "street_plaza" / "site.json"
 DEFAULT_OUTPUT_USD = ROOT / "scenes" / "street_plaza.usda"
 
+# Parked sidewalk position right in front of the main campus entrance portico (outside zone P1!)
+PEDESTRIAN_PARK_POS: tuple[float, float, float] = (-1.2, 12.6, 0.0)
+PEDESTRIAN_PARK_YAW_DEG: float = -90.0
+
 
 def _add_review_camera(
     stage: Any,
@@ -206,6 +210,103 @@ def _sculpted_snow_pillow(
     pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
     pv.Set(uvs)
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+    return mesh
+
+
+def _author_snow_blanket_tile(
+    stage: Any,
+    prim_path: str,
+    center_xy: tuple[float, float],
+    size_xy: tuple[float, float],
+    height_m: float,
+    material: Any,
+    *,
+    tile_index: int,
+    zone_id: str,
+    micro_z_offset: float = 0.0,
+    segments: int = 12,
+) -> Any:
+    """Author a soft-beveled organic 3D snow blanket slab (NO CollisionAPI so 4WD wheels roll on cobblestone)."""
+    Gf, Sdf, _Usd, UsdGeom, _UsdLux, _UsdPhysics, UsdShade, *_ = import_pxr()
+
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    sx, sy = float(size_xy[0]), float(size_xy[1])
+    hx, hy = sx * 0.5, sy * 0.5
+    h0 = float(height_m) + float(micro_z_offset)
+    seed = tile_index + 17
+
+    def _undulation(wx: float, wy: float) -> float:
+        return (
+            0.055 * math.sin(wx * 0.42 + wy * 0.28 + 0.5)
+            + 0.040 * math.cos(wx * 0.23 - wy * 0.51 + 1.2)
+        )
+
+    def _squircle_xy(th: float, scale_u: float) -> tuple[float, float]:
+        ct, st_v = math.cos(th), math.sin(th)
+        # Superellipse exponent p=3.2 yields a soft-cornered square tile that overlaps cleanly
+        exp = 2.0 / 3.2
+        sq_x = math.copysign(abs(ct) ** exp, ct)
+        sq_y = math.copysign(abs(st_v) ** exp, st_v)
+        wobble = 1.0 + 0.045 * math.sin(th * 3.0 + seed * 1.3) + 0.030 * math.cos(th * 2.0 - seed * 0.8)
+        return (sq_x * hx * scale_u * wobble, sq_y * hy * scale_u * wobble)
+
+    h_center = max(0.055, min(0.095, h0 * (1.0 + _undulation(cx, cy))))
+    pts: list[Any] = [Gf.Vec3f(0.0, 0.0, h_center)]
+    uvs: list[Any] = [Gf.Vec2f(cx / 2.4, cy / 2.4)]
+
+    # 3 concentric rings: inner plateau (0.58), soft beveled shoulder (0.84), grounded outer skirt (1.00)
+    ring_specs = (
+        (0.58, 0.97),
+        (0.84, 0.72),
+        (1.00, None),  # sunk -4mm into cobblestone slab to prevent any floating edge seam
+    )
+    rings: list[list[int]] = []
+    for u_rad, z_frac in ring_specs:
+        row: list[int] = []
+        for si in range(segments):
+            th = (si / float(segments)) * math.tau
+            lx, ly = _squircle_xy(th, u_rad)
+            wx, wy = cx + lx, cy + ly
+            if z_frac is None:
+                lz = -0.004
+            else:
+                lz = max(0.012, min(0.094, h0 * z_frac * (1.0 + _undulation(wx, wy))))
+            row.append(len(pts))
+            pts.append(Gf.Vec3f(lx, ly, lz))
+            uvs.append(Gf.Vec2f(wx / 2.4, wy / 2.4))
+        rings.append(row)
+
+    counts: list[int] = []
+    indices: list[int] = []
+    for si in range(segments):
+        s2 = (si + 1) % segments
+        counts.append(3)
+        indices.extend([0, rings[0][si], rings[0][s2]])
+    for ri in range(len(rings) - 1):
+        a, b = rings[ri], rings[ri + 1]
+        for si in range(segments):
+            s2 = (si + 1) % segments
+            counts.append(4)
+            indices.extend([a[si], b[si], b[s2], a[s2]])
+
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    UsdGeom.XformCommonAPI(mesh).SetTranslate(Gf.Vec3d(cx, cy, 0.0))
+    mesh.CreatePointsAttr(pts)
+    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreateFaceVertexIndicesAttr(indices)
+    mesh.CreateSubdivisionSchemeAttr("none")
+    mesh.CreateExtentAttr(UsdGeom.PointBased.ComputeExtent(pts))
+    pv = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    pv.Set(uvs)
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+
+    prim = mesh.GetPrim()
+    prim.CreateAttribute("cleaner:tileIndex", Sdf.ValueTypeNames.Int, custom=True).Set(int(tile_index))
+    prim.CreateAttribute("cleaner:zoneId", Sdf.ValueTypeNames.String, custom=True).Set(str(zone_id))
+    prim.CreateAttribute("cleaner:centerXY", Sdf.ValueTypeNames.Double2, custom=True).Set(Gf.Vec2d(cx, cy))
+    prim.CreateAttribute("cleaner:sizeXY", Sdf.ValueTypeNames.Double2, custom=True).Set(Gf.Vec2d(sx, sy))
+    prim.CreateAttribute("cleaner:heightM", Sdf.ValueTypeNames.Double, custom=True).Set(round(h0, 4))
+    prim.CreateAttribute("cleaner:cleared", Sdf.ValueTypeNames.Bool, custom=True).Set(False)
     return mesh
 
 
@@ -448,6 +549,25 @@ def build_street_plaza_stage(
         "/World/Materials/ice_patch",
         albedo_scale=(0.80, 0.98, 1.14),
         ior=1.31,
+    )
+    # Crisp bright white fresh snow blanket material contrasting strongly with dark wet_cobblestone
+    snow_slots = pbr["dry_snow"]
+    mats["snow_blanket"] = define_pbr_material(
+        stage,
+        "/World/Materials/snow_blanket",
+        albedo_path=snow_slots["albedo"],
+        normal_path=snow_slots.get("normal"),
+        roughness_path=snow_slots.get("roughness"),
+        metallic_path=snow_slots.get("metallic"),
+        wrap="repeat",
+    )
+    _tune_rtx_pbr(
+        "/World/Materials/snow_blanket",
+        albedo_scale=(1.12, 1.14, 1.18),
+        roughness_scale=0.35,
+        roughness_bias=0.60,
+        ior=1.18,
+        clearcoat=0.0,
     )
     mats["granite_curb"] = define_pbr_material(stage, "/World/Materials/granite_curb", diffuse_color=(0.38, 0.40, 0.43), roughness=0.72)
     mats["concrete_trim"] = define_pbr_material(stage, "/World/Materials/concrete_trim", diffuse_color=(0.68, 0.69, 0.67), roughness=0.76)
@@ -784,6 +904,88 @@ def build_street_plaza_stage(
         UsdGeom.Imageable(col).MakeInvisible()
 
     # ------------------------------------------------------------------
+    # 5B. Continuous Clearable 3D Snow Blanket (`/World/SnowBlanket/Tile_<i>`)
+    # ------------------------------------------------------------------
+    # Covers all 4 cleaning zones (E1, S1, G1, P1) with ~240-260 slightly overlapping
+    # organic 3D snow slabs (no CollisionAPI!), keeping DOCK_WINTER, planters, benches,
+    # bins, lamps, traffic cone, and exposed ice patches cleanly clear.
+    blanket_scope = stage.DefinePrim("/World/SnowBlanket", "Scope")
+    dock_x, dock_y = float(dock["x"]), float(dock["y"])
+    app_x = float(dock.get("approach_x", dock_x + 2.4))
+    app_y = float(dock.get("approach_y", dock_y))
+    static_obstacles = list(site.get("static_obstacles", []))
+    default_targets = list(site.get("default_targets", []))
+    target_pitch_m = 1.56
+    tile_idx = 0
+
+    for z in site["zones"]:
+        zid = str(z["id"])
+        x0, y0, x1, y1 = [float(v) for v in z["rect_m"]]
+        nx = max(1, int(round((x1 - x0) / target_pitch_m)))
+        ny = max(1, int(round((y1 - y0) / target_pitch_m)))
+        step_x = (x1 - x0) / nx
+        step_y = (y1 - y0) / ny
+        # Outer bevel skirt overlaps neighbors ~18% so no dark cobblestone cracks show before plowing
+        tile_w = step_x * 1.18
+        tile_h = step_y * 1.18
+
+        for ix in range(nx):
+            for iy in range(ny):
+                tx = x0 + (ix + 0.5) * step_x
+                ty = y0 + (iy + 0.5) * step_y
+
+                # Keep DOCK_WINTER pad and approach corridor completely snow-free
+                if math.hypot(tx - dock_x, ty - dock_y) < 3.2 or math.hypot(tx - app_x, ty - app_y) < 2.0:
+                    continue
+
+                # Avoid static obstacles (tree planters, benches, trash bins, street lamps)
+                blocked = False
+                for obs in static_obstacles:
+                    ox, oy = float(obs["x"]), float(obs["y"])
+                    okind = str(obs.get("kind", ""))
+                    margin = 0.70 if okind == "tree_planter" else (0.62 if okind == "bench" else 0.55)
+                    if abs(tx - ox) < (float(obs["w"]) * 0.5 + margin) and abs(ty - oy) < (float(obs["h"]) * 0.5 + margin):
+                        blocked = True
+                        break
+                if blocked:
+                    continue
+
+                # Avoid traffic cone (large_obstacle) & keep glossy blue ice_patch exposed for CV
+                for tgt in default_targets:
+                    tkind = str(tgt.get("kind", ""))
+                    rad_t = float(tgt.get("radius_m", 0.5))
+                    if tkind == "large_obstacle":
+                        if math.hypot(tx - float(tgt["x"]), ty - float(tgt["y"])) < rad_t + 0.75:
+                            blocked = True
+                            break
+                    elif tkind == "ice_patch":
+                        if math.hypot(tx - float(tgt["x"]), ty - float(tgt["y"])) < rad_t + 0.25:
+                            blocked = True
+                            break
+                if blocked:
+                    continue
+
+                # Organic height variation strictly in 0.06..0.09 m + tiny checkerboard z-offset (zero z-fighting)
+                wave = 0.5 + 0.5 * math.sin(tx * 0.37 + ty * 0.29 + tile_idx * 0.19)
+                h_tile = 0.064 + 0.022 * wave
+                micro_z = 0.0025 if ((ix + iy) % 2 == 0) else -0.0025
+
+                _author_snow_blanket_tile(
+                    stage,
+                    f"/World/SnowBlanket/Tile_{tile_idx}",
+                    (tx, ty),
+                    (tile_w, tile_h),
+                    h_tile,
+                    mats["snow_blanket"],
+                    tile_index=tile_idx,
+                    zone_id=zid,
+                    micro_z_offset=micro_z,
+                )
+                tile_idx += 1
+
+    blanket_scope.CreateAttribute("cleaner:tileCount", Sdf.ValueTypeNames.Int, custom=True).Set(tile_idx)
+
+    # ------------------------------------------------------------------
     # 6. Dynamic Winter Targets (`/World/Targets/<target_id>`, exact site.json XY)
     # ------------------------------------------------------------------
     stage.DefinePrim("/World/Targets", "Scope")
@@ -807,7 +1009,8 @@ def build_street_plaza_stage(
         if tkind in ("dry_snow", "wet_snow"):
             m_xf = UsdGeom.Xform.Define(stage, f"/World/Targets/{tid}/Mesh")
             m_api = UsdGeom.XformCommonAPI(m_xf)
-            z_scale = max(0.55, (depth_cm / 100.0) / 0.18)
+            # Stand clearly proud above the 0.06..0.09 m fresh snow blanket as deeper wind-drifted mounds
+            z_scale = max(0.72, (depth_cm / 100.0) / 0.15)
             yaw_m = float((idx * 47) % 360)
             m_api.SetRotate(Gf.Vec3f(0.0, 0.0, yaw_m))
             m_api.SetScale(Gf.Vec3f(rad, rad * 0.90, z_scale))
@@ -819,7 +1022,7 @@ def build_street_plaza_stage(
             # Multi-layer wind-sculpted secondary shoulder drifts (grouped under target prim so clear_target hides all!)
             ang1 = math.radians(yaw_m + 35.0)
             ang2 = math.radians(yaw_m + 195.0)
-            pk_h = max(0.10, depth_cm / 100.0)
+            pk_h = max(0.14, (depth_cm / 100.0) * 1.15)
             _sculpted_snow_pillow(
                 stage,
                 f"/World/Targets/{tid}/DriftLobeA",
@@ -895,17 +1098,21 @@ def build_street_plaza_stage(
 
     ped = site["pedestrian_patrol"]
     actor_id = str(ped.get("actor_id", "Pedestrian01"))
-    p0 = ped["waypoints"][0]
-    p1 = ped["waypoints"][1]
-    ped_yaw = math.degrees(math.atan2(float(p1[1]) - float(p0[1]), float(p1[0]) - float(p0[0])))
-    add_pedestrian_actor(
+    # Park Pedestrian01 on the sidewalk by the main campus entrance (outside zone P1, never blocks snow_09!)
+    ped_prim = add_pedestrian_actor(
         stage,
         prim_path=f"/World/Actors/{actor_id}",
-        position=(float(p0[0]), float(p0[1]), 0.0),
-        yaw_deg=ped_yaw,
+        position=PEDESTRIAN_PARK_POS,
+        yaw_deg=PEDESTRIAN_PARK_YAW_DEG,
         active=False,
         animation="idle",
         waypoints=ped["waypoints"],
+    )
+    ped_prim.CreateAttribute("cleaner:parkPosition", Sdf.ValueTypeNames.Double3, custom=True).Set(
+        Gf.Vec3d(*PEDESTRIAN_PARK_POS)
+    )
+    ped_prim.CreateAttribute("cleaner:parkYawDeg", Sdf.ValueTypeNames.Double, custom=True).Set(
+        float(PEDESTRIAN_PARK_YAW_DEG)
     )
 
     # ------------------------------------------------------------------
