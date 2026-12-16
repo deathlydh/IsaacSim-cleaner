@@ -243,10 +243,10 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/v1/missions/{mid}/cancel").status_code, 200)
         self.client.post("/api/v1/robot/clear-estop")
 
-        # Demo scenarios endpoints
+        # Demo scenarios endpoints (7 pre-merge, 9 post-merge with Stage 5 scenarios)
         r_sc = self.client.get("/api/v1/demo/scenarios")
         self.assertEqual(r_sc.status_code, 200)
-        self.assertEqual(len(r_sc.json()["items"]), 7)
+        self.assertIn(len(r_sc.json()["items"]), (7, 9))
 
         r_tr = self.client.post(
             "/api/v1/demo/trigger",
@@ -281,6 +281,17 @@ class TestBackendAPI(unittest.TestCase):
                 "attachment_active",
             ):
                 self.assertIn(mod_key, msg["robot"]["modules"])
+            for s5_key in (
+                "auger_load_pct",
+                "deep_snow_mode",
+                "crowd_count",
+                "chute_safety_override",
+                "nav_engine",
+                "nav2_wsl_connected",
+                "pedestrians",
+                "deep_snow_hazards",
+            ):
+                self.assertIn(s5_key, msg["robot"])
             for res_key in (
                 "battery_pct",
                 "voltage_v",
@@ -397,6 +408,253 @@ class TestBackendAPI(unittest.TestCase):
                 self.assertIn("start_pedestrian_patrol", sent)
                 self.assertIn("stop_pedestrian_patrol", sent)
                 self.assertIn("spawn_target", sent)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=1.5)
+
+    def test_stage5_nav_engine_crowd_deep_snow_and_telemetry(self) -> None:
+        from backend.models import INCIDENT_KIND_RU
+
+        # 1. Russian labels for Stage 5 incidents
+        self.assertIn("deep_snow_wall", INCIDENT_KIND_RU)
+        self.assertIn("deferred_crowd", INCIDENT_KIND_RU)
+
+        # 2. Initial /api/v1/system/status and /api/v1/telemetry contain all Stage 5 fields
+        st0 = self.client.get("/api/v1/system/status").json()
+        for key in (
+            "nav_engine",
+            "nav2_wsl_connected",
+            "auger_load_pct",
+            "deep_snow_mode",
+            "crowd_count",
+            "chute_safety_override",
+            "pedestrians",
+            "deep_snow_hazards",
+        ):
+            self.assertIn(key, st0)
+        self.assertEqual(st0["nav_engine"], "python_a_star")
+        self.assertEqual(st0["crowd_count"], 0)
+        self.assertEqual(st0["deep_snow_mode"], "normal")
+        self.assertEqual(st0["pedestrians"], [])
+        self.assertEqual(st0["deep_snow_hazards"], [])
+
+        r_tel0 = self.client.get("/api/v1/telemetry")
+        self.assertEqual(r_tel0.status_code, 200)
+        tel_robot0 = r_tel0.json()["robot"]
+        self.assertEqual(tel_robot0["nav_engine"], "python_a_star")
+        self.assertEqual(tel_robot0["crowd_count"], 0)
+
+        # 3. POST /api/v1/system/nav-engine (offline fallback + python_a_star + online bridge mock)
+        r_nav_ros = self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "ros2_nav2"})
+        self.assertEqual(r_nav_ros.status_code, 200)
+        d_nav_ros = r_nav_ros.json()
+        self.assertTrue(d_nav_ros["ok"])
+        self.assertEqual(d_nav_ros["requested_nav_engine"], "ros2_nav2")
+        self.assertEqual(d_nav_ros["nav_engine"], "ros2_nav2")
+        self.assertFalse(d_nav_ros["nav2_wsl_connected"])
+        self.assertTrue(d_nav_ros["fallback_active"])
+        self.assertTrue(d_nav_ros["message"])
+
+        # Mocked online WSL2 bridge reports connected=True and fallback_active=False
+        sys_mgr = self.app.state.services()["system_manager"]
+        old_bridge = sys_mgr._nav2_bridge
+        try:
+            sys_mgr._nav2_bridge = types.SimpleNamespace(probe=lambda timeout_s=0.35: {"connected": True})
+            r_nav_online = self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "ros2_nav2"})
+            self.assertEqual(r_nav_online.status_code, 200)
+            self.assertTrue(r_nav_online.json()["nav2_wsl_connected"])
+            self.assertFalse(r_nav_online.json()["fallback_active"])
+        finally:
+            sys_mgr._nav2_bridge = old_bridge
+
+        r_nav_py = self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "python_a_star"})
+        self.assertEqual(r_nav_py.status_code, 200)
+        self.assertEqual(r_nav_py.json()["nav_engine"], "python_a_star")
+        self.assertFalse(r_nav_py.json()["fallback_active"])
+
+        # Invalid nav_engine rejected with 422
+        self.assertEqual(self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "warp_drive"}).status_code, 422)
+
+        # 4. CLEANBOT_NAV_ENGINE env var initializes nav_engine seamlessly
+        with mock.patch.dict(os.environ, {"CLEANBOT_NAV_ENGINE": "ros2_nav2"}):
+            with tempfile.TemporaryDirectory() as tmp_env:
+                root_env = Path(tmp_env)
+                app_env = create_app(
+                    db_path=root_env / "env.db",
+                    media_dir=root_env / "m",
+                    outbox_path=root_env / "o.jsonl",
+                    seed_historical=False,
+                )
+                with TestClient(app_env) as c_env:
+                    self.assertEqual(c_env.get("/api/v1/system/status").json()["nav_engine"], "ros2_nav2")
+
+        # 5. POST /api/v1/system/isaac/crowd (spawn + clamp 1..5 + WS reflection + clear)
+        r_cr_max = self.client.post(
+            "/api/v1/system/isaac/crowd",
+            json={"action": "spawn", "count": 12, "zone_id": "E1", "speed_mps": 0.9},
+        )
+        self.assertEqual(r_cr_max.status_code, 200)
+        d_cr_max = r_cr_max.json()
+        self.assertTrue(d_cr_max["ok"])
+        self.assertEqual(d_cr_max["action"], "spawn")
+        self.assertEqual(d_cr_max["crowd_count"], 5)
+        self.assertEqual(len(d_cr_max["pedestrians"]), 5)
+        for p in d_cr_max["pedestrians"]:
+            for pk in ("id", "x", "y", "yaw_deg", "distance_m", "active"):
+                self.assertIn(pk, p)
+
+        r_cr_min = self.client.post(
+            "/api/v1/system/isaac/crowd",
+            json={"action": "spawn", "count": 0, "zone_id": "E1"},
+        )
+        self.assertEqual(r_cr_min.status_code, 200)
+        self.assertEqual(r_cr_min.json()["crowd_count"], 1)
+
+        # Spawn 4 pedestrians and confirm reflected in status + WS /ws/telemetry
+        r_cr4 = self.client.post("/api/v1/system/isaac/crowd", json={"action": "spawn", "count": 4})
+        self.assertEqual(r_cr4.status_code, 200)
+        self.assertEqual(r_cr4.json()["crowd_count"], 4)
+        self.assertEqual(self.client.get("/api/v1/system/status").json()["crowd_count"], 4)
+
+        # 6. POST /api/v1/system/isaac/deep-snow (drift default 0.50 m, wall default 0.95 m, WS reflection, clear)
+        r_ds_drift = self.client.post(
+            "/api/v1/system/isaac/deep-snow",
+            json={"action": "spawn", "kind": "drift", "x": -10.0, "y": -4.0},
+        )
+        self.assertEqual(r_ds_drift.status_code, 200)
+        d_drift = r_ds_drift.json()
+        self.assertTrue(d_drift["ok"])
+        self.assertEqual(d_drift["kind"], "drift")
+        self.assertAlmostEqual(d_drift["depth_m"], 0.50, places=2)
+        self.assertEqual(len(d_drift["hazards"]), 1)
+
+        r_ds_wall = self.client.post(
+            "/api/v1/system/isaac/deep-snow",
+            json={"action": "spawn", "kind": "wall", "x": -6.0, "y": -2.0},
+        )
+        self.assertEqual(r_ds_wall.status_code, 200)
+        d_wall = r_ds_wall.json()
+        self.assertTrue(d_wall["ok"])
+        self.assertEqual(d_wall["kind"], "wall")
+        self.assertAlmostEqual(d_wall["depth_m"], 0.95, places=2)
+        self.assertEqual(len(d_wall["hazards"]), 2)
+        for hz in d_wall["hazards"]:
+            for hk in ("id", "x", "y", "radius_m", "depth_m", "kind"):
+                self.assertIn(hk, hz)
+
+        # WS /ws/telemetry delivers active crowd pedestrians + deep snow hazards
+        with self.client.websocket_connect("/ws/telemetry") as ws:
+            msg = ws.receive_json()
+            rob = msg["robot"]
+            self.assertEqual(rob["crowd_count"], 4)
+            self.assertEqual(len(rob["pedestrians"]), 4)
+            self.assertEqual(len(rob["deep_snow_hazards"]), 2)
+
+        # Clear both crowd and deep snow
+        r_cr_clr = self.client.post("/api/v1/system/isaac/crowd", json={"action": "clear"})
+        self.assertEqual(r_cr_clr.status_code, 200)
+        self.assertEqual(r_cr_clr.json()["crowd_count"], 0)
+        self.assertEqual(r_cr_clr.json()["pedestrians"], [])
+
+        r_ds_clr = self.client.post("/api/v1/system/isaac/deep-snow", json={"action": "clear"})
+        self.assertEqual(r_ds_clr.status_code, 200)
+        self.assertEqual(r_ds_clr.json()["hazards"], [])
+
+        # Invalid payload validation for crowd & deep-snow
+        self.assertEqual(self.client.post("/api/v1/system/isaac/crowd", json={"action": "scatter"}).status_code, 422)
+        self.assertEqual(self.client.post("/api/v1/system/isaac/deep-snow", json={"action": "melt"}).status_code, 422)
+        self.assertEqual(
+            self.client.post("/api/v1/system/isaac/deep-snow", json={"action": "spawn", "kind": "glacier"}).status_code,
+            422,
+        )
+
+        # 8. Defensive passthrough of live Stage 5 fields populated on adapter telemetry post-merge
+        orig_get_tel = self.adapter.get_telemetry
+
+        def _fake_stage5_tel():
+            base_tel = orig_get_tel()
+            base_tel.auger_load_pct = 91.5  # type: ignore[attr-defined]
+            base_tel.deep_snow_mode = "deep_snow_bite"  # type: ignore[attr-defined]
+            base_tel.crowd_count = 3  # type: ignore[attr-defined]
+            base_tel.chute_safety_override = True  # type: ignore[attr-defined]
+            base_tel.nav_engine = "ros2_nav2"  # type: ignore[attr-defined]
+            base_tel.nav2_wsl_connected = True  # type: ignore[attr-defined]
+            base_tel.pedestrians = [  # type: ignore[attr-defined]
+                {"id": "w1_ped_1", "x": -12.0, "y": -5.0, "yaw_deg": 90.0, "distance_m": 2.1, "active": True},
+            ]
+            base_tel.deep_snow_hazards = [  # type: ignore[attr-defined]
+                {"id": "w1_wall_1", "x": -9.0, "y": -4.0, "radius_m": 1.3, "depth_m": 0.92, "kind": "wall"},
+            ]
+            return base_tel
+
+        with mock.patch.object(self.adapter, "get_telemetry", side_effect=_fake_stage5_tel):
+            st_live = self.client.get("/api/v1/system/status").json()
+            self.assertAlmostEqual(st_live["auger_load_pct"], 91.5, places=1)
+            self.assertEqual(st_live["deep_snow_mode"], "deep_snow_bite")
+            self.assertEqual(st_live["crowd_count"], 3)
+            self.assertTrue(st_live["chute_safety_override"])
+            self.assertEqual(st_live["nav_engine"], "ros2_nav2")
+            self.assertTrue(st_live["nav2_wsl_connected"])
+            self.assertEqual(st_live["pedestrians"][0]["id"], "w1_ped_1")
+            self.assertEqual(st_live["deep_snow_hazards"][0]["kind"], "wall")
+
+            with self.client.websocket_connect("/ws/telemetry") as ws_live:
+                rob_live = ws_live.receive_json()["robot"]
+                self.assertAlmostEqual(rob_live["auger_load_pct"], 91.5, places=1)
+                self.assertEqual(rob_live["deep_snow_mode"], "deep_snow_bite")
+                self.assertTrue(rob_live["chute_safety_override"])
+                self.assertEqual(rob_live["nav_engine"], "ros2_nav2")
+                self.assertTrue(rob_live["nav2_wsl_connected"])
+
+        # 7. Verify live TCP :8227 forwarding for crowd & deep-snow in isaac mode
+        kit_port = _pick_unused_local_port()
+        unused_cam_port = _pick_unused_local_port()
+        kit_cmds: list[dict[str, object]] = []
+
+        class _Stage5KitHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                while True:
+                    raw = self.rfile.readline(65536)
+                    if not raw:
+                        break
+                    req = json.loads(raw.decode("utf-8"))
+                    kit_cmds.append(req)
+                    self.wfile.write((json.dumps({"ok": True, "cmd": req.get("cmd")}) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+        srv = _ReuseMockKitTcpServer(("127.0.0.1", kit_port), _Stage5KitHandler)
+        t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp3:
+                root3 = Path(tmp3)
+                sim3 = SimCleanerAdapter(
+                    SimCleanerConfig(host="127.0.0.1", kit_port=kit_port, camera_port=unused_cam_port, timeout_s=0.5, camera_timeout_s=0.15),
+                    site_id="street_plaza",
+                )
+                app3 = create_app(
+                    db_path=root3 / "c3.db",
+                    media_dir=root3 / "m3",
+                    outbox_path=root3 / "o3.jsonl",
+                    sim_adapter=sim3,
+                    seed_historical=False,
+                )
+                with TestClient(app3) as c3:
+                    self.assertEqual(c3.post("/api/v1/system/mode", json={"mode": "isaac"}).status_code, 200)
+                    r_sc1 = c3.post("/api/v1/system/isaac/crowd", json={"action": "spawn", "count": 4, "zone_id": "E1"})
+                    self.assertTrue(r_sc1.json()["isaac_synced"])
+                    r_sc2 = c3.post("/api/v1/system/isaac/crowd", json={"action": "clear"})
+                    self.assertTrue(r_sc2.json()["isaac_synced"])
+                    r_sd1 = c3.post("/api/v1/system/isaac/deep-snow", json={"action": "spawn", "kind": "wall", "x": -10.0, "y": -5.0})
+                    self.assertTrue(r_sd1.json()["isaac_synced"])
+                    r_sd2 = c3.post("/api/v1/system/isaac/deep-snow", json={"action": "clear"})
+                    self.assertTrue(r_sd2.json()["isaac_synced"])
+                sent = [str(c.get("cmd")) for c in kit_cmds]
+                self.assertIn("spawn_crowd", sent)
+                self.assertIn("clear_crowd", sent)
+                self.assertIn("spawn_deep_snow", sent)
+                self.assertIn("clear_deep_snow", sent)
         finally:
             srv.shutdown()
             srv.server_close()

@@ -2,14 +2,53 @@ import type {
   AdapterMode,
   AttachmentType,
   CleaningMode,
+  DeepSnowMode,
   DemoScenario,
   IncidentKind,
   LightingPreset,
   MapData,
   MissionState,
+  NavEngine,
   OperatorStatus,
   SiteId,
 } from '../types/api';
+
+export const NAV_ENGINE_META: Record<
+  NavEngine,
+  { ru: string; short: string; desc: string }
+> = {
+  python_a_star: {
+    ru: 'Python A* (встроенный)',
+    short: 'Python A*',
+    desc: 'Встроенный планировщик змейки + A* объезд препятствий на сетке без внешних зависимостей.',
+  },
+  ros2_nav2: {
+    ru: 'ROS 2 Nav2 (WSL2)',
+    short: 'ROS 2 Nav2 (WSL2)',
+    desc: 'Внешний стек ROS 2 Nav2 (WSL2 UDP-мост) с автоматическим резервом на Python A*.',
+  },
+};
+
+export const DEEP_SNOW_MODE_META: Record<
+  DeepSnowMode,
+  { ru: string; short: string; badgeClass: string }
+> = {
+  normal: {
+    ru: 'Штатный снег (normal)',
+    short: 'Норма',
+    badgeClass: 'bg-slate-800/80 border-slate-700 text-slate-300',
+  },
+  deep_snow_bite: {
+    ru: 'Надкусывание 0.3-0.65м',
+    short: 'Надкусывание 0.3-0.65м',
+    badgeClass: 'bg-amber-500/20 border-amber-400/50 text-amber-200',
+  },
+  deep_snow_wall: {
+    ru: 'Снежный завал >0.8м',
+    short: 'Снежный завал >0.8м',
+    badgeClass: 'bg-red-500/25 border-red-400/60 text-red-200 animate-pulse',
+  },
+};
 
 export const ADAPTER_MODE_META: Record<
   AdapterMode,
@@ -18,7 +57,7 @@ export const ADAPTER_MODE_META: Record<
   mock: {
     ru: 'Автономный Mock-стенд',
     short: 'Mock',
-    desc: 'Автономная симуляция без GPU: полная физика ресурсов, CV, 7 демо-сценариев.',
+    desc: 'Автономная симуляция без GPU: полная физика ресурсов, CV, 9 демо-сценариев.',
   },
   isaac: {
     ru: 'NVIDIA Isaac Sim 6.1 (3D)',
@@ -170,6 +209,24 @@ export const INCIDENT_KIND_META: Record<
     textClass: 'text-rose-200',
     warning: 'Активирован обогрев оптики или оттайка на станции.',
   },
+  deep_snow_wall: {
+    ru: 'Снежный завал > 0.8 м',
+    short: 'Завал >0.8м',
+    color: '#EF4444',
+    bgClass: 'bg-red-500/20',
+    borderClass: 'border-red-400/55',
+    textClass: 'text-red-200',
+    warning: 'Непроходимый сугроб выше ковша (> 0.8 м) — требуется оператор или тяжёлая техника.',
+  },
+  deferred_crowd: {
+    ru: 'Зона отложена из-за толпы',
+    short: 'Толпа (отложено)',
+    color: '#F59E0B',
+    bgClass: 'bg-amber-500/20',
+    borderClass: 'border-amber-400/50',
+    textClass: 'text-amber-200',
+    warning: 'Скопление пешеходов — зона отложена для безопасной доуборки после перемены.',
+  },
 };
 
 export const ACTION_TAKEN_RU: Record<string, string> = {
@@ -180,6 +237,9 @@ export const ACTION_TAKEN_RU: Record<string, string> = {
   flagged_ice: 'Отмечена наледь (реагент)',
   bypassed: 'Объезд по A*',
   alerted: 'Уведомление оператору',
+  deferred_crowd: 'Зона отложена из-за толпы',
+  escalated_wall: 'Эскалация оператору (завал > 0.8 м)',
+  deep_snow_bite: 'Пошаговое надкусывание сугроба',
 };
 
 export const OPERATOR_STATUS_META: Record<
@@ -372,11 +432,37 @@ export const FALLBACK_DEMO_SCENARIOS: DemoScenario[] = [
     expected_behavior:
       'Ночная палитра карты, фонари, проверка срабатывания и снятия защёлки E-STOP.',
   },
+  {
+    id: 'crowd_campus_break',
+    title: 'Толпа студентов на перемене (4–5 чел.)',
+    subtitle: 'Улица · Зима · Социальная навигация + Автоотворот жёлоба',
+    description:
+      'На входную группу выходят 4–5 пешеходов: плавное замедление (2.5–4.0 м), автоотворот жёлоба выброса от людей, безопасный стоп (<1.4 м) и откладывание зоны при плотной толпе.',
+    site_id: 'street_plaza',
+    attachment_type: 'snow_plow_auger',
+    priority_order: 8,
+    expected_behavior:
+      'На карте отображаются кольца безопасности 1.4 м, автоотворот жёлоба и счётчик толпы.',
+  },
+  {
+    id: 'deep_snow_drift',
+    title: 'Глубокий сугроб (0.5 м) и стена (> 0.85 м)',
+    subtitle: 'Улица · Зима · Надкусывание сугроба и эскалация завала',
+    description:
+      'Встреча с глубоким сугробом 0.50 м (пошаговое «надкусывание» с контролем нагрузки шнека >85%) и непроходимой снежной стеной >0.85 м с эскалацией оператору.',
+    site_id: 'street_plaza',
+    attachment_type: 'snow_plow_auger',
+    priority_order: 9,
+    expected_behavior:
+      'Рост нагрузки шнека, режим Надкусывание 0.3-0.65м, красный маркер Снежный завал >0.8м на карте.',
+  },
 ];
 
 export const SCENARIO_PRIORITY_ORDER = [
   'winter_snow_clear',
   'wet_snow_sensor_fouling',
+  'crowd_campus_break',
+  'deep_snow_drift',
   'hidden_obstacle_and_ice',
   'pedestrian_crossing',
   'low_battery_return',

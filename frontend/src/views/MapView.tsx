@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Eye,
   Flame,
@@ -9,6 +10,7 @@ import {
   Route,
   ShieldAlert,
   Tag,
+  Users,
 } from 'lucide-react';
 import { MapInspectorCard, type MapSelection } from '../components/MapInspectorCard';
 import {
@@ -184,6 +186,48 @@ export const MapView: React.FC = () => {
             </div>
           )}
 
+          {/* Stage 5 Deep Snow Wall / Chute Safety / Crowd Alert Ribbon */}
+          {!telemetry.robot.obstacle_detected &&
+            (telemetry.robot.deep_snow_mode === 'deep_snow_wall' ||
+              telemetry.robot.chute_safety_override ||
+              telemetry.robot.crowd_count > 0) && (
+              <div
+                className={`rounded-xl border px-3.5 py-2 flex items-center justify-between gap-3 flex-wrap shrink-0 ${
+                  telemetry.robot.deep_snow_mode === 'deep_snow_wall'
+                    ? 'bg-red-950/85 border-red-500/55 shadow-glowRed'
+                    : 'bg-amber-950/75 border-amber-500/50'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs flex-wrap">
+                  {telemetry.robot.deep_snow_mode === 'deep_snow_wall' ? (
+                    <>
+                      <AlertTriangle className="w-4 h-4 text-red-400 animate-pulse shrink-0" />
+                      <span className="font-bold text-red-100">СНЕЖНЫЙ ЗАВАЛ &gt; 0.8 м</span>
+                      <span className="text-red-200/90">
+                        Непроходимая стена снега — эскалация оператору. Нагрузка шнека:{' '}
+                        <strong className="font-mono-num">
+                          {Math.round(telemetry.robot.auger_load_pct)}%
+                        </strong>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Users className="w-4 h-4 text-amber-300 shrink-0" />
+                      <span className="font-bold text-amber-100">
+                        ТОЛПА НА ПЛОЩАДИ ({telemetry.robot.crowd_count} чел.)
+                      </span>
+                      <span className="text-amber-200/90">
+                        Стоп-кольцо 1.4 м • Соц. замедление 2.5–4.0 м
+                        {telemetry.robot.chute_safety_override
+                          ? ` • Автоотворот жёлоба (${Math.round(telemetry.robot.chute_angle_deg)}°)`
+                          : ''}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
           {/* Sensor Snow Fouling Alert Ribbon */}
           {!telemetry.robot.obstacle_detected && sensorFouled && (
             <div className="rounded-xl bg-rose-950/80 border border-rose-500/50 px-3.5 py-2 flex items-center justify-between gap-3 shrink-0">
@@ -256,8 +300,23 @@ export const MapView: React.FC = () => {
                     Змейка
                   </span>
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-violet-500/50 border border-violet-300" />
-                    Выброс {Math.round(telemetry.robot.chute_angle_deg)}°
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full border ${
+                        telemetry.robot.chute_safety_override
+                          ? 'bg-amber-500/60 border-cyan-300'
+                          : 'bg-violet-500/50 border-violet-300'
+                      }`}
+                    />
+                    {telemetry.robot.chute_safety_override ? 'Автоотворот' : 'Выброс'}{' '}
+                    {Math.round(telemetry.robot.chute_angle_deg)}°
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-full border border-dashed border-amber-400 bg-amber-500/25" />
+                    Пешеходы (1.4 м)
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-red-500/35 border border-red-400" />
+                    Завал &gt;0.8 м
                   </span>
                 </>
               ) : (

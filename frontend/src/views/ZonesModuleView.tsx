@@ -1,15 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
   Cpu,
+  Gauge,
   Layers,
   Loader2,
+  Navigation,
   Play,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Snowflake,
+  Users,
   Wind,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -17,19 +22,25 @@ import {
   ATTACHMENT_SPECS,
   CAMPUS_MODES,
   CLEANING_MODE_META,
+  DEEP_SNOW_MODE_META,
+  NAV_ENGINE_META,
   ROBOT_ROS_TOPICS,
   WINTER_MODES,
 } from '../constants/cleaner';
 import { useApp } from '../context/AppContext';
-import type { AttachmentType, CleaningMode, ZoneConfig } from '../types/api';
+import type { AttachmentType, CleaningMode, NavEngine, ZoneConfig } from '../types/api';
 
 export const ZonesModuleView: React.FC = () => {
   const {
+    systemStatus,
+    telemetry,
+    wsTelemetryConnected,
     activeSiteId,
     activeAttachment,
     zones,
     switchSite,
     switchAttachment,
+    switchNavEngine,
     refreshZones,
     refreshMap,
     startQuickMission,
@@ -41,6 +52,47 @@ export const ZonesModuleView: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [swapping, setSwapping] = useState<AttachmentType | null>(null);
+  const [switchingNav, setSwitchingNav] = useState<NavEngine | null>(null);
+
+  const navEngine: NavEngine = wsTelemetryConnected
+    ? telemetry.robot.nav_engine
+    : systemStatus.nav_engine || 'python_a_star';
+  const nav2WslConnected = wsTelemetryConnected
+    ? Boolean(telemetry.robot.nav2_wsl_connected)
+    : Boolean(systemStatus.nav2_wsl_connected);
+  const navFallbackActive = navEngine === 'ros2_nav2' && !nav2WslConnected;
+  const augerLoadPct = Math.round(
+    Math.max(
+      0,
+      Math.min(
+        100,
+        wsTelemetryConnected ? telemetry.robot.auger_load_pct : systemStatus.auger_load_pct ?? 0
+      )
+    )
+  );
+  const augerOverload = augerLoadPct > 85;
+  const deepSnowMode = wsTelemetryConnected
+    ? telemetry.robot.deep_snow_mode
+    : systemStatus.deep_snow_mode || 'normal';
+  const deepSnowHazards = wsTelemetryConnected
+    ? telemetry.robot.deep_snow_hazards
+    : systemStatus.deep_snow_hazards;
+  const crowdCount = wsTelemetryConnected
+    ? telemetry.robot.crowd_count
+    : systemStatus.crowd_count ?? 0;
+  const chuteSafetyOverride = wsTelemetryConnected
+    ? Boolean(telemetry.robot.chute_safety_override)
+    : Boolean(systemStatus.chute_safety_override);
+
+  const handleNavEngineSwitch = async (engine: NavEngine) => {
+    if (switchingNav !== null) return;
+    setSwitchingNav(engine);
+    try {
+      await switchNavEngine(engine);
+    } finally {
+      setSwitchingNav(null);
+    }
+  };
 
   useEffect(() => {
     const sorted = [...zones].sort((a, b) => a.order_index - b.order_index || a.priority - b.priority);
@@ -283,6 +335,177 @@ export const ZonesModuleView: React.FC = () => {
             </div>
           );
         })}
+      </section>
+
+      {/* Stage 5: Navigation Engine Switcher + Auger Load / Deep Snow / Crowd Safety Panel */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Card A: Navigation Engine (Python A* / ROS 2 Nav2 WSL2) */}
+        <div className="scada-card rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Navigation className="w-4 h-4 text-cyan-400 shrink-0" />
+              <h2 className="text-sm font-bold text-white">Навигационный движок</h2>
+            </div>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold whitespace-nowrap ${
+                nav2WslConnected
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200'
+                  : navFallbackActive
+                    ? 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                    : 'bg-slate-800/90 border-slate-700 text-slate-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  nav2WslConnected
+                    ? 'bg-emerald-400 animate-pulse'
+                    : navFallbackActive
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-slate-500'
+                }`}
+              />
+              <span>
+                {nav2WslConnected
+                  ? 'WSL2 Nav2 · Подключён'
+                  : navFallbackActive
+                    ? 'WSL2 офлайн · Резерв A*'
+                    : 'WSL2 · Ожидание (Standby)'}
+              </span>
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2" role="group" aria-label="Выбор навигационного движка">
+            {(['python_a_star', 'ros2_nav2'] as NavEngine[]).map((eng) => {
+              const active = navEngine === eng;
+              const isNav2 = eng === 'ros2_nav2';
+              return (
+                <button
+                  key={eng}
+                  type="button"
+                  disabled={switchingNav !== null}
+                  onClick={() => void handleNavEngineSwitch(eng)}
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition-all ${
+                    active
+                      ? isNav2
+                        ? nav2WslConnected
+                          ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-100 shadow-glowEmerald'
+                          : 'bg-amber-600/20 border-amber-400/55 text-amber-100'
+                        : 'bg-cyan-600/25 border-cyan-400/55 text-cyan-100 shadow-glowCyan'
+                      : 'bg-slate-900/90 hover:bg-slate-800 border-slate-800 text-slate-300'
+                  }`}
+                >
+                  {switchingNav === eng && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{NAV_ENGINE_META[eng].short}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <p className="text-xs text-slate-400 leading-snug">
+            {NAV_ENGINE_META[navEngine].desc}
+          </p>
+        </div>
+
+        {/* Card B: Auger Load Gauge + Deep Snow Mode + Chute Safety + Crowd Count */}
+        <div className="scada-card rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2">
+              <Gauge
+                className={`w-4 h-4 shrink-0 ${
+                  augerOverload ? 'text-red-400 animate-pulse' : 'text-violet-400'
+                }`}
+              />
+              <h2 className="text-sm font-bold text-white">
+                Нагрузка шнека, глубокий снег и толпа
+              </h2>
+            </div>
+            <span
+              className={`font-mono-num text-sm font-extrabold ${
+                augerOverload ? 'text-red-300' : augerLoadPct >= 65 ? 'text-amber-300' : 'text-violet-200'
+              }`}
+            >
+              {augerLoadPct}%
+            </span>
+          </div>
+
+          {/* Auger Load Gauge with 85% Warning Threshold Tick */}
+          <div className="space-y-1">
+            <div className="relative h-2.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  augerOverload
+                    ? 'bg-gradient-to-r from-amber-500 to-red-500'
+                    : augerLoadPct >= 65
+                      ? 'bg-gradient-to-r from-violet-500 to-amber-400'
+                      : 'bg-gradient-to-r from-sky-400 to-violet-500'
+                }`}
+                style={{ width: `${augerLoadPct}%` }}
+              />
+              <div
+                className="absolute top-0 bottom-0 w-0.5 bg-red-300/90"
+                style={{ left: '85%' }}
+                title="Порог перегрузки шнека: 85%"
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px]">
+              <span className={augerOverload ? 'text-red-300 font-semibold' : 'text-slate-400'}>
+                {augerOverload
+                  ? 'Перегрузка шнека (>85%) — снижение подачи'
+                  : 'Нагрузка шнека (порог предупреждения 85%)'}
+              </span>
+              <span className="font-mono-num text-slate-400">
+                Очагов снега: {deepSnowHazards.length}
+              </span>
+            </div>
+          </div>
+
+          {/* Stage 5 Status Badges Row */}
+          <div className="flex items-center gap-2 flex-wrap pt-0.5">
+            {/* Deep Snow Mode Badge */}
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${DEEP_SNOW_MODE_META[deepSnowMode].badgeClass}`}
+            >
+              {deepSnowMode !== 'normal' ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Snowflake className="w-3.5 h-3.5 shrink-0 text-sky-300" />
+              )}
+              <span>{DEEP_SNOW_MODE_META[deepSnowMode].ru}</span>
+            </span>
+
+            {/* Chute Safety Auto-Deflect Badge */}
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${
+                chuteSafetyOverride
+                  ? 'bg-amber-500/20 border-amber-400/55 text-amber-100'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-300'
+              }`}
+            >
+              <ShieldAlert
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  chuteSafetyOverride ? 'text-cyan-300' : 'text-slate-400'
+                }`}
+              />
+              <span>
+                {chuteSafetyOverride
+                  ? `Автоотворот жёлоба (${Math.round(telemetry.robot.chute_angle_deg)}°)`
+                  : `Жёлоб штатно (${Math.round(telemetry.robot.chute_angle_deg)}°)`}
+              </span>
+            </span>
+
+            {/* Crowd Count Badge */}
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold font-mono-num ${
+                crowdCount > 0
+                  ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
+                  : 'bg-slate-800/80 border-slate-700 text-slate-300'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 shrink-0" />
+              <span>Толпа: {crowdCount} чел.</span>
+            </span>
+          </div>
+        </div>
       </section>
 
       {/* Sim-to-Real Base & Perception ROS 2 Reference Strip */}

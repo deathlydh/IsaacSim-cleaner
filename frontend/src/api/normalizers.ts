@@ -9,6 +9,8 @@ import type {
   AttachmentType,
   CleaningMode,
   CoverageCellItem,
+  DeepSnowHazard,
+  DeepSnowMode,
   DemoScenario,
   IncidentKind,
   IncidentRecord,
@@ -18,7 +20,9 @@ import type {
   MissionRecord,
   MissionReportDetail,
   MissionState,
+  NavEngine,
   OperatorStatus,
+  PedestrianTelemetry,
   ServiceCycleRecord,
   SiteId,
   StaticObstacle,
@@ -98,6 +102,48 @@ function normMissionState(v: unknown): MissionState {
   return s in MISSION_STATE_META ? s : 'idle';
 }
 
+function normNavEngine(v: unknown): NavEngine {
+  return v === 'ros2_nav2' ? 'ros2_nav2' : 'python_a_star';
+}
+
+function normDeepSnowMode(v: unknown): DeepSnowMode {
+  if (v === 'deep_snow_bite' || v === 'deep_snow_wall' || v === 'normal') return v;
+  return 'normal';
+}
+
+function normPedestrians(raw: unknown): PedestrianTelemetry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item, idx) => {
+    const o = asObj(item);
+    return {
+      id: asStr(o.id, `ped_${idx + 1}`),
+      x: asNum(o.x, 0),
+      y: asNum(o.y, 0),
+      yaw_deg: asNum(o.yaw_deg, 0),
+      distance_m:
+        o.distance_m !== null && o.distance_m !== undefined ? asNum(o.distance_m) : null,
+      active: asBool(o.active, true),
+    };
+  });
+}
+
+function normDeepSnowHazards(raw: unknown): DeepSnowHazard[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item, idx) => {
+    const o = asObj(item);
+    const depth = asNum(o.depth_m, 0.5);
+    const rawKind = asStr(o.kind, depth >= 0.8 ? 'wall' : 'drift');
+    return {
+      id: asStr(o.id, `deep_snow_${idx + 1}`),
+      x: asNum(o.x, 0),
+      y: asNum(o.y, 0),
+      radius_m: asNum(o.radius_m, 1.15),
+      depth_m: depth,
+      kind: rawKind === 'wall' || rawKind === 'deep_snow_wall' ? 'wall' : 'drift',
+    };
+  });
+}
+
 function normIncidentKind(v: unknown): IncidentKind {
   const s = asStr(v, 'dry_snow');
   if (
@@ -107,7 +153,9 @@ function normIncidentKind(v: unknown): IncidentKind {
     s === 'dry_trash' ||
     s === 'wet_hazard' ||
     s === 'large_obstacle' ||
-    s === 'sensor_snow_fouled'
+    s === 'sensor_snow_fouled' ||
+    s === 'deep_snow_wall' ||
+    s === 'deferred_crowd'
   ) {
     return s;
   }
@@ -159,6 +207,12 @@ export function normalizeSystemStatus(raw: unknown): SystemStatus {
     ? asNum(o.active_mission_id, 0) || null
     : null;
 
+  const navEngine = normNavEngine(o.nav_engine);
+  const requestedNavEngine = normNavEngine(o.requested_nav_engine ?? navEngine);
+  const nav2WslConnected = asBool(o.nav2_wsl_connected, false);
+  const pedestrians = normPedestrians(o.pedestrians);
+  const deepSnowHazards = normDeepSnowHazards(o.deep_snow_hazards);
+
   return {
     ok: asBool(o.ok, true),
     backend_ready: asBool(o.backend_ready, asBool(o.ok, true)),
@@ -175,6 +229,19 @@ export function normalizeSystemStatus(raw: unknown): SystemStatus {
     active_user: activeUser,
     outbox_pending: asNum(o.outbox_pending, 0),
     active_mission_id: missionId,
+    nav_engine: navEngine,
+    requested_nav_engine: requestedNavEngine,
+    nav2_wsl_connected: nav2WslConnected,
+    nav_fallback_active: asBool(
+      o.nav_fallback_active,
+      requestedNavEngine === 'ros2_nav2' && !nav2WslConnected
+    ),
+    auger_load_pct: Math.max(0, Math.min(100, asNum(o.auger_load_pct, 0))),
+    deep_snow_mode: normDeepSnowMode(o.deep_snow_mode),
+    crowd_count: Math.max(0, Math.min(5, asNum(o.crowd_count, pedestrians.filter((p) => p.active).length))),
+    chute_safety_override: asBool(o.chute_safety_override, false),
+    pedestrians,
+    deep_snow_hazards: deepSnowHazards,
   };
 }
 
@@ -249,6 +316,23 @@ export function normalizeTelemetry(raw: unknown): TelemetryFrame {
           : null,
       lidar_points: normPoints(r.lidar_points),
       active_path: normPoints(r.active_path),
+      auger_load_pct: Math.max(0, Math.min(100, asNum(r.auger_load_pct, 0))),
+      deep_snow_mode: normDeepSnowMode(r.deep_snow_mode),
+      crowd_count: Math.max(
+        0,
+        Math.min(
+          5,
+          asNum(
+            r.crowd_count,
+            normPedestrians(r.pedestrians).filter((p) => p.active).length
+          )
+        )
+      ),
+      chute_safety_override: asBool(r.chute_safety_override, false),
+      nav_engine: normNavEngine(r.nav_engine),
+      nav2_wsl_connected: asBool(r.nav2_wsl_connected, false),
+      pedestrians: normPedestrians(r.pedestrians),
+      deep_snow_hazards: normDeepSnowHazards(r.deep_snow_hazards),
     },
     resources: {
       battery_pct: asNum(res.battery_pct, 92),
@@ -573,9 +657,9 @@ export function normalizeDemoScenarios(raw: unknown): DemoScenario[] {
     const rawSite = asStr(o.site_id, fb?.site_id ?? 'street_plaza');
     return {
       id,
-      title: asStr(o.title, asStr(o.name, fb?.title ?? id)),
+      title: asStr(o.title, asStr(o.title_ru, asStr(o.name, fb?.title ?? id))),
       subtitle: asStr(o.subtitle, fb?.subtitle ?? ''),
-      description: asStr(o.description, fb?.description ?? ''),
+      description: asStr(o.description, asStr(o.description_ru, fb?.description ?? '')),
       site_id: rawSite === 'campus_hall' ? 'campus_hall' : rawSite === 'any' ? 'any' : 'street_plaza',
       attachment_type:
         o.attachment_type === 'snow_plow_auger' || o.attachment_type === 'indoor_vacuum'

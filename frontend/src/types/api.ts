@@ -4,6 +4,8 @@ export type AdapterMode = 'mock' | 'isaac' | 'real_cleanbot';
 export type SiteId = 'street_plaza' | 'campus_hall';
 export type AttachmentType = 'snow_plow_auger' | 'indoor_vacuum';
 export type LightingPreset = 'day' | 'dusk' | 'night';
+export type NavEngine = 'python_a_star' | 'ros2_nav2';
+export type DeepSnowMode = 'normal' | 'deep_snow_bite' | 'deep_snow_wall';
 
 export type CleaningMode =
   | 'idle'
@@ -39,7 +41,9 @@ export type IncidentKind =
   | 'dry_trash'
   | 'wet_hazard'
   | 'large_obstacle'
-  | 'sensor_snow_fouled';
+  | 'sensor_snow_fouled'
+  | 'deep_snow_wall'
+  | 'deferred_crowd';
 
 export type ActionTaken =
   | 'cleared_plow'
@@ -59,6 +63,24 @@ export interface ActiveUser {
   role: string;
 }
 
+export interface PedestrianTelemetry {
+  id: string;
+  x: number;
+  y: number;
+  yaw_deg: number;
+  distance_m: number | null;
+  active: boolean;
+}
+
+export interface DeepSnowHazard {
+  id: string;
+  x: number;
+  y: number;
+  radius_m: number;
+  depth_m: number;
+  kind: 'drift' | 'wall';
+}
+
 export interface SystemStatus {
   ok: boolean;
   backend_ready: boolean;
@@ -75,6 +97,46 @@ export interface SystemStatus {
   active_user: ActiveUser;
   outbox_pending: number;
   active_mission_id: number | null;
+  nav_engine: NavEngine;
+  requested_nav_engine: NavEngine;
+  nav2_wsl_connected: boolean;
+  nav_fallback_active: boolean;
+  auger_load_pct: number;
+  deep_snow_mode: DeepSnowMode;
+  crowd_count: number;
+  chute_safety_override: boolean;
+  pedestrians: PedestrianTelemetry[];
+  deep_snow_hazards: DeepSnowHazard[];
+}
+
+export interface NavEngineResponse {
+  ok: boolean;
+  nav_engine: NavEngine;
+  requested_nav_engine: NavEngine;
+  nav2_wsl_connected: boolean;
+  fallback_active: boolean;
+  message: string;
+}
+
+export interface IsaacCrowdResponse {
+  ok: boolean;
+  action: 'spawn' | 'clear';
+  crowd_count: number;
+  pedestrians: PedestrianTelemetry[];
+  isaac_synced: boolean;
+  message: string;
+}
+
+export interface IsaacDeepSnowResponse {
+  ok: boolean;
+  action: 'spawn' | 'clear';
+  kind: 'drift' | 'wall';
+  depth_m: number;
+  x: number | null;
+  y: number | null;
+  hazards: DeepSnowHazard[];
+  isaac_synced: boolean;
+  message: string;
 }
 
 export type IsaacSpawnKind =
@@ -141,6 +203,14 @@ export interface RobotTelemetry {
   obstacle_distance_m: number | null;
   lidar_points: [number, number][];
   active_path: [number, number][];
+  auger_load_pct: number;
+  deep_snow_mode: DeepSnowMode;
+  crowd_count: number;
+  chute_safety_override: boolean;
+  nav_engine: NavEngine;
+  nav2_wsl_connected: boolean;
+  pedestrians: PedestrianTelemetry[];
+  deep_snow_hazards: DeepSnowHazard[];
 }
 
 export interface ResourcesTelemetry {

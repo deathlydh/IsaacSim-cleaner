@@ -1,7 +1,9 @@
 """SystemManager: coordinates active HAL mode, site/module swaps, lighting, and Isaac Sim auto-watch."""
 from __future__ import annotations
 
+import inspect
 import math
+import os
 import socket
 import threading
 from typing import Any
@@ -14,6 +16,32 @@ from adapters.sim_cleaner import SimCleanerAdapter
 from backend.database import DataService
 from mission._fallbacks import CV_REAL_LOADED, PLANNER_REAL_LOADED, SIM_REAL_LOADED, load_site_config
 from mission.manager import MissionManager
+
+try:
+    from adapters.ros2_nav2_bridge import Ros2Nav2Bridge  # type: ignore[import-not-found]
+except ImportError:
+    Ros2Nav2Bridge = None  # type: ignore[assignment]
+
+
+VALID_NAV_ENGINES = ("python_a_star", "ros2_nav2")
+VALID_DEEP_SNOW_MODES = ("normal", "deep_snow_bite", "deep_snow_wall")
+
+
+def _call_adapter_hook(fn: Any, **kwargs: Any) -> Any:
+    """Call an optional adapter/bridge method passing only kwargs accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_var_kw:
+        return fn(**kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(**filtered)
+
+
+def _wrap_angle_deg(angle: float) -> float:
+    return (float(angle) + 180.0) % 360.0 - 180.0
 
 
 class SystemManager:
@@ -30,6 +58,7 @@ class SystemManager:
         auto_isaac: bool = False,
         auto_monitor_interval_s: float = 2.0,
         probe_timeout_s: float = 0.35,
+        initial_nav_engine: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.db = db
@@ -48,6 +77,25 @@ class SystemManager:
         self._isaac_auto_switched: bool = False
         self._auto_switch_attempted_online: bool = False
         self._pedestrian_running: bool = False
+
+        raw_nav = (initial_nav_engine or os.environ.get("CLEANBOT_NAV_ENGINE", "python_a_star")).strip().lower()
+        eff_nav = raw_nav if raw_nav in VALID_NAV_ENGINES else "python_a_star"
+        self._nav_engine: str = eff_nav
+        self._requested_nav_engine: str = eff_nav
+        self._nav2_wsl_connected: bool = False
+        self._nav2_bridge: Any | None = None
+        if Ros2Nav2Bridge is not None:
+            try:
+                self._nav2_bridge = Ros2Nav2Bridge()
+            except Exception:
+                self._nav2_bridge = None
+
+        self._crowd_pedestrians: list[dict[str, Any]] = []
+        self._crowd_managed_locally: bool = False
+        self._deep_snow_hazards: list[dict[str, Any]] = []
+        self._deep_snow_managed_locally: bool = False
+
+        self._apply_nav_engine_to_adapters(eff_nav)
 
         self._last_probe: dict[str, Any] = {
             "reachable": False,
@@ -238,6 +286,287 @@ class SystemManager:
             )
         return True
 
+    def _apply_nav_engine_to_adapters(self, nav_engine: str) -> None:
+        for obj in (self.mock_adapter, self.sim_adapter, self.real_adapter, self.mission_manager):
+            fn = getattr(obj, "set_nav_engine", None)
+            if callable(fn):
+                try:
+                    _call_adapter_hook(fn, nav_engine=nav_engine, engine=nav_engine)
+                except Exception:
+                    pass
+
+    def _probe_nav2_bridge(self) -> bool:
+        """Probe optional WSL2 ROS 2 Nav2 bridge without crashing when module or relay is absent."""
+        candidates: list[Any] = []
+        ad = self.active_adapter
+        for attr in ("probe_nav2", "probe_nav2_bridge"):
+            fn = getattr(ad, attr, None)
+            if callable(fn):
+                candidates.append(fn)
+        ad_bridge = getattr(ad, "nav2_bridge", None)
+        if ad_bridge is not None and callable(getattr(ad_bridge, "probe", None)):
+            candidates.append(ad_bridge.probe)
+        if self._nav2_bridge is not None and callable(getattr(self._nav2_bridge, "probe", None)):
+            candidates.append(self._nav2_bridge.probe)
+
+        for probe_fn in candidates:
+            try:
+                res = _call_adapter_hook(probe_fn, timeout_s=self._probe_timeout_s)
+                if isinstance(res, bool):
+                    return res
+                if isinstance(res, dict):
+                    return bool(res.get("connected", res.get("reachable", res.get("ok", False))))
+                return bool(res)
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
+    def _normalize_pedestrians(raw_items: Any, pose: Any | None = None) -> list[dict[str, Any]]:
+        if not isinstance(raw_items, (list, tuple)):
+            return []
+        rx = float(getattr(pose, "x", 0.0)) if pose is not None else None
+        ry = float(getattr(pose, "y", 0.0)) if pose is not None else None
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items):
+            if isinstance(item, dict):
+                pid = str(item.get("id") or f"ped_{idx + 1}")
+                px = float(item.get("x", 0.0))
+                py = float(item.get("y", 0.0))
+                yaw = float(item.get("yaw_deg", 0.0))
+                dist_raw = item.get("distance_m")
+                active = bool(item.get("active", True))
+            else:
+                pid = str(getattr(item, "id", f"ped_{idx + 1}"))
+                px = float(getattr(item, "x", 0.0))
+                py = float(getattr(item, "y", 0.0))
+                yaw = float(getattr(item, "yaw_deg", 0.0))
+                dist_raw = getattr(item, "distance_m", None)
+                active = bool(getattr(item, "active", True))
+            if dist_raw is not None:
+                dist: float | None = round(float(dist_raw), 2)
+            elif rx is not None and ry is not None:
+                dist = round(math.hypot(px - rx, py - ry), 2)
+            else:
+                dist = None
+            out.append({
+                "id": pid,
+                "x": round(px, 3),
+                "y": round(py, 3),
+                "yaw_deg": round(yaw, 2),
+                "distance_m": dist,
+                "active": active,
+            })
+        return out
+
+    @staticmethod
+    def _normalize_deep_snow_hazards(raw_items: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_items, (list, tuple)):
+            return []
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_items):
+            if isinstance(item, dict):
+                hid = str(item.get("id") or f"deep_snow_{idx + 1}")
+                hx = float(item.get("x", 0.0))
+                hy = float(item.get("y", 0.0))
+                radius_m = float(item.get("radius_m", 1.15))
+                depth_m = float(item.get("depth_m", 0.50))
+                raw_kind = str(item.get("kind") or ("wall" if depth_m >= 0.80 else "drift")).strip().lower()
+            else:
+                hid = str(getattr(item, "id", f"deep_snow_{idx + 1}"))
+                hx = float(getattr(item, "x", 0.0))
+                hy = float(getattr(item, "y", 0.0))
+                radius_m = float(getattr(item, "radius_m", 1.15))
+                depth_m = float(getattr(item, "depth_m", 0.50))
+                raw_kind = str(getattr(item, "kind", "wall" if depth_m >= 0.80 else "drift")).strip().lower()
+            kind = "wall" if raw_kind in ("wall", "deep_snow_wall") else "drift"
+            out.append({
+                "id": hid,
+                "x": round(hx, 3),
+                "y": round(hy, 3),
+                "radius_m": round(max(0.2, radius_m), 2),
+                "depth_m": round(max(0.05, depth_m), 2),
+                "kind": kind,
+            })
+        return out
+
+    def _collect_stage5_telemetry_unlocked(
+        self,
+        tel: Any,
+        robot_dict: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Defensively resolve all Stage 5 telemetry fields from adapter/telemetry + local SystemManager state."""
+        r = robot_dict or {}
+        pose = getattr(tel, "pose", None)
+        ad = self.active_adapter
+
+        # 1. Pedestrians & crowd_count
+        raw_peds = r.get("pedestrians")
+        if not isinstance(raw_peds, list) or len(raw_peds) == 0:
+            tel_peds = getattr(tel, "pedestrians", None)
+            if isinstance(tel_peds, (list, tuple)) and len(tel_peds) > 0:
+                raw_peds = tel_peds
+            else:
+                getter = getattr(ad, "get_pedestrians", None)
+                if callable(getter):
+                    try:
+                        got = getter()
+                        if isinstance(got, (list, tuple)) and len(got) > 0:
+                            raw_peds = got
+                    except Exception:
+                        pass
+
+        if isinstance(raw_peds, (list, tuple)) and len(raw_peds) > 0:
+            pedestrians = self._normalize_pedestrians(raw_peds, pose)
+            peds_from_adapter = True
+        elif self._crowd_managed_locally and self._crowd_pedestrians:
+            # Recompute distance_m dynamically against current robot pose
+            peds_copy = [dict(p, distance_m=None) for p in self._crowd_pedestrians]
+            pedestrians = self._normalize_pedestrians(peds_copy, pose)
+            peds_from_adapter = False
+        else:
+            pedestrians = []
+            peds_from_adapter = False
+
+        raw_crowd = r.get("crowd_count") if "crowd_count" in r else getattr(tel, "crowd_count", None)
+        active_ped_count = sum(1 for p in pedestrians if p.get("active", True))
+        if peds_from_adapter and raw_crowd is not None:
+            crowd_count = max(0, min(5, int(raw_crowd)))
+        elif not peds_from_adapter and active_ped_count > 0:
+            crowd_count = max(0, min(5, active_ped_count))
+        elif raw_crowd is not None:
+            crowd_count = max(0, min(5, int(raw_crowd)))
+        else:
+            crowd_count = max(0, min(5, active_ped_count))
+
+        # 2. Deep snow hazards
+        raw_hazards = r.get("deep_snow_hazards")
+        if not isinstance(raw_hazards, list) or len(raw_hazards) == 0:
+            tel_hazards = getattr(tel, "deep_snow_hazards", None)
+            if isinstance(tel_hazards, (list, tuple)) and len(tel_hazards) > 0:
+                raw_hazards = tel_hazards
+            else:
+                h_getter = getattr(ad, "get_deep_snow_hazards", None)
+                if callable(h_getter):
+                    try:
+                        got_h = h_getter()
+                        if isinstance(got_h, (list, tuple)) and len(got_h) > 0:
+                            raw_hazards = got_h
+                    except Exception:
+                        pass
+
+        if isinstance(raw_hazards, (list, tuple)) and len(raw_hazards) > 0:
+            deep_snow_hazards = self._normalize_deep_snow_hazards(raw_hazards)
+        elif self._deep_snow_managed_locally and self._deep_snow_hazards:
+            deep_snow_hazards = self._normalize_deep_snow_hazards(self._deep_snow_hazards)
+        else:
+            deep_snow_hazards = []
+
+        # 3. deep_snow_mode
+        raw_dsm = r.get("deep_snow_mode") if "deep_snow_mode" in r else getattr(tel, "deep_snow_mode", None)
+        if isinstance(raw_dsm, str) and raw_dsm in VALID_DEEP_SNOW_MODES:
+            deep_snow_mode = raw_dsm
+        else:
+            deep_snow_mode = "normal"
+            if pose is not None and deep_snow_hazards:
+                for hz in deep_snow_hazards:
+                    dist_h = math.hypot(float(hz["x"]) - float(pose.x), float(hz["y"]) - float(pose.y))
+                    if dist_h <= float(hz["radius_m"]) + 1.2:
+                        if hz["kind"] == "wall" or float(hz["depth_m"]) >= 0.80:
+                            deep_snow_mode = "deep_snow_wall"
+                            break
+                        deep_snow_mode = "deep_snow_bite"
+
+        # 4. auger_load_pct
+        raw_auger_load = r.get("auger_load_pct") if "auger_load_pct" in r else getattr(tel, "auger_load_pct", None)
+        if raw_auger_load is not None:
+            auger_load_pct = round(max(0.0, min(100.0, float(raw_auger_load))), 1)
+        else:
+            if getattr(tel, "attachment_type", "") == "snow_plow_auger" and bool(getattr(tel, "auger_active", False)):
+                base_load = float(getattr(getattr(tel, "resources", None), "blade_snow_load_pct", 0.0))
+                if deep_snow_mode == "deep_snow_wall":
+                    base_load = max(base_load, 92.0)
+                elif deep_snow_mode == "deep_snow_bite":
+                    base_load = max(base_load, 78.0)
+                auger_load_pct = round(max(0.0, min(100.0, base_load)), 1)
+            else:
+                auger_load_pct = 0.0
+
+        # 5. chute_safety_override
+        raw_chute_ovr = (
+            r.get("chute_safety_override")
+            if "chute_safety_override" in r
+            else getattr(tel, "chute_safety_override", None)
+        )
+        if isinstance(raw_chute_ovr, bool):
+            chute_safety_override = raw_chute_ovr
+        else:
+            chute_safety_override = False
+            if (
+                pose is not None
+                and getattr(tel, "attachment_type", "") == "snow_plow_auger"
+                and pedestrians
+            ):
+                throw_world_deg = float(pose.yaw_deg) + float(getattr(tel, "chute_angle_deg", 45.0))
+                for ped in pedestrians:
+                    if not ped.get("active", True):
+                        continue
+                    dx = float(ped["x"]) - float(pose.x)
+                    dy = float(ped["y"]) - float(pose.y)
+                    dist_p = math.hypot(dx, dy)
+                    if dist_p <= 4.5:
+                        bearing_deg = math.degrees(math.atan2(dy, dx))
+                        if abs(_wrap_angle_deg(bearing_deg - throw_world_deg)) <= 35.0:
+                            chute_safety_override = True
+                            break
+
+        # 6. nav_engine & nav2_wsl_connected
+        raw_nav = r.get("nav_engine") if "nav_engine" in r else getattr(tel, "nav_engine", None)
+        if isinstance(raw_nav, str) and raw_nav in VALID_NAV_ENGINES:
+            nav_engine = raw_nav
+        else:
+            nav_engine = self._nav_engine
+
+        raw_wsl = (
+            r.get("nav2_wsl_connected")
+            if "nav2_wsl_connected" in r
+            else getattr(tel, "nav2_wsl_connected", None)
+        )
+        if isinstance(raw_wsl, bool):
+            nav2_wsl_connected = raw_wsl or self._nav2_wsl_connected
+        else:
+            nav2_wsl_connected = bool(self._nav2_wsl_connected)
+
+        return {
+            "auger_load_pct": auger_load_pct,
+            "deep_snow_mode": deep_snow_mode,
+            "crowd_count": crowd_count,
+            "chute_safety_override": chute_safety_override,
+            "nav_engine": nav_engine,
+            "nav2_wsl_connected": nav2_wsl_connected,
+            "pedestrians": pedestrians,
+            "deep_snow_hazards": deep_snow_hazards,
+        }
+
+    def get_telemetry_payload(self) -> dict[str, Any]:
+        """Return enriched WS/REST telemetry payload guaranteed to include all Stage 5 fields."""
+        payload = self.mission_manager.get_telemetry_payload()
+        with self._lock:
+            tel = self.active_adapter.get_telemetry()
+            robot_dict = payload.setdefault("robot", {})
+            stage5 = self._collect_stage5_telemetry_unlocked(tel, robot_dict)
+            robot_dict.update(stage5)
+        return payload
+
+    def clear_local_stage5_hazards(self) -> None:
+        """Clear locally managed crowd & deep snow hazards (e.g. on demo reset or site switch)."""
+        with self._lock:
+            self._crowd_pedestrians = []
+            self._crowd_managed_locally = False
+            self._deep_snow_hazards = []
+            self._deep_snow_managed_locally = False
+            self._pedestrian_running = False
+
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             tel = self.active_adapter.get_telemetry()
@@ -249,6 +578,10 @@ class SystemManager:
                 and not self._isaac_connected
                 and not self._user_pinned_mock
                 and self._active_mode == "mock"
+            )
+            stage5 = self._collect_stage5_telemetry_unlocked(tel)
+            nav_fallback_active = bool(
+                self._requested_nav_engine == "ros2_nav2" and not stage5["nav2_wsl_connected"]
             )
             return {
                 "ok": True,
@@ -262,7 +595,7 @@ class SystemManager:
                 "auto_isaac_watching": watching,
                 "isaac_auto_switched": bool(self._isaac_auto_switched),
                 "user_pinned_mock": bool(self._user_pinned_mock),
-                "pedestrian_running": bool(self._pedestrian_running),
+                "pedestrian_running": bool(self._pedestrian_running or stage5["crowd_count"] > 0),
                 "active_mode": self._active_mode,
                 "active_site_id": tel.site_id,
                 "active_attachment_type": tel.attachment_type,
@@ -271,6 +604,16 @@ class SystemManager:
                 "outbox_pending": self.mission_manager.outbox.pending_count(),
                 "active_mission_id": self.mission_manager.get_active_mission_id(),
                 "isaac_probe": dict(self._last_probe),
+                "nav_engine": stage5["nav_engine"],
+                "requested_nav_engine": self._requested_nav_engine,
+                "nav2_wsl_connected": stage5["nav2_wsl_connected"],
+                "nav_fallback_active": nav_fallback_active,
+                "auger_load_pct": stage5["auger_load_pct"],
+                "deep_snow_mode": stage5["deep_snow_mode"],
+                "crowd_count": stage5["crowd_count"],
+                "chute_safety_override": stage5["chute_safety_override"],
+                "pedestrians": stage5["pedestrians"],
+                "deep_snow_hazards": stage5["deep_snow_hazards"],
             }
 
     def set_mode(self, mode: str, *, manual: bool = True, actor: str | None = None) -> dict[str, Any]:
@@ -326,6 +669,12 @@ class SystemManager:
             set_light = getattr(target, "set_lighting", None)
             if callable(set_light):
                 set_light(cur_lighting)
+            set_nav = getattr(target, "set_nav_engine", None)
+            if callable(set_nav):
+                try:
+                    _call_adapter_hook(set_nav, nav_engine=self._nav_engine, engine=self._nav_engine)
+                except Exception:
+                    pass
             self._active_mode = mode
             self.mission_manager.set_adapter(target)
             eff_actor = actor or self.db.get_active_user()["username"]
@@ -348,6 +697,11 @@ class SystemManager:
             self.active_adapter.set_site(site_id)
             matching_att = str(cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
             self.active_adapter.set_attachment(matching_att)
+            self._crowd_pedestrians = []
+            self._crowd_managed_locally = False
+            self._deep_snow_hazards = []
+            self._deep_snow_managed_locally = False
+            self._pedestrian_running = False
             self.db.set_active_site(site_id)
             self.db.record_event(
                 category="system",
@@ -583,6 +937,422 @@ class SystemManager:
                     if isaac_synced
                     else f"Объект {kind_s} добавлен на карту Mock-стенда ({eff_x:.1f}, {eff_y:.1f})"
                 ),
+            }
+
+    def set_nav_engine(self, nav_engine: str) -> dict[str, Any]:
+        """Switch navigation engine between built-in Python A* and WSL2 ROS 2 Nav2 with clean fallback."""
+        req = str(nav_engine).strip().lower()
+        if req not in VALID_NAV_ENGINES:
+            raise ValueError(f"Unsupported nav_engine: {nav_engine!r}. Valid: {VALID_NAV_ENGINES}")
+
+        connected = self._probe_nav2_bridge()
+        with self._lock:
+            self._nav2_wsl_connected = bool(connected)
+            self._requested_nav_engine = req
+            self._nav_engine = req
+            self._apply_nav_engine_to_adapters(req)
+
+            fallback_active = bool(req == "ros2_nav2" and not connected)
+            if req == "python_a_star":
+                msg = "Навигационный движок переключён на встроенный Python A*"
+            elif connected:
+                msg = "Активен навигационный стек ROS 2 Nav2 (WSL2 подключён)"
+            else:
+                msg = (
+                    "ROS 2 Nav2 (WSL2) недоступен — выбран режим ros2_nav2 "
+                    "с автоматическим резервом Python A*"
+                )
+
+            actor = self.db.get_active_user()["username"]
+            self.db.record_event(
+                category="system",
+                severity="warning" if fallback_active else "info",
+                code="NAV_ENGINE_CHANGED",
+                message=msg,
+                actor=actor,
+                payload={
+                    "nav_engine": self._nav_engine,
+                    "requested_nav_engine": self._requested_nav_engine,
+                    "nav2_wsl_connected": bool(connected),
+                    "fallback_active": fallback_active,
+                },
+            )
+            return {
+                "ok": True,
+                "nav_engine": self._nav_engine,
+                "requested_nav_engine": self._requested_nav_engine,
+                "nav2_wsl_connected": bool(connected),
+                "fallback_active": fallback_active,
+                "message": msg,
+            }
+
+    def control_isaac_crowd(
+        self,
+        action: str,
+        *,
+        count: int = 4,
+        zone_id: str | None = "E1",
+        speed_mps: float | None = 0.9,
+    ) -> dict[str, Any]:
+        """Spawn (1..5 pedestrians) or clear campus crowd in Isaac Sim (:8227) and/or Mock stand."""
+        act = str(action).strip().lower()
+        if act not in ("spawn", "clear"):
+            raise ValueError(f"Unsupported crowd action: {action!r}")
+
+        with self._lock:
+            tel = self.active_adapter.get_telemetry()
+            site_cfg = load_site_config(tel.site_id)
+            zones = site_cfg.get("zones", [])
+            eff_zone_cfg = next((z for z in zones if z.get("id") == zone_id), None) or (zones[0] if zones else None)
+            eff_zone_id = str(eff_zone_cfg["id"]) if eff_zone_cfg else (zone_id or "E1")
+            eff_count = max(1, min(5, int(count))) if act == "spawn" else 0
+            eff_speed = round(max(0.2, min(2.5, float(speed_mps))), 2) if speed_mps is not None else 0.9
+
+            isaac_synced = False
+            adapter_handled_crowd = False
+
+            if act == "spawn":
+                # Build deterministic well-spaced pedestrians inside target zone for fallback/UI parity
+                rect = eff_zone_cfg.get("rect_m", [-14.0, -5.0, -8.0, 2.0]) if eff_zone_cfg else [-14.0, -5.0, -8.0, 2.0]
+                cx = (float(rect[0]) + float(rect[2])) * 0.5
+                cy = (float(rect[1]) + float(rect[3])) * 0.5
+                span_x = max(2.0, (float(rect[2]) - float(rect[0])) * 0.34)
+                span_y = max(1.8, (float(rect[3]) - float(rect[1])) * 0.34)
+                offsets = (
+                    (0.0, 0.0, 15.0),
+                    (-0.65, 0.45, -45.0),
+                    (0.65, -0.45, 135.0),
+                    (-0.55, -0.55, 60.0),
+                    (0.55, 0.55, -120.0),
+                )
+                generated_peds: list[dict[str, Any]] = []
+                for idx in range(eff_count):
+                    ox_f, oy_f, yaw = offsets[idx % len(offsets)]
+                    px = round(cx + ox_f * span_x, 2)
+                    py = round(cy + oy_f * span_y, 2)
+                    dist_m = round(math.hypot(px - float(tel.pose.x), py - float(tel.pose.y)), 2)
+                    generated_peds.append({
+                        "id": f"ped_{idx + 1}",
+                        "x": px,
+                        "y": py,
+                        "yaw_deg": yaw,
+                        "distance_m": dist_m,
+                        "active": True,
+                    })
+
+                if self._isaac_connected or self._active_mode == "isaac":
+                    sim_fn = getattr(self.sim_adapter, "spawn_crowd", None)
+                    if callable(sim_fn):
+                        res = _call_adapter_hook(
+                            sim_fn,
+                            count=eff_count,
+                            zone_id=eff_zone_id,
+                            speed_mps=eff_speed,
+                        )
+                        adapter_handled_crowd = True
+                        if isinstance(res, dict):
+                            isaac_synced = bool(res.get("isaac_synced", res.get("ok", False)))
+                        else:
+                            isaac_synced = bool(res)
+                    else:
+                        kit_resp = self.sim_adapter.kit.send_command(
+                            "spawn_crowd",
+                            {"count": eff_count, "zone_id": eff_zone_id, "speed_mps": eff_speed},
+                        )
+                        isaac_synced = bool(isinstance(kit_resp, dict) and kit_resp.get("ok"))
+                        if isaac_synced:
+                            self._isaac_connected = True
+
+                if self._active_mode == "mock" or not isaac_synced:
+                    mock_fn = getattr(self.mock_adapter, "spawn_crowd", None)
+                    if callable(mock_fn):
+                        _call_adapter_hook(
+                            mock_fn,
+                            count=eff_count,
+                            zone_id=eff_zone_id,
+                            speed_mps=eff_speed,
+                        )
+                        adapter_handled_crowd = True
+
+                # Check if active adapter already publishes live pedestrians; else use local fallback list
+                live_tel = self.active_adapter.get_telemetry()
+                live_peds = self._normalize_pedestrians(getattr(live_tel, "pedestrians", None), live_tel.pose)
+                if adapter_handled_crowd and live_peds:
+                    self._crowd_pedestrians = live_peds
+                    self._crowd_managed_locally = False
+                    eff_peds = live_peds
+                else:
+                    self._crowd_pedestrians = generated_peds
+                    self._crowd_managed_locally = True
+                    eff_peds = generated_peds
+
+                self._pedestrian_running = True
+                eff_crowd_count = max(0, min(5, len([p for p in eff_peds if p.get("active", True)])))
+                msg = (
+                    f"Толпа из {eff_crowd_count} пешеходов добавлена в зону {eff_zone_id} "
+                    f"({'Isaac Sim :8227' if isaac_synced else 'Mock-стенд'})"
+                )
+                self.db.record_event(
+                    category="operator",
+                    code="ISAAC_CROWD_SPAWNED",
+                    message=msg,
+                    zone_id=eff_zone_id,
+                    actor=self.db.get_active_user()["username"],
+                    payload={
+                        "action": "spawn",
+                        "crowd_count": eff_crowd_count,
+                        "zone_id": eff_zone_id,
+                        "speed_mps": eff_speed,
+                        "isaac_synced": isaac_synced,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "action": "spawn",
+                    "crowd_count": eff_crowd_count,
+                    "pedestrians": eff_peds,
+                    "isaac_synced": isaac_synced,
+                    "message": msg,
+                }
+
+            # action == "clear"
+            if self._isaac_connected or self._active_mode == "isaac":
+                sim_clear = getattr(self.sim_adapter, "clear_crowd", None)
+                if callable(sim_clear):
+                    res = _call_adapter_hook(sim_clear)
+                    if isinstance(res, dict):
+                        isaac_synced = bool(res.get("isaac_synced", res.get("ok", False)))
+                    else:
+                        isaac_synced = bool(res)
+                else:
+                    kit_resp = self.sim_adapter.kit.send_command("clear_crowd")
+                    isaac_synced = bool(isinstance(kit_resp, dict) and kit_resp.get("ok"))
+                    if isaac_synced:
+                        self._isaac_connected = True
+
+            if self._active_mode == "mock" or not isaac_synced:
+                mock_clear = getattr(self.mock_adapter, "clear_crowd", None)
+                if callable(mock_clear):
+                    _call_adapter_hook(mock_clear)
+
+            self._crowd_pedestrians = []
+            self._crowd_managed_locally = False
+            self._pedestrian_running = False
+            msg = (
+                "Толпа пешеходов убрана из 3D-сцены Isaac Sim"
+                if isaac_synced
+                else "Толпа пешеходов очищена на Mock-стенде"
+            )
+            self.db.record_event(
+                category="operator",
+                code="ISAAC_CROWD_CLEARED",
+                message=msg,
+                actor=self.db.get_active_user()["username"],
+                payload={"action": "clear", "crowd_count": 0, "isaac_synced": isaac_synced},
+            )
+            return {
+                "ok": True,
+                "action": "clear",
+                "crowd_count": 0,
+                "pedestrians": [],
+                "isaac_synced": isaac_synced,
+                "message": msg,
+            }
+
+    def control_isaac_deep_snow(
+        self,
+        action: str,
+        *,
+        kind: str = "drift",
+        x: float | None = None,
+        y: float | None = None,
+        depth_m: float | None = None,
+        radius_m: float | None = None,
+    ) -> dict[str, Any]:
+        """Spawn or clear deep snow drift (0.50 m) or impassable wall (0.95 m) in Isaac Sim / Mock."""
+        act = str(action).strip().lower()
+        if act not in ("spawn", "clear"):
+            raise ValueError(f"Unsupported deep-snow action: {action!r}")
+        kind_s = str(kind).strip().lower()
+        if kind_s not in ("drift", "wall"):
+            raise ValueError(f"Unsupported deep-snow kind: {kind!r}")
+
+        with self._lock:
+            tel = self.active_adapter.get_telemetry()
+            site_cfg = load_site_config(tel.site_id)
+            bounds = site_cfg.get("bounds_m", {})
+            x_min = float(bounds.get("x_min", -18.0)) + 1.2
+            x_max = float(bounds.get("x_max", 18.0)) - 1.2
+            y_min = float(bounds.get("y_min", -12.0)) + 1.2
+            y_max = float(bounds.get("y_max", 12.0)) - 1.2
+
+            isaac_synced = False
+            adapter_handled_snow = False
+
+            if act == "spawn":
+                default_depth = 0.95 if kind_s == "wall" else 0.50
+                default_radius = 1.35 if kind_s == "wall" else 1.15
+                eff_depth = round(max(0.15, min(2.0, float(depth_m) if depth_m is not None else default_depth)), 2)
+                eff_radius = round(max(0.30, min(3.0, float(radius_m) if radius_m is not None else default_radius)), 2)
+
+                if x is None or y is None:
+                    yaw_rad = math.radians(tel.pose.yaw_deg)
+                    fx = float(tel.pose.x) + math.cos(yaw_rad) * 2.6
+                    fy = float(tel.pose.y) + math.sin(yaw_rad) * 2.6
+                    eff_x = round(max(x_min, min(x_max, fx)), 2)
+                    eff_y = round(max(y_min, min(y_max, fy)), 2)
+                else:
+                    eff_x = round(max(x_min, min(x_max, float(x))), 2)
+                    eff_y = round(max(y_min, min(y_max, float(y))), 2)
+
+                hazard_id = f"deep_{kind_s}_{uuid.uuid4().hex[:6]}"
+                hazard_entry = {
+                    "id": hazard_id,
+                    "x": eff_x,
+                    "y": eff_y,
+                    "radius_m": eff_radius,
+                    "depth_m": eff_depth,
+                    "kind": kind_s,
+                }
+
+                if self._isaac_connected or self._active_mode == "isaac":
+                    sim_fn = getattr(self.sim_adapter, "spawn_deep_snow", None)
+                    if callable(sim_fn):
+                        res = _call_adapter_hook(
+                            sim_fn,
+                            kind=kind_s,
+                            x=eff_x,
+                            y=eff_y,
+                            depth_m=eff_depth,
+                            radius_m=eff_radius,
+                            hazard_id=hazard_id,
+                        )
+                        adapter_handled_snow = True
+                        if isinstance(res, dict):
+                            isaac_synced = bool(res.get("isaac_synced", res.get("ok", False)))
+                        else:
+                            isaac_synced = bool(res)
+                    else:
+                        kit_resp = self.sim_adapter.kit.send_command(
+                            "spawn_deep_snow",
+                            {
+                                "id": hazard_id,
+                                "kind": kind_s,
+                                "x": eff_x,
+                                "y": eff_y,
+                                "depth_m": eff_depth,
+                                "radius_m": eff_radius,
+                            },
+                        )
+                        isaac_synced = bool(isinstance(kit_resp, dict) and kit_resp.get("ok"))
+                        if isaac_synced:
+                            self._isaac_connected = True
+
+                if self._active_mode == "mock" or not isaac_synced:
+                    mock_fn = getattr(self.mock_adapter, "spawn_deep_snow", None)
+                    if callable(mock_fn):
+                        _call_adapter_hook(
+                            mock_fn,
+                            kind=kind_s,
+                            x=eff_x,
+                            y=eff_y,
+                            depth_m=eff_depth,
+                            radius_m=eff_radius,
+                            hazard_id=hazard_id,
+                        )
+                        adapter_handled_snow = True
+
+                live_tel = self.active_adapter.get_telemetry()
+                live_hazards = self._normalize_deep_snow_hazards(getattr(live_tel, "deep_snow_hazards", None))
+                if adapter_handled_snow and live_hazards:
+                    self._deep_snow_hazards = live_hazards
+                    self._deep_snow_managed_locally = False
+                    eff_hazards = live_hazards
+                else:
+                    self._deep_snow_hazards = [h for h in self._deep_snow_hazards if h["id"] != hazard_id]
+                    self._deep_snow_hazards.append(hazard_entry)
+                    if len(self._deep_snow_hazards) > 20:
+                        self._deep_snow_hazards = self._deep_snow_hazards[-20:]
+                    self._deep_snow_managed_locally = True
+                    eff_hazards = list(self._deep_snow_hazards)
+
+                kind_ru = "Снежный завал (стена)" if kind_s == "wall" else "Глубокий сугроб"
+                msg = (
+                    f"{kind_ru} {eff_depth:.2f} м создан в ({eff_x:.1f}, {eff_y:.1f}) "
+                    f"({'Isaac Sim :8227' if isaac_synced else 'Mock-стенд'})"
+                )
+                self.db.record_event(
+                    category="operator",
+                    severity="warning" if kind_s == "wall" else "info",
+                    code="ISAAC_DEEP_SNOW_SPAWNED",
+                    message=msg,
+                    actor=self.db.get_active_user()["username"],
+                    payload={
+                        "action": "spawn",
+                        "kind": kind_s,
+                        "depth_m": eff_depth,
+                        "radius_m": eff_radius,
+                        "x": eff_x,
+                        "y": eff_y,
+                        "isaac_synced": isaac_synced,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "action": "spawn",
+                    "kind": kind_s,
+                    "depth_m": eff_depth,
+                    "x": eff_x,
+                    "y": eff_y,
+                    "hazards": eff_hazards,
+                    "isaac_synced": isaac_synced,
+                    "message": msg,
+                }
+
+            # action == "clear"
+            if self._isaac_connected or self._active_mode == "isaac":
+                sim_clear = getattr(self.sim_adapter, "clear_deep_snow", None)
+                if callable(sim_clear):
+                    res = _call_adapter_hook(sim_clear)
+                    if isinstance(res, dict):
+                        isaac_synced = bool(res.get("isaac_synced", res.get("ok", False)))
+                    else:
+                        isaac_synced = bool(res)
+                else:
+                    kit_resp = self.sim_adapter.kit.send_command("clear_deep_snow")
+                    isaac_synced = bool(isinstance(kit_resp, dict) and kit_resp.get("ok"))
+                    if isaac_synced:
+                        self._isaac_connected = True
+
+            if self._active_mode == "mock" or not isaac_synced:
+                mock_clear = getattr(self.mock_adapter, "clear_deep_snow", None)
+                if callable(mock_clear):
+                    _call_adapter_hook(mock_clear)
+
+            self._deep_snow_hazards = []
+            self._deep_snow_managed_locally = False
+            msg = (
+                "Глубокие сугробы и снежные завалы очищены в 3D-сцене Isaac Sim"
+                if isaac_synced
+                else "Глубокие сугробы и снежные завалы очищены на Mock-стенде"
+            )
+            self.db.record_event(
+                category="operator",
+                code="ISAAC_DEEP_SNOW_CLEARED",
+                message=msg,
+                actor=self.db.get_active_user()["username"],
+                payload={"action": "clear", "isaac_synced": isaac_synced},
+            )
+            return {
+                "ok": True,
+                "action": "clear",
+                "kind": kind_s,
+                "depth_m": 0.0,
+                "x": None,
+                "y": None,
+                "hazards": [],
+                "isaac_synced": isaac_synced,
+                "message": msg,
             }
 
     def shutdown(self) -> None:

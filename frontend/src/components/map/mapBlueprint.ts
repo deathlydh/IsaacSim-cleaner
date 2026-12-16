@@ -1,10 +1,13 @@
 import { INCIDENT_KIND_META } from '../../constants/cleaner';
 import type {
+  DeepSnowHazard,
   IncidentKind,
   IncidentRecord,
   LightingPreset,
   MapData,
   MapTarget,
+  PedestrianTelemetry,
+  RobotPose,
   StaticObstacle,
   TelemetryFrame,
   ZoneConfig,
@@ -1921,9 +1924,319 @@ export function drawStandaloneIncidentPin(
 }
 
 /**
+ * Renders Stage 5 Deep Snow Hazards:
+ * - `drift` (0.3-0.65 m): amber/violet faceted snow mound contour with topographic depth ring
+ * - `wall` (>0.8 m / deep_snow_wall): bold red hazard zone, diagonal warning hatch, `!` triangle & warning label
+ */
+export function drawDeepSnowHazards(
+  ctx: CanvasRenderingContext2D,
+  hazards: DeepSnowHazard[],
+  toScreen: ScreenFn,
+  scale: number,
+  compact: boolean,
+  pulse: number,
+  placer: LabelPlacer
+): void {
+  if (!hazards || hazards.length === 0) return;
+
+  for (const h of hazards) {
+    const [hx, hy] = toScreen(h.x, h.y);
+    const rPx = Math.max(compact ? 10 : 18, h.radius_m * scale);
+    const isWall = h.kind === 'wall' || h.depth_m >= 0.8;
+
+    ctx.save();
+    if (isWall) {
+      // Bold red impassable snow wall hazard zone (> 0.8 m)
+      const sides = 10;
+      const buildWallPath = (radiusMult: number) => {
+        ctx.beginPath();
+        for (let i = 0; i < sides; i++) {
+          const ang = (i * Math.PI * 2) / sides;
+          const jitter = 0.86 + seededRand(h.id, i) * 0.24;
+          const px = hx + Math.cos(ang) * rPx * radiusMult * jitter;
+          const py = hy + Math.sin(ang) * rPx * radiusMult * jitter;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+      };
+
+      // Outer pulsing danger exclusion halo
+      ctx.beginPath();
+      ctx.arc(hx, hy, rPx * 1.18 + pulse * 3, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(248, 113, 113, ${(0.38 + pulse * 0.35).toFixed(2)})`;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Clipped red hazard body with warning diagonal hatching
+      buildWallPath(1.0);
+      ctx.fillStyle = `rgba(220, 38, 38, ${(0.22 + pulse * 0.10).toFixed(2)})`;
+      ctx.fill();
+
+      ctx.save();
+      ctx.clip();
+      drawDiagonalHatch(
+        ctx,
+        hx - rPx * 1.2,
+        hy - rPx * 1.2,
+        rPx * 2.4,
+        rPx * 2.4,
+        compact ? 6 : 8,
+        'rgba(252, 165, 165, 0.28)',
+        1.1
+      );
+      ctx.restore();
+
+      // Thick red hazard border
+      buildWallPath(1.0);
+      ctx.strokeStyle = '#EF4444';
+      ctx.lineWidth = compact ? 1.8 : 2.4;
+      ctx.stroke();
+
+      // Bold center warning triangle + exclamation mark
+      const triR = compact ? 6 : 9;
+      ctx.beginPath();
+      ctx.moveTo(hx, hy - triR);
+      ctx.lineTo(hx + triR * 0.92, hy + triR * 0.72);
+      ctx.lineTo(hx - triR * 0.92, hy + triR * 0.72);
+      ctx.closePath();
+      ctx.fillStyle = '#EF4444';
+      ctx.fill();
+      ctx.strokeStyle = '#FEE2E2';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = compact ? '800 8px Inter, sans-serif' : '800 10px Inter, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', hx, hy + 1);
+
+      if (!compact) {
+        const badge = `ЗАВАЛ ${h.depth_m.toFixed(2)}м · СТОП`;
+        const font = '700 8.5px JetBrains Mono, monospace';
+        ctx.font = font;
+        const tw = ctx.measureText(badge).width + 10;
+        const rect = placer.placeAround(hx, hy, rPx * 1.05, tw, 15, 'top', true);
+        if (rect) {
+          drawPill(ctx, rect, badge, {
+            bg: 'rgba(127, 29, 29, 0.95)',
+            border: '#F87171',
+            textColor: '#FEE2E2',
+            font,
+            radius: 3,
+          });
+        }
+      }
+    } else {
+      // Deep snow drift (0.3-0.65 m): amber/violet faceted mound contour
+      const sides = 12;
+      const buildDriftPath = (radiusMult: number) => {
+        ctx.beginPath();
+        for (let i = 0; i < sides; i++) {
+          const ang = (i * Math.PI * 2) / sides;
+          const jitter = 0.84 + seededRand(h.id, i + 7) * 0.28;
+          const px = hx + Math.cos(ang) * rPx * radiusMult * jitter;
+          const py = hy + Math.sin(ang) * rPx * radiusMult * jitter;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+      };
+
+      const grad = ctx.createRadialGradient(hx, hy, rPx * 0.1, hx, hy, rPx * 1.15);
+      grad.addColorStop(0, 'rgba(168, 85, 247, 0.30)');
+      grad.addColorStop(0.55, 'rgba(245, 158, 11, 0.18)');
+      grad.addColorStop(1, 'rgba(245, 158, 11, 0.04)');
+
+      buildDriftPath(1.0);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = compact ? 1.3 : 1.8;
+      ctx.setLineDash([5, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Inner topographic violet contour ring indicating snow mound crest
+      buildDriftPath(0.62);
+      ctx.strokeStyle = 'rgba(192, 132, 252, 0.82)';
+      ctx.lineWidth = compact ? 1.0 : 1.35;
+      ctx.stroke();
+
+      // Crisp snowflake crest icon
+      drawVectorSnowflake(ctx, hx, hy, compact ? 4.5 : 6.2, '#FDE68A', compact ? 1.0 : 1.25);
+
+      if (!compact) {
+        const badge = `СУГРОБ ${h.depth_m.toFixed(2)}м`;
+        const font = '700 8.5px JetBrains Mono, monospace';
+        ctx.font = font;
+        const tw = ctx.measureText(badge).width + 10;
+        const rect = placer.placeAround(hx, hy, rPx * 1.02, tw, 15, 'top', true);
+        if (rect) {
+          drawPill(ctx, rect, badge, {
+            bg: 'rgba(46, 16, 101, 0.92)',
+            border: '#F59E0B',
+            textColor: '#FDE68A',
+            font,
+            radius: 3,
+          });
+        }
+      }
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Renders all active Stage 5 crowd pedestrians with:
+ * - Dashed 1.4 m safety stop ring (red pulsing when robot <= 1.6 m, amber otherwise)
+ * - 2.5–4.0 m social slowdown hint halo when robot is nearby (<= 5.0 m)
+ * - Crisp top-down human silhouette + collision-free distance/ID pill
+ */
+export function drawCrowdPedestrians(
+  ctx: CanvasRenderingContext2D,
+  pedestrians: PedestrianTelemetry[],
+  robotPose: RobotPose,
+  toScreen: ScreenFn,
+  scale: number,
+  compact: boolean,
+  now: number,
+  pulse: number,
+  placer: LabelPlacer
+): void {
+  if (!pedestrians || pedestrians.length === 0) return;
+
+  const [rx, ry] = toScreen(robotPose.x, robotPose.y);
+
+  for (const ped of pedestrians) {
+    if (ped.active === false) continue;
+    const [px, py] = toScreen(ped.x, ped.y);
+    const distM =
+      ped.distance_m !== null && Number.isFinite(ped.distance_m)
+        ? ped.distance_m
+        : Math.hypot(ped.x - robotPose.x, ped.y - robotPose.y);
+    const inStopZone = distM <= 1.6;
+    const inSocialZone = distM <= 4.5;
+
+    ctx.save();
+
+    // 1. Social slowdown hint ring (2.5–4.0 m envelope -> 3.0 m ring) when robot is nearby
+    if (inSocialZone) {
+      const socialR = Math.max(compact ? 22 : 34, 3.0 * scale);
+      ctx.beginPath();
+      ctx.arc(px, py, socialR, 0, Math.PI * 2);
+      ctx.fillStyle = inStopZone ? 'rgba(239, 68, 68, 0.05)' : 'rgba(251, 191, 36, 0.055)';
+      ctx.fill();
+      ctx.strokeStyle = inStopZone ? 'rgba(248, 113, 113, 0.42)' : 'rgba(251, 191, 36, 0.42)';
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([6, 5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Subtle live proximity line from robot to nearby pedestrian
+      if (!compact && distM <= 4.0) {
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(px, py);
+        ctx.strokeStyle = inStopZone ? 'rgba(248, 113, 113, 0.55)' : 'rgba(251, 191, 36, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // 2. Dashed 1.4 m safety stop ring around every active pedestrian
+    const stopR = Math.max(compact ? 11 : 17, 1.4 * scale);
+    ctx.beginPath();
+    ctx.arc(px, py, stopR, 0, Math.PI * 2);
+    ctx.fillStyle = inStopZone
+      ? `rgba(239, 68, 68, ${(0.16 + pulse * 0.14).toFixed(2)})`
+      : 'rgba(245, 158, 11, 0.10)';
+    ctx.fill();
+    ctx.strokeStyle = inStopZone ? '#F87171' : '#FBBF24';
+    ctx.lineWidth = inStopZone ? 2.0 : 1.4;
+    ctx.setLineDash([5, 4]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (inStopZone) {
+      const expandR = stopR * (0.7 + ((now % 1300) / 1300) * 0.45);
+      const expandAlpha = 1 - (now % 1300) / 1300;
+      ctx.beginPath();
+      ctx.arc(px, py, expandR, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(239, 68, 68, ${(expandAlpha * 0.65).toFixed(2)})`;
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+    }
+
+    // 3. Crisp top-down pedestrian silhouette (shoulders + head + facing chevron)
+    const yawRad = (-ped.yaw_deg * Math.PI) / 180;
+    const bodyR = compact ? 4.2 : 6.2;
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(yawRad);
+
+    // Shoulders capsule
+    ctx.fillStyle = inStopZone ? '#EF4444' : '#F59E0B';
+    ctx.strokeStyle = '#08111B';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, bodyR * 0.65, bodyR * 1.15, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Head dot
+    ctx.beginPath();
+    ctx.arc(bodyR * 0.12, 0, bodyR * 0.56, 0, Math.PI * 2);
+    ctx.fillStyle = '#FEF3C7';
+    ctx.fill();
+    ctx.strokeStyle = '#08111B';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Facing direction pip
+    ctx.beginPath();
+    ctx.moveTo(bodyR * 1.15, 0);
+    ctx.lineTo(bodyR * 0.65, -bodyR * 0.38);
+    ctx.lineTo(bodyR * 0.65, bodyR * 0.38);
+    ctx.closePath();
+    ctx.fillStyle = inStopZone ? '#FECACA' : '#FDE68A';
+    ctx.fill();
+    ctx.restore();
+
+    // 4. Compact collision-free pedestrian pill
+    if (!compact) {
+      const label = inSocialZone
+        ? `${ped.id} · ${distM.toFixed(1)}м`
+        : `${ped.id} (1.4м)`;
+      const font = '700 8.5px JetBrains Mono, monospace';
+      ctx.font = font;
+      const tw = ctx.measureText(label).width + 8;
+      const rect = placer.placeAround(px, py, Math.max(10, bodyR + 5), tw, 14, 'top', inStopZone);
+      if (rect) {
+        drawPill(ctx, rect, label, {
+          bg: inStopZone ? 'rgba(127, 29, 29, 0.94)' : 'rgba(69, 26, 3, 0.90)',
+          border: inStopZone ? '#F87171' : '#F59E0B',
+          textColor: inStopZone ? '#FEE2E2' : '#FEF3C7',
+          font,
+          radius: 3,
+        });
+      }
+    }
+
+    ctx.restore();
+  }
+}
+
+/**
  * Draws CleanBot S1:
  * - Forward FOV camera / headlight cone
- * - Animated dashed snowflake ejection stream with compact "Выброс" label STRICTLY when robot.auger_active === true
+ * - Safe chute discharge vector / deflection arrow (highlighted amber/cyan when chute_safety_override=true)
+ * - Animated dashed snowflake ejection stream when robot.auger_active === true
  * - Crisp 3-module top-down silhouette (Black DriveBase + 4 wheels + E-STOP dot, Red PerceptionDeck + LiDAR puck, Violet Front CleaningAttachment)
  */
 export function drawCleanBotRobot(
@@ -1943,14 +2256,20 @@ export function drawCleanBotRobot(
   const robotLen = Math.max(compact ? 16 : 24, 1.42 * scale);
   const robotW = Math.max(compact ? 11 : 16, 0.92 * scale);
   const isSnowModule = telemetry.attachment_type === 'snow_plow_auger';
+  const chuteOverride = Boolean(telemetry.robot.chute_safety_override);
   const showSnowEjection =
     isSnowModule &&
     telemetry.robot.auger_active === true &&
     !telemetry.robot.docked &&
     !telemetry.robot.estop_active;
+  const showChuteVector =
+    isSnowModule &&
+    !telemetry.robot.docked &&
+    !telemetry.robot.estop_active &&
+    (chuteOverride || showSnowEjection || telemetry.robot.cleaning_mode !== 'idle');
   const chuteRad = (-telemetry.robot.chute_angle_deg * Math.PI) / 180;
   const chuteOriginLocalX = robotLen * 0.32;
-  const throwLen = Math.max(compact ? 24 : 38, 3.3 * scale);
+  const throwLen = Math.max(compact ? 24 : 38, (chuteOverride ? 3.6 : 3.3) * scale);
 
   ctx.save();
   ctx.translate(rx, ry);
@@ -1976,71 +2295,166 @@ export function drawCleanBotRobot(
   ctx.fillStyle = fovGrad;
   ctx.fill();
 
-  // 2. Animated Dashed Snowflake Ejection Stream (STRICTLY ONLY when robot.auger_active === true!)
-  if (showSnowEjection) {
+  // 2. Safe Chute Discharge Vector / Deflection Arrow & Animated Snowflake Ejection Stream
+  if (showChuteVector) {
     ctx.save();
     ctx.translate(chuteOriginLocalX, 0);
-    ctx.rotate(chuteRad);
 
-    const streamAngles = [-0.18, 0, 0.18];
-    const dashOffset = -(now / 26) % 18;
-
-    // Three clean animated dashed streamlines (zero solid violet cone!)
-    ctx.lineCap = 'round';
-    streamAngles.forEach((ang, idx) => {
-      const isCenter = idx === 1;
-      const len = isCenter ? throwLen : throwLen * 0.88;
-      ctx.strokeStyle = isCenter ? 'rgba(224, 242, 254, 0.86)' : 'rgba(125, 211, 252, 0.46)';
-      ctx.lineWidth = isCenter ? (compact ? 1.2 : 1.55) : compact ? 0.85 : 1.05;
-      ctx.setLineDash(isCenter ? [4, 4] : [3, 5]);
-      ctx.lineDashOffset = isCenter ? dashOffset : dashOffset * 0.85;
-      ctx.beginPath();
-      ctx.moveTo(2, 0);
-      ctx.lineTo(Math.cos(ang) * len, Math.sin(ang) * len);
-      ctx.stroke();
-    });
-    ctx.setLineDash([]);
-
-    // Crisp direction chevron at the tip of the center ejection line
-    const tipX = throwLen;
-    ctx.strokeStyle = 'rgba(224, 242, 254, 0.90)';
-    ctx.lineWidth = compact ? 1.1 : 1.4;
-    ctx.beginPath();
-    ctx.moveTo(tipX - 5, -3.2);
-    ctx.lineTo(tipX, 0);
-    ctx.lineTo(tipX - 5, 3.2);
-    ctx.stroke();
-
-    // Animated flying snowflakes + fine ice crystals drifting outward along the ejection stream
-    const flakeCount = compact ? 3 : 5;
-    for (let i = 0; i < flakeCount; i++) {
-      const phase = ((now / 720) + i / flakeCount) % 1;
-      const dist = throwLen * (0.16 + phase * 0.80);
-      const spreadSign = i % 2 === 0 ? 1 : -1;
-      const spreadFactor = i === 0 ? 0 : (0.06 + (i % 3) * 0.05) * spreadSign;
-      const fx = Math.cos(spreadFactor) * dist;
-      const fy = Math.sin(spreadFactor) * dist + Math.sin(phase * Math.PI * 2 + i) * 1.4;
-      const alpha = Math.max(0.18, Math.sin(phase * Math.PI));
-      const flakeR = compact ? 2.1 : 2.8 + (1 - phase) * 1.3;
-
+    // Subtle curved deflection indicator arc when chute_safety_override is active
+    if (chuteOverride) {
       ctx.save();
-      ctx.globalAlpha = alpha * 0.92;
-      drawVectorSnowflake(ctx, fx, fy, flakeR, i % 2 === 0 ? '#F0F9FF' : '#BAE6FD', compact ? 0.85 : 1.05);
+      ctx.strokeStyle = `rgba(245, 158, 11, ${(0.55 + pulse * 0.35).toFixed(2)})`;
+      ctx.lineWidth = compact ? 1.2 : 1.7;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      const arcR = Math.max(12, robotLen * 0.56);
+      const startA = chuteRad >= 0 ? 0 : chuteRad;
+      const endA = chuteRad >= 0 ? chuteRad : 0;
+      ctx.arc(0, 0, arcR, startA, endA);
+      ctx.stroke();
+      ctx.setLineDash([]);
       ctx.restore();
     }
 
-    // Fine flying snow spray dots interspersed along the dashed stream
-    const dotCount = compact ? 4 : 7;
-    for (let j = 0; j < dotCount; j++) {
-      const dp = ((now / 520) + j / dotCount + 0.13) % 1;
-      const dd = throwLen * (0.12 + dp * 0.84);
-      const da = ((j % 5) - 2) * 0.075;
-      const dx = Math.cos(da) * dd;
-      const dy = Math.sin(da) * dd;
-      ctx.fillStyle = `rgba(224, 242, 254, ${(Math.sin(dp * Math.PI) * 0.78).toFixed(2)})`;
+    ctx.rotate(chuteRad);
+
+    if (chuteOverride) {
+      // Highlighted Amber/Cyan Safe Deflection Arrow pointing away from pedestrians
+      const dashOffset = -(now / 22) % 18;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.shadowColor = 'rgba(245, 158, 11, 0.65)';
+      ctx.shadowBlur = 9;
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = compact ? 2.6 : 3.6;
       ctx.beginPath();
-      ctx.arc(dx, dy, compact ? 0.9 : 1.25, 0, Math.PI * 2);
+      ctx.moveTo(3, 0);
+      ctx.lineTo(throwLen - 3, 0);
+      ctx.stroke();
+
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = '#22D3EE';
+      ctx.lineWidth = compact ? 1.3 : 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.lineDashOffset = dashOffset;
+      ctx.beginPath();
+      ctx.moveTo(3, 0);
+      ctx.lineTo(throwLen - 2, 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Bold dual-tone arrowhead
+      ctx.beginPath();
+      ctx.moveTo(throwLen + 3, 0);
+      ctx.lineTo(throwLen - 7, -5.2);
+      ctx.lineTo(throwLen - 4.5, 0);
+      ctx.lineTo(throwLen - 7, 5.2);
+      ctx.closePath();
+      ctx.fillStyle = '#F59E0B';
       ctx.fill();
+      ctx.strokeStyle = '#67E8F9';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.restore();
+    } else if (!showSnowEjection) {
+      // Subtle standby aiming vector when snow mode selected (stationary / interlocked)
+      const aimLen = throwLen * 0.62;
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(3, 0);
+      ctx.lineTo(aimLen, 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.65)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(aimLen - 4.5, -2.8);
+      ctx.lineTo(aimLen, 0);
+      ctx.lineTo(aimLen - 4.5, 2.8);
+      ctx.stroke();
+    }
+
+    if (showSnowEjection) {
+      const streamAngles = [-0.18, 0, 0.18];
+      const dashOffset = -(now / 26) % 18;
+
+      // Three clean animated dashed streamlines
+      ctx.lineCap = 'round';
+      streamAngles.forEach((ang, idx) => {
+        const isCenter = idx === 1;
+        const len = isCenter ? throwLen : throwLen * 0.88;
+        ctx.strokeStyle = chuteOverride
+          ? isCenter
+            ? 'rgba(103, 232, 249, 0.92)'
+            : 'rgba(251, 191, 36, 0.55)'
+          : isCenter
+            ? 'rgba(224, 242, 254, 0.86)'
+            : 'rgba(125, 211, 252, 0.46)';
+        ctx.lineWidth = isCenter ? (compact ? 1.2 : 1.55) : compact ? 0.85 : 1.05;
+        ctx.setLineDash(isCenter ? [4, 4] : [3, 5]);
+        ctx.lineDashOffset = isCenter ? dashOffset : dashOffset * 0.85;
+        ctx.beginPath();
+        ctx.moveTo(2, 0);
+        ctx.lineTo(Math.cos(ang) * len, Math.sin(ang) * len);
+        ctx.stroke();
+      });
+      ctx.setLineDash([]);
+
+      if (!chuteOverride) {
+        // Crisp direction chevron at the tip of the center ejection line
+        const tipX = throwLen;
+        ctx.strokeStyle = 'rgba(224, 242, 254, 0.90)';
+        ctx.lineWidth = compact ? 1.1 : 1.4;
+        ctx.beginPath();
+        ctx.moveTo(tipX - 5, -3.2);
+        ctx.lineTo(tipX, 0);
+        ctx.lineTo(tipX - 5, 3.2);
+        ctx.stroke();
+      }
+
+      // Animated flying snowflakes + fine ice crystals drifting outward along the ejection stream
+      const flakeCount = compact ? 3 : 5;
+      for (let i = 0; i < flakeCount; i++) {
+        const phase = ((now / 720) + i / flakeCount) % 1;
+        const dist = throwLen * (0.16 + phase * 0.80);
+        const spreadSign = i % 2 === 0 ? 1 : -1;
+        const spreadFactor = i === 0 ? 0 : (0.06 + (i % 3) * 0.05) * spreadSign;
+        const fx = Math.cos(spreadFactor) * dist;
+        const fy = Math.sin(spreadFactor) * dist + Math.sin(phase * Math.PI * 2 + i) * 1.4;
+        const alpha = Math.max(0.18, Math.sin(phase * Math.PI));
+        const flakeR = compact ? 2.1 : 2.8 + (1 - phase) * 1.3;
+
+        ctx.save();
+        ctx.globalAlpha = alpha * 0.92;
+        drawVectorSnowflake(
+          ctx,
+          fx,
+          fy,
+          flakeR,
+          chuteOverride ? '#FEF08A' : i % 2 === 0 ? '#F0F9FF' : '#BAE6FD',
+          compact ? 0.85 : 1.05
+        );
+        ctx.restore();
+      }
+
+      // Fine flying snow spray dots interspersed along the dashed stream
+      const dotCount = compact ? 4 : 7;
+      for (let j = 0; j < dotCount; j++) {
+        const dp = ((now / 520) + j / dotCount + 0.13) % 1;
+        const dd = throwLen * (0.12 + dp * 0.84);
+        const da = ((j % 5) - 2) * 0.075;
+        const dx = Math.cos(da) * dd;
+        const dy = Math.sin(da) * dd;
+        ctx.fillStyle = chuteOverride
+          ? `rgba(103, 232, 249, ${(Math.sin(dp * Math.PI) * 0.82).toFixed(2)})`
+          : `rgba(224, 242, 254, ${(Math.sin(dp * Math.PI) * 0.78).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(dx, dy, compact ? 0.9 : 1.25, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     ctx.restore();
@@ -2187,16 +2601,18 @@ export function drawCleanBotRobot(
 
   ctx.restore();
 
-  // Compact upright "Выброс" label in screen space (STRICTLY ONLY when auger_active === true!)
-  if (showSnowEjection && !compact) {
+  // Compact upright chute label in screen space (auto-deflect OR active snow ejection)
+  if ((showSnowEjection || chuteOverride) && !compact) {
     const chuteScreenX = rx + Math.cos(headingCanvasRad) * chuteOriginLocalX;
     const chuteScreenY = ry + Math.sin(headingCanvasRad) * chuteOriginLocalX;
     const worldThrowRad = headingCanvasRad + chuteRad;
-    const labelAnchorX = chuteScreenX + Math.cos(worldThrowRad) * (throwLen + 11);
-    const labelAnchorY = chuteScreenY + Math.sin(worldThrowRad) * (throwLen + 11);
+    const labelAnchorX = chuteScreenX + Math.cos(worldThrowRad) * (throwLen + 12);
+    const labelAnchorY = chuteScreenY + Math.sin(worldThrowRad) * (throwLen + 12);
 
     ctx.save();
-    const labelText = 'Выброс';
+    const chuteDeg = Math.round(telemetry.robot.chute_angle_deg);
+    const degStr = chuteDeg >= 0 ? `+${chuteDeg}°` : `${chuteDeg}°`;
+    const labelText = chuteOverride ? `АВТООТВОРОТ ${degStr}` : `Выброс ${degStr}`;
     const font = '700 8.5px Inter, JetBrains Mono, sans-serif';
     ctx.font = font;
     const tw = ctx.measureText(labelText).width + 10;
@@ -2220,9 +2636,9 @@ export function drawCleanBotRobot(
       : idealRect;
 
     drawPill(ctx, placedRect, labelText, {
-      bg: 'rgba(8, 17, 27, 0.88)',
-      border: 'rgba(125, 211, 252, 0.55)',
-      textColor: '#E0F2FE',
+      bg: chuteOverride ? 'rgba(69, 26, 3, 0.94)' : 'rgba(8, 17, 27, 0.88)',
+      border: chuteOverride ? '#F59E0B' : 'rgba(125, 211, 252, 0.55)',
+      textColor: chuteOverride ? '#FEF08A' : '#E0F2FE',
       font,
       radius: 3,
     });

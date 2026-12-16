@@ -47,6 +47,8 @@ const PLANNED_ACTION_BY_KIND: Record<IncidentKind, string> = {
   wet_hazard: 'Объезд по A* (запрет всасывания!)',
   large_obstacle: 'Безопасный объезд препятствия по A*',
   sensor_snow_fouled: 'Обогрев оптики / оттайка на станции',
+  deep_snow_wall: 'Эскалация оператору (завал > 0.8 м)',
+  deferred_crowd: 'Отложить зону до ухода толпы',
 };
 
 interface MapInspectorCardProps {
