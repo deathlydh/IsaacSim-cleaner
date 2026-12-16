@@ -33,6 +33,128 @@ SITE_SCENE_MAP = {
 DEFAULT_SITE_ID = "street_plaza"
 
 
+def _attach_cleanbot_cameras(stage: Any) -> dict[str, Any]:
+    """Attach read-only RTX camera sensors for FrontCamera & FloorCamera (never closes render products)."""
+    import carb
+
+    cameras: dict[str, Any] = {}
+    try:
+        from isaacsim.sensors.camera import Camera
+
+        for role, prim_path in (
+            ("front", "/World/Robot/PerceptionDeck/Sensors/FrontCamera"),
+            ("floor", "/World/Robot/PerceptionDeck/Sensors/FloorCamera"),
+        ):
+            if stage and stage.GetPrimAtPath(prim_path).IsValid():
+                cam = Camera(prim_path=prim_path, resolution=(1280, 720), frequency=10)
+                cam.initialize()
+                cameras[role] = cam
+    except Exception as exc:
+        carb.log_warn(f"CleanBot RTX camera sensor attach skipped/partial: {exc!r}")
+    setattr(sys, "_cleanbot_cameras", cameras)
+    return cameras
+
+
+def _aim_overview_camera(stage: Any) -> bool:
+    """Aim primary Isaac Sim viewport to `/World/Review/Overview`."""
+    import carb
+
+    try:
+        from omni.kit.viewport.utility import get_viewport_from_window_name
+
+        viewport = get_viewport_from_window_name()
+        overview = "/World/Review/Overview"
+        if viewport is not None and stage and stage.GetPrimAtPath(overview).IsValid():
+            viewport.camera_path = overview
+            return True
+    except Exception as exc:
+        carb.log_warn(f"CleanBot overview camera select skipped: {exc!r}")
+    return False
+
+
+async def switch_cleaner_scene(
+    site_id: str,
+    *,
+    wait_frames: int = 10,
+) -> dict[str, Any]:
+    """Live Isaac Sim 6.1 async site switch (`street_plaza` <-> `campus_hall`) keeping `:8227`/`:8765` alive.
+
+    Strictly follows Isaac Sim 6.1 safety rules:
+      - NEVER manually closes or destroys active camera render products.
+      - Pauses polling/stepping (`begin_stage_switch`), calls `timeline.stop()`, waits >= 10 frames.
+      - Opens `scenes/<site_id>.usda` via `open_stage_async`.
+      - Re-attaches `FrontCamera`/`FloorCamera`, selects `/World/Review/Overview`, calls `timeline.play()`.
+      - Updates stage on `LiveCleanerController` and resumes camera HTTP polling.
+    """
+    import omni.kit.app
+    import omni.timeline
+    import omni.usd
+
+    from live_scene_controller import _CAM_HTTP_SYS_ATTR, _CTRL_SYS_ATTR
+
+    if site_id not in SITE_SCENE_MAP:
+        raise ValueError(f"Unsupported site_id {site_id!r}; expected one of {tuple(SITE_SCENE_MAP)}")
+    scene_path = SITE_SCENE_MAP[site_id]
+    if not scene_path.is_file():
+        raise FileNotFoundError(f"USD scene not found: {scene_path}")
+
+    app = omni.kit.app.get_app()
+    timeline = omni.timeline.get_timeline_interface()
+    ctx = omni.usd.get_context()
+
+    ctrl = getattr(sys, _CTRL_SYS_ATTR, None)
+    cam_srv = getattr(sys, _CAM_HTTP_SYS_ATTR, None)
+
+    if ctrl is not None and callable(getattr(ctrl, "begin_stage_switch", None)):
+        ctrl.begin_stage_switch()
+    if cam_srv is not None and callable(getattr(cam_srv, "begin_stage_switch", None)):
+        cam_srv.begin_stage_switch()
+
+    new_stage = None
+    try:
+        # 1. Stop timeline and wait >= 10 frames BEFORE open_stage_async (Isaac Sim 6.1 ironclad rule!)
+        timeline.stop()
+        for _ in range(max(10, int(wait_frames))):
+            await app.next_update_async()
+
+        # 2. Open target OpenUSD stage cleanly (Kit tears down old stage resources safely)
+        ok, err = await ctx.open_stage_async(scene_path.as_posix())
+        if not ok:
+            raise RuntimeError(f"Failed to open stage {scene_path}: {err}")
+        for _ in range(4):
+            await app.next_update_async()
+
+        new_stage = ctx.get_stage()
+
+        # 3. Re-attach FrontCamera & FloorCamera RTX sensors read-only
+        cameras = _attach_cleanbot_cameras(new_stage)
+
+        # 4. Aim primary viewport to `/World/Review/Overview`
+        overview_ok = _aim_overview_camera(new_stage)
+
+        # 5. Play timeline and settle physics
+        timeline.play()
+        for _ in range(3):
+            await app.next_update_async()
+
+        # 6. Update LiveCleanerController stage
+        if ctrl is not None and callable(getattr(ctrl, "set_stage", None)):
+            ctrl.set_stage(new_stage)
+
+        return {
+            "ok": True,
+            "site_id": site_id,
+            "scene_path": scene_path.as_posix(),
+            "cameras_attached": sorted(cameras.keys()),
+            "overview_selected": overview_ok,
+        }
+    finally:
+        if ctrl is not None and callable(getattr(ctrl, "end_stage_switch", None)):
+            ctrl.end_stage_switch(new_stage)
+        if cam_srv is not None and callable(getattr(cam_srv, "end_stage_switch", None)):
+            cam_srv.end_stage_switch()
+
+
 async def safe_open_cleaner_scene(
     site_id: str = DEFAULT_SITE_ID,
     *,
@@ -41,7 +163,6 @@ async def safe_open_cleaner_scene(
     http_port: int = 8765,
 ) -> dict[str, Any]:
     """Safely stop timeline, wait ~10 frames, open the target CleanBot scene, and launch controllers."""
-    import carb
     import omni.kit.app
     import omni.timeline
     import omni.usd
@@ -75,39 +196,23 @@ async def safe_open_cleaner_scene(
     stage = ctx.get_stage()
 
     # 3. Attach read-only RTX camera sensors for FrontCamera & FloorCamera (never pause/close render products)
-    cameras: dict[str, Any] = {}
-    try:
-        from isaacsim.sensors.camera import Camera
-
-        for role, prim_path in (
-            ("front", "/World/Robot/PerceptionDeck/Sensors/FrontCamera"),
-            ("floor", "/World/Robot/PerceptionDeck/Sensors/FloorCamera"),
-        ):
-            if stage and stage.GetPrimAtPath(prim_path).IsValid():
-                cam = Camera(prim_path=prim_path, resolution=(1280, 720), frequency=10)
-                cam.initialize()
-                cameras[role] = cam
-    except Exception as exc:
-        carb.log_warn(f"CleanBot RTX camera sensor attach skipped/partial: {exc!r}")
-    setattr(sys, "_cleanbot_cameras", cameras)
+    cameras = _attach_cleanbot_cameras(stage)
 
     # 4. Aim primary viewport to Overview camera
-    try:
-        from omni.kit.viewport.utility import get_viewport_from_window_name
+    _aim_overview_camera(stage)
 
-        viewport = get_viewport_from_window_name()
-        overview = "/World/Review/Overview"
-        if viewport is not None and stage and stage.GetPrimAtPath(overview).IsValid():
-            viewport.camera_path = overview
-    except Exception as exc:
-        carb.log_warn(f"CleanBot overview camera select skipped: {exc!r}")
-
-    # 5. Play timeline & start TCP :8227 + HTTP :8765 services
+    # 5. Play timeline & start TCP :8227 + HTTP :8765 services with live async site_switch_callback
     timeline.play()
     for _ in range(3):
         await app.next_update_async()
 
-    services = start_live_services(tcp_port=tcp_port, http_port=http_port, stage=stage, attach_kit_stream=True)
+    services = start_live_services(
+        tcp_port=tcp_port,
+        http_port=http_port,
+        stage=stage,
+        attach_kit_stream=True,
+        site_switch_callback=switch_cleaner_scene,
+    )
     return {
         "ok": bool(services.get("ok")),
         "site_id": site_id,

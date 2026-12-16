@@ -20,12 +20,16 @@ Locked HTTP `:8765` endpoints:
 """
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import io
 import json
 import math
 from pathlib import Path
+import queue
 import socket
 import socketserver
 import sys
@@ -92,6 +96,91 @@ def _encode_rgb_to_jpeg(rgb: np.ndarray, quality: int = 84) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=q)
     return buf.getvalue()
+
+
+def _wrap_angle_deg(angle: float) -> float:
+    return (float(angle) + 180.0) % 360.0 - 180.0
+
+
+def _ray_aabb_distance(
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    min_x: float,
+    max_x: float,
+    min_y: float,
+    max_y: float,
+) -> float | None:
+    tmin = 0.0
+    tmax = 1e9
+    if abs(dx) < 1e-9:
+        if ox < min_x or ox > max_x:
+            return None
+    else:
+        inv_d = 1.0 / dx
+        t1 = (min_x - ox) * inv_d
+        t2 = (max_x - ox) * inv_d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    if abs(dy) < 1e-9:
+        if oy < min_y or oy > max_y:
+            return None
+    else:
+        inv_d = 1.0 / dy
+        t1 = (min_y - oy) * inv_d
+        t2 = (max_y - oy) * inv_d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    return tmin if tmin >= 0.0 else None
+
+
+def _ray_circle_distance(
+    ox: float,
+    oy: float,
+    dx: float,
+    dy: float,
+    cx: float,
+    cy: float,
+    radius: float,
+) -> float | None:
+    fx = ox - cx
+    fy = oy - cy
+    b = 2.0 * (fx * dx + fy * dy)
+    c = fx * fx + fy * fy - radius * radius
+    disc = b * b - 4.0 * c
+    if disc < 0.0:
+        return None
+    sqrt_d = math.sqrt(disc)
+    t1 = (-b - sqrt_d) * 0.5
+    if t1 >= 0.0:
+        return t1
+    t2 = (-b + sqrt_d) * 0.5
+    return t2 if t2 >= 0.0 else None
+
+
+@dataclass
+class _QueuedCommand:
+    request: dict[str, Any]
+    done: threading.Event = field(default_factory=threading.Event)
+    result: dict[str, Any] | None = None
+    error: Exception | None = None
+    cancelled: bool = False
+
+
+@dataclass
+class _DeferredCommandResponse:
+    awaitable: Any
+    on_complete: Callable[[Any], dict[str, Any]]
+    cmd: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -215,10 +304,21 @@ class CleanerCameraHttpServer:
         }
         self._last_poll_ts = 0.0
         self._running = False
+        self._switching_stage = False
         self._httpd: _ReuseThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._update_sub = None
         self._stage_closing_sub = None
+
+    def begin_stage_switch(self) -> None:
+        """Pause read-only camera polling during a planned scene switch without closing HTTP :8765."""
+        self._switching_stage = True
+        setattr(sys, "_cleanbot_cameras", {})
+
+    def end_stage_switch(self) -> None:
+        """Resume read-only camera polling after the new stage and RTX cameras are ready."""
+        self._switching_stage = False
+        self.poll_cameras_once(force=True)
 
     @property
     def running(self) -> bool:
@@ -270,7 +370,7 @@ class CleanerCameraHttpServer:
         }
 
     def poll_cameras_once(self, *, force: bool = False) -> None:
-        if not self._running:
+        if not self._running or self._switching_stage:
             return
         now = time.monotonic()
         if not force and (now - self._last_poll_ts) < (1.0 / self.target_fps):
@@ -385,11 +485,14 @@ class CleanerCameraHttpServer:
         ctx = omni.usd.get_context()
 
         def _on_update(_event) -> None:
-            if self._running:
+            if self._running and not self._switching_stage:
                 self.poll_cameras_once()
 
         def _on_stage_closing(_event) -> None:
-            # Stop HTTP server without touching camera render products
+            if self._switching_stage:
+                # Planned site switch: keep HTTP :8765 alive; never touch render products manually
+                return
+            # Manual stage close: stop HTTP server without touching camera render products
             self.stop()
 
         self._update_sub = app.get_update_event_stream().create_subscription_to_pop(
@@ -461,7 +564,27 @@ class _ReuseThreadingTCPServer(socketserver.ThreadingTCPServer):
 
 
 class LiveCleanerController:
-    """Session-layer controller for CleanBot S1 + winter/campus OpenUSD scenes."""
+    """Session-layer controller for CleanBot S1 + winter/campus OpenUSD scenes.
+
+    Supports two cleanly separated locomotion modes (zero PhysX double-write conflict):
+      - Dynamic 4WD PhysX mode (live Isaac Sim with playing timeline): drives ONLY
+        `RevoluteJoint` angular `DriveAPI.targetVelocity` and reads actual world pose
+        and twist from `/World/Robot/DriveBase`. NEVER calls `SetTranslate` on the
+        articulation root during driving.
+      - Kinematic offline mode (unit tests / paused stage without PhysX stepping):
+        smoothly integrates `(x, y, yaw_deg)` in `step(dt)` and spins all 4 wheel
+        visuals (`omega = v / R`).
+    """
+
+    WHEEL_RADIUS_M: float = 0.19
+    WHEEL_HALF_TRACK_M: float = 0.34
+    # Skid-steer effective half-track accounts for lateral tire scrub on 4WD rovers
+    SKID_STEER_HALF_TRACK_M: float = 0.56
+    LIDAR_NUM_RAYS: int = 90
+    LIDAR_MIN_RANGE_M: float = 0.25
+    LIDAR_MAX_RANGE_M: float = 20.0
+    OBSTACLE_STOP_DIST_M: float = 1.20
+    FORWARD_CONE_HALF_DEG: float = 42.0
 
     def __init__(
         self,
@@ -470,29 +593,66 @@ class LiveCleanerController:
         root: Path = ROOT,
         robot_path: str = "/World/Robot",
         pedestrian_path: str = DEFAULT_PEDESTRIAN_PRIM_PATH,
-        site_switch_callback: Callable[[str], bool] | None = None,
+        site_switch_callback: Callable[[str], Any] | None = None,
+        physics_mode: bool | None = None,
+        command_dispatch_timeout_s: float = 10.0,
     ) -> None:
         self.root = Path(root).resolve()
         self.robot_path = robot_path
         self.pedestrian_path = pedestrian_path
         self._explicit_stage = stage
         self._site_switch_callback = site_switch_callback
+        self._physics_mode_override = physics_mode
+        self.command_dispatch_timeout_s = max(0.2, float(command_dispatch_timeout_s))
         self._lock = threading.RLock()
+
+        # Main-thread command dispatch queue (enabled when attach_kit_stream=True)
+        self._cmd_queue: queue.Queue[_QueuedCommand] = queue.Queue()
+        self._use_main_thread_queue: bool = False
+        self._kit_attached: bool = False
+        self._switching_stage: bool = False
+        self._site_cfg_cache: dict[str, dict[str, Any]] = {}
 
         # Runtime state
         self.site_id: str = "street_plaza"
         self.attachment_type: str = "snow_plow_auger"
+        self.attachment_coupled: bool = True
         self.lighting: str = "day"
         self.pose: list[float] = [-17.2, -10.8, 0.0]  # [x, y, yaw_deg]
         self.vx: float = 0.0
         self.wz: float = 0.0
+        self._cmd_vx: float = 0.0
+        self._cmd_wz: float = 0.0
+        self._prev_physx_pose: tuple[float, float, float] | None = None
         self.cleaning_mode: str = "idle"
         self.cleaning_requested_active: bool = False
+        self._last_attachment_active: bool = False
         self.chute_angle_deg: float = 35.0
         self.led_color: str = "blue"
         self.estop_active: bool = False
         self._auger_angle_deg: float = 0.0
         self._brush_angle_deg: float = 0.0
+        self._wheel_angle_left_deg: float = 0.0
+        self._wheel_angle_right_deg: float = 0.0
+
+        # Closed-loop drive_to_pose controller state (no instant teleportation)
+        self._drive_goal: tuple[float, float, float | None] | None = None
+        self._drive_status: str = "idle"  # idle|driving|reached|obstacle_waiting|manual|estop
+        self._drive_max_speed_mps: float = 0.55
+        self._drive_pos_tol_m: float = 0.22
+        self._drive_yaw_tol_deg: float = 10.0
+        self._drive_prev_heading_err: float = 0.0
+
+        # 360-degree 90-ray LiDAR cache
+        self._last_lidar_scan: dict[str, Any] = {
+            "lidar_points": [],
+            "obstacle_detected": False,
+            "obstacle_distance_m": None,
+            "obstacle_xy": None,
+            "source": "uninitialized",
+        }
+        self._last_lidar_pose: tuple[float, float, float] | None = None
+        self._last_lidar_ts: float = 0.0
 
         # Pedestrian patrol state
         self._ped_running: bool = False
@@ -518,7 +678,37 @@ class LiveCleanerController:
         if stage is not None:
             self._sync_from_stage(stage)
 
+    def set_site_switch_callback(self, callback: Callable[[str], Any] | None) -> None:
+        with self._lock:
+            self._site_switch_callback = callback
+
+    def begin_stage_switch(self) -> None:
+        """Suspend stepping & preserve Kit hooks during an intentional `set_site` scene reload."""
+        with self._lock:
+            self._switching_stage = True
+            self._drive_goal = None
+            self._drive_status = "idle"
+            self._cmd_vx = 0.0
+            self._cmd_wz = 0.0
+            self.vx = 0.0
+            self.wz = 0.0
+            self._prev_physx_pose = None
+            self._ped_running = False
+            self._ped_sampler = None
+            self._explicit_stage = None
+
+    def end_stage_switch(self, new_stage: Any | None = None) -> None:
+        """Resume stepping after a scene reload and sync state from `new_stage`."""
+        with self._lock:
+            if new_stage is not None:
+                self._explicit_stage = new_stage
+                self._ped_sampler = None
+                self._sync_from_stage(new_stage)
+            self._switching_stage = False
+
     def get_stage(self) -> Any | None:
+        if self._switching_stage:
+            return None
         if self._explicit_stage is not None:
             return self._explicit_stage
         try:
@@ -532,8 +722,61 @@ class LiveCleanerController:
         with self._lock:
             self._explicit_stage = stage
             self._ped_sampler = None
+            self._prev_physx_pose = None
+            self._drive_goal = None
+            self._drive_status = "idle"
+            self._cmd_vx = 0.0
+            self._cmd_wz = 0.0
+            self.vx = 0.0
+            self.wz = 0.0
+            self._last_lidar_pose = None
             if stage is not None:
                 self._sync_from_stage(stage)
+
+    def _load_site_cfg(self, site_id: str) -> dict[str, Any]:
+        if site_id in self._site_cfg_cache:
+            return self._site_cfg_cache[site_id]
+        path = self.root / "sites" / site_id / "site.json"
+        if path.is_file():
+            try:
+                cfg = json.loads(path.read_text(encoding="utf-8"))
+                self._site_cfg_cache[site_id] = cfg
+                return cfg
+            except Exception:
+                pass
+        return {
+            "site_id": site_id,
+            "bounds_m": {"x_min": -20.0, "x_max": 20.0, "y_min": -14.0, "y_max": 14.0},
+            "static_obstacles": [],
+        }
+
+    def _is_physx_active(self) -> bool:
+        if self._physics_mode_override is not None:
+            return bool(self._physics_mode_override)
+        if not self._kit_attached:
+            return False
+        try:
+            import omni.timeline
+
+            return bool(omni.timeline.get_timeline_interface().is_playing())
+        except Exception:
+            return False
+
+    def _read_robot_world_pose(self, stage: Any) -> tuple[float, float, float] | None:
+        """Read world `(x, y, yaw_deg)` from `/World/Robot/DriveBase` (or `/World/Robot` fallback)."""
+        Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        for path in (f"{self.robot_path}/DriveBase", self.robot_path):
+            prim = stage.GetPrimAtPath(path)
+            if prim and prim.IsValid():
+                try:
+                    mat = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+                    tr = mat.ExtractTranslation()
+                    fwd = mat.TransformDir(Gf.Vec3d(1.0, 0.0, 0.0))
+                    yaw_deg = _wrap_angle_deg(math.degrees(math.atan2(float(fwd[1]), float(fwd[0]))))
+                    return (float(tr[0]), float(tr[1]), yaw_deg)
+                except Exception:
+                    continue
+        return None
 
     def _sync_from_stage(self, stage: Any) -> None:
         _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
@@ -551,8 +794,13 @@ class LiveCleanerController:
             aa = robot.GetAttribute("cleaner:activeAttachment")
             if aa and aa.Get():
                 self.attachment_type = str(aa.Get())
-            tr, rot, _sc, _pv, _ord = UsdGeom.XformCommonAPI(robot).GetXformVectors(0)
-            self.pose = [round(float(tr[0]), 4), round(float(tr[1]), 4), round(float(rot[2]), 2)]
+            wp = self._read_robot_world_pose(stage)
+            if wp is not None:
+                self.pose = [round(wp[0], 4), round(wp[1], 4), round(wp[2], 2)]
+                self._prev_physx_pose = wp
+            else:
+                tr, rot, _sc, _pv, _ord = UsdGeom.XformCommonAPI(robot).GetXformVectors(0)
+                self.pose = [round(float(tr[0]), 4), round(float(tr[1]), 4), round(float(rot[2]), 2)]
         ped = stage.GetPrimAtPath(self.pedestrian_path)
         if ped and ped.IsValid():
             tr, rot, _sc, _pv, _ord = UsdGeom.XformCommonAPI(ped).GetXformVectors(0)
@@ -563,19 +811,25 @@ class LiveCleanerController:
         return stage.GetSessionLayer() or stage.GetRootLayer()
 
     def _compute_module_status(self) -> dict[str, Any]:
+        """Strict 3-module hardware interlock (DriveBase -> PerceptionDeck -> CleaningAttachment)."""
         moving = (abs(self.vx) > 0.03 or abs(self.wz) > 0.05) and not self.estop_active
-        interlock_ok = bool(moving and self.cleaning_mode != "idle" and not self.estop_active)
-        active = bool(self.cleaning_requested_active and not self.estop_active and self.cleaning_mode != "idle")
+        interlock_ok = bool(
+            moving
+            and self.attachment_coupled
+            and self.cleaning_mode != "idle"
+            and not self.estop_active
+        )
+        attachment_active = bool(self.cleaning_requested_active and interlock_ok)
         return {
             "drive_base_moving": moving,
             "drive_base_ok": not self.estop_active,
-            "perception_analyzing": moving or active,
+            "perception_analyzing": bool(moving and not self.estop_active),
             "perception_ok": True,
             "perception_snow_fouled": False,
             "attachment_type": self.attachment_type,
-            "attachment_coupled": True,
+            "attachment_coupled": self.attachment_coupled,
             "attachment_interlock_ok": interlock_ok,
-            "attachment_active": active and (interlock_ok or self.cleaning_requested_active),
+            "attachment_active": attachment_active,
         }
 
     def _apply_led_color(self, stage: Any, color_name: str) -> None:
@@ -601,10 +855,17 @@ class LiveCleanerController:
                 if attr:
                     attr.Set(col_key)
 
-    def _apply_wheel_drives(self, stage: Any, vx: float, wz: float) -> None:
+    def _apply_wheel_drives(
+        self,
+        stage: Any,
+        vx: float,
+        wz: float,
+        *,
+        use_skid_steer_scale: bool = False,
+    ) -> None:
         _Gf, _Sdf, Usd, _UsdGeom, _UsdLux, UsdPhysics, *_ = import_pxr()
-        wheel_r = 0.19
-        half_track = 0.34
+        wheel_r = self.WHEEL_RADIUS_M
+        half_track = self.SKID_STEER_HALF_TRACK_M if use_skid_steer_scale else self.WHEEL_HALF_TRACK_M
         v_left = (vx - wz * half_track) / wheel_r
         v_right = (vx + wz * half_track) / wheel_r
         deg_l = math.degrees(v_left)
@@ -623,9 +884,36 @@ class LiveCleanerController:
                     if drive:
                         drive.GetTargetVelocityAttr().Set(float(vel_deg))
 
-    def _apply_robot_pose(self, stage: Any, x: float, y: float, yaw_deg: float) -> None:
+    def _apply_wheel_visuals_kinematic(self, stage: Any, dt: float, vx: float, wz: float) -> None:
+        """Rotate the 4 wheel Visuals in offline kinematic mode (`omega = v / R`). Never called in PhysX mode."""
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        if dt <= 0.0:
+            return
+        wheel_r = self.WHEEL_RADIUS_M
+        half_track = self.WHEEL_HALF_TRACK_M
+        omega_l = (vx - wz * half_track) / wheel_r
+        omega_r = (vx + wz * half_track) / wheel_r
+        self._wheel_angle_left_deg = (self._wheel_angle_left_deg + math.degrees(omega_l) * dt) % 360.0
+        self._wheel_angle_right_deg = (self._wheel_angle_right_deg + math.degrees(omega_r) * dt) % 360.0
+        wheel_angles = {
+            "FrontLeftWheel": self._wheel_angle_left_deg,
+            "RearLeftWheel": self._wheel_angle_left_deg,
+            "FrontRightWheel": self._wheel_angle_right_deg,
+            "RearRightWheel": self._wheel_angle_right_deg,
+        }
+        with Usd.EditContext(stage, self._session_layer(stage)):
+            for w_name, angle_deg in wheel_angles.items():
+                vis_prim = stage.GetPrimAtPath(f"{self.robot_path}/DriveBase/{w_name}/Visuals")
+                if vis_prim and vis_prim.IsValid():
+                    xf = UsdGeom.Xformable(vis_prim)
+                    ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateY]
+                    op = ops[0] if ops else xf.AddRotateYOp(UsdGeom.XformOp.PrecisionDouble)
+                    op.Set(float(angle_deg))
+
+    def _apply_robot_pose_kinematic(self, stage: Any, x: float, y: float, yaw_deg: float) -> None:
+        """Write robot root Xform ONLY in offline kinematic mode (or explicit spawn teleport when paused)."""
         Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
-        self.pose = [round(float(x), 4), round(float(y), 4), round(float(yaw_deg), 2)]
+        self.pose = [round(float(x), 4), round(float(y), 4), round(_wrap_angle_deg(yaw_deg), 2)]
         robot = stage.GetPrimAtPath(self.robot_path)
         if robot and robot.IsValid():
             with Usd.EditContext(stage, self._session_layer(stage)):
@@ -633,9 +921,26 @@ class LiveCleanerController:
                 api.SetTranslate(Gf.Vec3d(self.pose[0], self.pose[1], 0.0))
                 api.SetRotate(Gf.Vec3f(0.0, 0.0, self.pose[2]))
 
-    def _apply_cleaning_deck_visuals(self, stage: Any) -> None:
+    def teleport_to_pose(self, stage: Any, x: float, y: float, yaw_deg: float) -> None:
+        """Explicit kinematic teleport strictly for spawn/reset when physics is stopped (never during driving)."""
+        with self._lock:
+            self._drive_goal = None
+            self._drive_status = "idle"
+            self._cmd_vx = 0.0
+            self._cmd_wz = 0.0
+            self.vx = 0.0
+            self.wz = 0.0
+            self._prev_physx_pose = (float(x), float(y), _wrap_angle_deg(yaw_deg))
+            if stage is not None:
+                self._apply_wheel_drives(stage, 0.0, 0.0)
+                self._apply_robot_pose_kinematic(stage, x, y, yaw_deg)
+            else:
+                self.pose = [round(float(x), 4), round(float(y), 4), round(_wrap_angle_deg(yaw_deg), 2)]
+
+    def _apply_cleaning_deck_visuals(self, stage: Any, *, attachment_active: bool | None = None) -> None:
         Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
         att_path = f"{self.robot_path}/CleaningAttachment"
+        eff_active = self._compute_module_status()["attachment_active"] if attachment_active is None else bool(attachment_active)
         with Usd.EditContext(stage, self._session_layer(stage)):
             # Rotate DischargeChute to chute_angle_deg
             chute = stage.GetPrimAtPath(f"{att_path}/DischargeChute")
@@ -645,10 +950,10 @@ class LiveCleanerController:
                 op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
                 op.Set(float(self.chute_angle_deg))
 
-            # Raise/lower PlowBlade depending on active snow mode
+            # Raise/lower PlowBlade strictly gated by hardware interlock (attachment_active)
             blade = stage.GetPrimAtPath(f"{att_path}/PlowBlade")
             if blade and blade.IsValid():
-                blade_z = 0.016 if (self.cleaning_requested_active and self.cleaning_mode in ("snow_plow", "snow_blower", "turbo")) else 0.056
+                blade_z = 0.016 if (eff_active and self.cleaning_mode in ("snow_plow", "snow_blower", "turbo")) else 0.056
                 xf = UsdGeom.Xformable(blade)
                 ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeTranslate]
                 op = ops[0] if ops else xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble)
@@ -669,6 +974,204 @@ class LiveCleanerController:
                     ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
                     op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
                     op.Set(float((sign * self._brush_angle_deg) % 360.0))
+
+    # ------------------------------------------------------------------
+    # 360-Degree 90-Ray LiDAR (PhysX raycast in Kit + geometric fallback)
+    # ------------------------------------------------------------------
+    def _get_physx_query_interface(self) -> Any | None:
+        if not self._kit_attached and self._physics_mode_override is not True:
+            return None
+        try:
+            import omni.physx
+
+            return omni.physx.get_physx_scene_query_interface()
+        except Exception:
+            return None
+
+    def compute_lidar_scan(self, stage: Any | None = None, *, force: bool = False) -> dict[str, Any]:
+        """Compute 90-ray 360-degree LiDAR scan in world XY coordinates around the robot.
+
+        Uses `omni.physx.get_physx_scene_query_interface().raycast_closest` inside live Kit
+        (dual height band `z=0.55 m` + outer `z=0.22 m` to catch curbs, backpacks, cones,
+        and `Pedestrian01` without robot self-hits) with a deterministic geometric fallback
+        against `site.json` (`bounds_m`, `static_obstacles`), active `large_obstacle` targets,
+        and `Pedestrian01` when offline.
+        """
+        now = time.monotonic()
+        cur_pose = (self.pose[0], self.pose[1], self.pose[2])
+        if (
+            not force
+            and len(self._last_lidar_scan.get("lidar_points", [])) == self.LIDAR_NUM_RAYS
+            and self._last_lidar_pose == cur_pose
+            and (now - self._last_lidar_ts) < 0.08
+            and not self._ped_running
+        ):
+            return self._last_lidar_scan
+
+        num_rays = self.LIDAR_NUM_RAYS
+        r_min = self.LIDAR_MIN_RANGE_M
+        r_max = self.LIDAR_MAX_RANGE_M
+        ox, oy, yaw_deg = cur_pose
+        yaw_rad = math.radians(yaw_deg)
+
+        site_cfg = self._load_site_cfg(self.site_id)
+        bounds = site_cfg.get("bounds_m", {})
+        bx0 = float(bounds.get("x_min", -20.0))
+        bx1 = float(bounds.get("x_max", 20.0))
+        by0 = float(bounds.get("y_min", -14.0))
+        by1 = float(bounds.get("y_max", 14.0))
+
+        physx_query = self._get_physx_query_interface()
+        points: list[list[float]] = []
+        min_front_dist: float | None = None
+        min_front_xy: list[float] | None = None
+        source = "geometric_fallback"
+
+        if physx_query is not None:
+            source = "physx"
+            robot_prefix = self.robot_path + "/"
+            low_start_offset = 0.68
+            for i in range(num_rays):
+                rel_rad = (2.0 * math.pi * i) / num_rays
+                ang = yaw_rad + rel_rad
+                dx = math.cos(ang)
+                dy = math.sin(ang)
+                best_d = r_max
+
+                # Clamp to site perimeter bounds as upper bound
+                if dx > 1e-9:
+                    best_d = min(best_d, (bx1 - ox) / dx)
+                elif dx < -1e-9:
+                    best_d = min(best_d, (bx0 - ox) / dx)
+                if dy > 1e-9:
+                    best_d = min(best_d, (by1 - oy) / dy)
+                elif dy < -1e-9:
+                    best_d = min(best_d, (by0 - oy) / dy)
+
+                # Band 1: z = 0.55 m (above chassis collider 0.50 m & wheels 0.38 m -> zero self-hit)
+                try:
+                    hit1 = physx_query.raycast_closest((ox, oy, 0.55), (dx, dy, 0.0), best_d, True)
+                    if hit1 and hit1.get("hit", False):
+                        d1 = float(hit1["distance"])
+                        cpath = str(hit1.get("collision") or "")
+                        pos_z = float(hit1["position"][2]) if "position" in hit1 else 0.55
+                        nrm_z = abs(float(hit1["normal"][2])) if "normal" in hit1 else 0.0
+                        self_hit = cpath == self.robot_path or cpath.startswith(robot_prefix)
+                        floor_hit = pos_z <= 0.05 and nrm_z >= 0.85
+                        if not self_hit and not floor_hit and r_min <= d1 < best_d:
+                            best_d = d1
+                except Exception:
+                    pass
+
+                # Band 2: z = 0.22 m starting outside robot footprint (curbs 0.24 m, backpack 0.48 m)
+                if best_d > low_start_offset + 0.05:
+                    try:
+                        rem = best_d - low_start_offset
+                        hit2 = physx_query.raycast_closest(
+                            (ox + dx * low_start_offset, oy + dy * low_start_offset, 0.22),
+                            (dx, dy, 0.0),
+                            rem,
+                            True,
+                        )
+                        if hit2 and hit2.get("hit", False):
+                            d2 = low_start_offset + float(hit2["distance"])
+                            cpath = str(hit2.get("collision") or "")
+                            pos_z = float(hit2["position"][2]) if "position" in hit2 else 0.22
+                            nrm_z = abs(float(hit2["normal"][2])) if "normal" in hit2 else 0.0
+                            self_hit = cpath == self.robot_path or cpath.startswith(robot_prefix)
+                            floor_hit = pos_z <= 0.05 and nrm_z >= 0.85
+                            if not self_hit and not floor_hit and r_min <= d2 < best_d:
+                                best_d = d2
+                    except Exception:
+                        pass
+
+                best_d = max(r_min, min(r_max, best_d))
+                hx = round(ox + dx * best_d, 3)
+                hy = round(oy + dy * best_d, 3)
+                points.append([hx, hy])
+
+                rel_deg = _wrap_angle_deg(math.degrees(rel_rad))
+                if abs(rel_deg) <= self.FORWARD_CONE_HALF_DEG:
+                    if min_front_dist is None or best_d < min_front_dist:
+                        min_front_dist = best_d
+                        min_front_xy = [hx, hy]
+        else:
+            # Offline geometric raycast against site bounds, static_obstacles, large_obstacle targets, and Pedestrian01
+            boxes: list[tuple[float, float, float, float]] = []
+            for obs in site_cfg.get("static_obstacles", []):
+                cx, cy = float(obs["x"]), float(obs["y"])
+                hw, hh = float(obs["w"]) * 0.5, float(obs["h"]) * 0.5
+                boxes.append((cx - hw, cx + hw, cy - hh, cy + hh))
+
+            circles: list[tuple[float, float, float]] = []
+            st = stage or self.get_stage()
+            if st is not None:
+                _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
+                t_root = st.GetPrimAtPath("/World/Targets")
+                if t_root and t_root.IsValid():
+                    for child in t_root.GetChildren():
+                        k_attr = child.GetAttribute("cleaner:kind")
+                        c_attr = child.GetAttribute("cleaner:cleared")
+                        kind = str(k_attr.Get()) if k_attr and k_attr.Get() else ""
+                        is_clr = bool(c_attr.Get()) if c_attr else False
+                        if kind == "large_obstacle" and not is_clr:
+                            tr, *_ = UsdGeom.XformCommonAPI(child).GetXformVectors(0)
+                            r_attr = child.GetAttribute("cleaner:radiusM")
+                            cr = max(0.35, float(r_attr.Get())) if r_attr and r_attr.Get() else 0.40
+                            circles.append((float(tr[0]), float(tr[1]), cr))
+            # Include Pedestrian01 collider footprint
+            if self._ped_pos is not None and len(self._ped_pos) >= 2:
+                circles.append((float(self._ped_pos[0]), float(self._ped_pos[1]), 0.42))
+
+            for i in range(num_rays):
+                rel_rad = (2.0 * math.pi * i) / num_rays
+                ang = yaw_rad + rel_rad
+                dx = math.cos(ang)
+                dy = math.sin(ang)
+                best_d = r_max
+
+                if dx > 1e-9:
+                    best_d = min(best_d, (bx1 - ox) / dx)
+                elif dx < -1e-9:
+                    best_d = min(best_d, (bx0 - ox) / dx)
+                if dy > 1e-9:
+                    best_d = min(best_d, (by1 - oy) / dy)
+                elif dy < -1e-9:
+                    best_d = min(best_d, (by0 - oy) / dy)
+
+                for min_x, max_x, min_y, max_y in boxes:
+                    d = _ray_aabb_distance(ox, oy, dx, dy, min_x, max_x, min_y, max_y)
+                    if d is not None and 0.12 <= d < best_d:
+                        best_d = d
+
+                for cx, cy, cr in circles:
+                    d = _ray_circle_distance(ox, oy, dx, dy, cx, cy, cr)
+                    if d is not None and 0.08 <= d < best_d:
+                        best_d = d
+
+                best_d = max(r_min, min(r_max, best_d))
+                hx = round(ox + dx * best_d, 3)
+                hy = round(oy + dy * best_d, 3)
+                points.append([hx, hy])
+
+                rel_deg = _wrap_angle_deg(math.degrees(rel_rad))
+                if abs(rel_deg) <= self.FORWARD_CONE_HALF_DEG:
+                    if min_front_dist is None or best_d < min_front_dist:
+                        min_front_dist = best_d
+                        min_front_xy = [hx, hy]
+
+        obstacle_detected = bool(min_front_dist is not None and min_front_dist < self.OBSTACLE_STOP_DIST_M)
+        scan = {
+            "lidar_points": points,
+            "obstacle_detected": obstacle_detected,
+            "obstacle_distance_m": round(float(min_front_dist), 3) if min_front_dist is not None else None,
+            "obstacle_xy": min_front_xy if obstacle_detected else None,
+            "source": source,
+        }
+        self._last_lidar_scan = scan
+        self._last_lidar_pose = cur_pose
+        self._last_lidar_ts = now
+        return scan
 
     def _grow_nearest_snow_dump(self, stage: Any, tx: float, ty: float) -> str | None:
         Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
@@ -718,31 +1221,43 @@ class LiveCleanerController:
         return {"total": total, "cleared": cleared, "remaining_ids": remaining}
 
     def step(self, dt_s: float, stage: Any | None = None) -> None:
-        """Advance kinematic pose, spinning auger/brushes, and 101-joint pedestrian patrol by `dt_s`."""
+        """Advance closed-loop 4WD drive, interlocked auger/brushes, LiDAR, and 101-joint pedestrian."""
         Gf, Sdf, Usd, UsdGeom, _UsdLux, _UsdPhysics, _UsdShade, UsdSkel, *_ = import_pxr()
         with self._lock:
+            if self._switching_stage:
+                return
             st = stage or self.get_stage()
             if st is None:
                 return
             dt = max(0.0, min(0.25, float(dt_s)))
-            if not self.estop_active and (abs(self.vx) > 1e-4 or abs(self.wz) > 1e-4):
-                yaw_rad = math.radians(self.pose[2])
-                nx = self.pose[0] + self.vx * math.cos(yaw_rad) * dt
-                ny = self.pose[1] + self.vx * math.sin(yaw_rad) * dt
-                nyaw = ((self.pose[2] + math.degrees(self.wz) * dt + 180.0) % 360.0) - 180.0
-                self._apply_robot_pose(st, nx, ny, nyaw)
+            physx_active = self._is_physx_active()
 
-            # Spin active snow auger or indoor side brushes
-            if self.cleaning_requested_active and not self.estop_active and self.cleaning_mode != "idle":
-                if self.attachment_type == "snow_plow_auger":
-                    rpm = 260.0 if self.cleaning_mode == "turbo" else 180.0
-                    self._auger_angle_deg = (self._auger_angle_deg + rpm * 6.0 * dt) % 360.0
-                else:
-                    rpm = 145.0 if self.cleaning_mode in ("vacuum_turbo", "turbo") else 95.0
-                    self._brush_angle_deg = (self._brush_angle_deg + rpm * 6.0 * dt) % 360.0
-                self._apply_cleaning_deck_visuals(st)
+            # 1. In dynamic PhysX mode, read real simulated chassis pose & twist from DriveBase
+            if physx_active:
+                wp = self._read_robot_world_pose(st)
+                if wp is not None:
+                    self.pose = [round(wp[0], 4), round(wp[1], 4), round(wp[2], 2)]
+                    if self._prev_physx_pose is not None and dt > 1e-4:
+                        dx_m = wp[0] - self._prev_physx_pose[0]
+                        dy_m = wp[1] - self._prev_physx_pose[1]
+                        dyaw_deg = _wrap_angle_deg(wp[2] - self._prev_physx_pose[2])
+                        yaw_r = math.radians(wp[2])
+                        vx_meas = (dx_m * math.cos(yaw_r) + dy_m * math.sin(yaw_r)) / dt
+                        wz_meas = math.radians(dyaw_deg) / dt
+                        # Smooth and zero microscopic PhysX solver jitter when commanded stopped
+                        if abs(self._cmd_vx) < 1e-3 and abs(self._cmd_wz) < 1e-3 and abs(vx_meas) < 0.05 and abs(wz_meas) < 0.08:
+                            self.vx = 0.0
+                            self.wz = 0.0
+                        else:
+                            self.vx = 0.45 * vx_meas + 0.55 * self.vx
+                            self.wz = 0.45 * wz_meas + 0.55 * self.wz
+                            if abs(self.vx) < 0.005:
+                                self.vx = 0.0
+                            if abs(self.wz) < 0.005:
+                                self.wz = 0.0
+                    self._prev_physx_pose = wp
 
-            # Step 101-joint pedestrian patrol
+            # 2. Step 101-joint pedestrian patrol BEFORE LiDAR scan so scan sees latest pedestrian pose
             if self._ped_running and self._ped_animator is not None:
                 ped = st.GetPrimAtPath(self.pedestrian_path)
                 if ped and ped.IsValid():
@@ -778,10 +1293,227 @@ class LiveCleanerController:
                         skel_over = st.OverridePrim(skel_path)
                         UsdSkel.BindingAPI.Apply(skel_over).CreateAnimationSourceRel().SetTargets([Sdf.Path(live_anim_path)])
 
+            # 3. Refresh 360-degree 90-ray LiDAR scan
+            scan = self.compute_lidar_scan(st)
+
+            # 4. Closed-loop P/PD controller for `drive_to_pose` (or direct velocity control)
+            if self.estop_active:
+                self._cmd_vx = 0.0
+                self._cmd_wz = 0.0
+                self.vx = 0.0
+                self.wz = 0.0
+                self._drive_goal = None
+                self._drive_status = "estop"
+                self._apply_wheel_drives(st, 0.0, 0.0, use_skid_steer_scale=physx_active)
+            elif self._drive_goal is not None:
+                gx, gy, gyaw_opt = self._drive_goal
+                dx = gx - self.pose[0]
+                dy = gy - self.pose[1]
+                dist = math.hypot(dx, dy)
+                vx_cmd = 0.0
+                wz_cmd = 0.0
+
+                if dist > self._drive_pos_tol_m:
+                    target_yaw = math.degrees(math.atan2(dy, dx))
+                    err_deg = _wrap_angle_deg(target_yaw - self.pose[2])
+                    err_rad = math.radians(err_deg)
+                    d_err = (err_rad - self._drive_prev_heading_err) / max(dt, 0.01) if dt > 0.0 else 0.0
+                    self._drive_prev_heading_err = err_rad
+                    wz_cmd = max(-1.15, min(1.15, 1.85 * err_rad + 0.12 * d_err))
+                    if abs(err_deg) > 36.0:
+                        # Turn in place first so 4WD skid-steer tracks cleanly without wide arcs
+                        vx_cmd = 0.0
+                        if abs(wz_cmd) < 0.28:
+                            wz_cmd = math.copysign(0.28, err_rad)
+                    else:
+                        align = max(0.25, math.cos(err_rad))
+                        approach = min(1.0, dist / 0.85)
+                        vx_cmd = max(0.14, self._drive_max_speed_mps * approach * align)
+                        vx_cmd = min(self._drive_max_speed_mps, vx_cmd)
+                        if not physx_active and dt > 0.0:
+                            vx_cmd = min(vx_cmd, dist / dt)
+
+                    # Forward obstacle safety hold during forward driving (allows turning away)
+                    front_obs = bool(scan.get("obstacle_detected"))
+                    front_dist = scan.get("obstacle_distance_m")
+                    if vx_cmd > 0.05 and front_obs and front_dist is not None and float(front_dist) < 1.15:
+                        vx_cmd = 0.0
+                        wz_cmd = 0.0
+                        self._drive_status = "obstacle_waiting"
+                    else:
+                        self._drive_status = "driving"
+                else:
+                    # Within position tolerance (<= 0.25 m): align final yaw if requested
+                    if gyaw_opt is None:
+                        self._drive_goal = None
+                        self._drive_status = "reached"
+                        vx_cmd = 0.0
+                        wz_cmd = 0.0
+                    else:
+                        yaw_err_deg = _wrap_angle_deg(gyaw_opt - self.pose[2])
+                        if abs(yaw_err_deg) <= self._drive_yaw_tol_deg:
+                            self._drive_goal = None
+                            self._drive_status = "reached"
+                            vx_cmd = 0.0
+                            wz_cmd = 0.0
+                        else:
+                            yaw_err_rad = math.radians(yaw_err_deg)
+                            wz_cmd = max(-0.95, min(0.95, 1.65 * yaw_err_rad))
+                            if abs(wz_cmd) < 0.22:
+                                wz_cmd = math.copysign(0.22, yaw_err_rad)
+                            if not physx_active and dt > 0.0:
+                                max_step_wz = abs(yaw_err_rad) / dt
+                                if abs(wz_cmd) > max_step_wz:
+                                    wz_cmd = math.copysign(max_step_wz, yaw_err_rad)
+                            vx_cmd = 0.0
+                            self._drive_status = "driving"
+
+                self._cmd_vx = vx_cmd
+                self._cmd_wz = wz_cmd
+                self._apply_wheel_drives(st, vx_cmd, wz_cmd, use_skid_steer_scale=physx_active)
+
+                if not physx_active:
+                    self.vx = vx_cmd
+                    self.wz = wz_cmd
+                    if dt > 0.0 and (abs(vx_cmd) > 1e-4 or abs(wz_cmd) > 1e-4):
+                        yaw_rad = math.radians(self.pose[2])
+                        bounds = self._load_site_cfg(self.site_id).get("bounds_m", {})
+                        nx = self.pose[0] + vx_cmd * math.cos(yaw_rad) * dt
+                        ny = self.pose[1] + vx_cmd * math.sin(yaw_rad) * dt
+                        nx = max(float(bounds.get("x_min", -20.0)) + 0.6, min(float(bounds.get("x_max", 20.0)) - 0.6, nx))
+                        ny = max(float(bounds.get("y_min", -14.0)) + 0.6, min(float(bounds.get("y_max", 14.0)) - 0.6, ny))
+                        nyaw = _wrap_angle_deg(self.pose[2] + math.degrees(wz_cmd) * dt)
+                        self._apply_robot_pose_kinematic(st, nx, ny, nyaw)
+                        self._apply_wheel_visuals_kinematic(st, dt, vx_cmd, wz_cmd)
+            else:
+                # Direct velocity command mode (teleop / idle)
+                if not physx_active:
+                    self.vx = self._cmd_vx
+                    self.wz = self._cmd_wz
+                    if dt > 0.0 and (abs(self.vx) > 1e-4 or abs(self.wz) > 1e-4):
+                        yaw_rad = math.radians(self.pose[2])
+                        bounds = self._load_site_cfg(self.site_id).get("bounds_m", {})
+                        nx = self.pose[0] + self.vx * math.cos(yaw_rad) * dt
+                        ny = self.pose[1] + self.vx * math.sin(yaw_rad) * dt
+                        nx = max(float(bounds.get("x_min", -20.0)) + 0.6, min(float(bounds.get("x_max", 20.0)) - 0.6, nx))
+                        ny = max(float(bounds.get("y_min", -14.0)) + 0.6, min(float(bounds.get("y_max", 14.0)) - 0.6, ny))
+                        nyaw = _wrap_angle_deg(self.pose[2] + math.degrees(self.wz) * dt)
+                        self._apply_robot_pose_kinematic(st, nx, ny, nyaw)
+                        self._apply_wheel_visuals_kinematic(st, dt, self.vx, self.wz)
+                else:
+                    self._apply_wheel_drives(st, self._cmd_vx, self._cmd_wz, use_skid_steer_scale=True)
+
+            # 5. Strict 3-Module Hardware Interlock: spin auger/brushes ONLY when attachment_active == True!
+            modules = self._compute_module_status()
+            att_active = bool(modules["attachment_active"])
+            if att_active:
+                if self.attachment_type == "snow_plow_auger":
+                    if self.cleaning_mode in ("snow_blower", "turbo"):
+                        rpm = 260.0 if self.cleaning_mode == "turbo" else 180.0
+                        self._auger_angle_deg = (self._auger_angle_deg + rpm * 6.0 * dt) % 360.0
+                else:
+                    if self.cleaning_mode in ("vacuum_eco", "vacuum_turbo", "turbo"):
+                        rpm = 145.0 if self.cleaning_mode in ("vacuum_turbo", "turbo") else 95.0
+                        self._brush_angle_deg = (self._brush_angle_deg + rpm * 6.0 * dt) % 360.0
+                self._apply_cleaning_deck_visuals(st, attachment_active=True)
+            elif self._last_attachment_active:
+                # Immediately lift blade and freeze auger/brushes the instant DriveBase stops!
+                self._apply_cleaning_deck_visuals(st, attachment_active=False)
+            self._last_attachment_active = att_active
+
+    # ------------------------------------------------------------------
+    # Thread-Safe Main-Thread Command Queue (Kit) & Dispatcher
+    # ------------------------------------------------------------------
+    def dispatch_command(self, request: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+        """Execute command via Kit main-thread queue when `attach_kit_stream=True`, else synchronously."""
+        if not self._use_main_thread_queue:
+            res = self.handle_command(request, allow_deferred=False)
+            if isinstance(res, _DeferredCommandResponse):
+                return res.on_complete(False)
+            return res
+
+        cmd_name = str(
+            request.get("cmd") or request.get("command") or request.get("action") or request.get("method") or ""
+        ).strip()
+        if timeout_s is not None:
+            eff_timeout = max(0.05, float(timeout_s))
+        elif cmd_name == "set_site":
+            eff_timeout = max(25.0, self.command_dispatch_timeout_s)
+        else:
+            eff_timeout = self.command_dispatch_timeout_s
+
+        item = _QueuedCommand(request=request)
+        self._cmd_queue.put(item)
+        if not item.done.wait(timeout=eff_timeout):
+            item.cancelled = True
+            return {
+                "ok": False,
+                "cmd": cmd_name,
+                "error": f"main_thread_dispatch_timeout:{eff_timeout:.2f}s",
+            }
+        if item.error is not None:
+            return {"ok": False, "cmd": cmd_name, "error": f"internal_error:{item.error}"}
+        return item.result if item.result is not None else {"ok": False, "cmd": cmd_name, "error": "empty_result"}
+
+    def process_pending_commands(self, max_commands: int = 32) -> int:
+        """Drain queued TCP commands strictly on Kit's main thread inside `_on_update`."""
+        processed = 0
+        for _ in range(max(1, int(max_commands))):
+            try:
+                item = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item.cancelled:
+                continue
+            processed += 1
+            try:
+                res = self.handle_command(item.request, allow_deferred=True)
+                if isinstance(res, _DeferredCommandResponse):
+                    def _wire_async(deferred: _DeferredCommandResponse, qitem: _QueuedCommand) -> None:
+                        try:
+                            fut = asyncio.ensure_future(deferred.awaitable)
+                        except RuntimeError as exc:
+                            qitem.result = {"ok": False, "cmd": deferred.cmd, "error": f"no_asyncio_loop:{exc}"}
+                            qitem.done.set()
+                            return
+
+                        def _on_done(f: Any) -> None:
+                            try:
+                                exc = f.exception()
+                                if exc is not None:
+                                    qitem.result = {"ok": False, "cmd": deferred.cmd, "error": f"async_failed:{exc}"}
+                                else:
+                                    qitem.result = deferred.on_complete(f.result())
+                            except Exception as cb_exc:
+                                qitem.error = cb_exc
+                            finally:
+                                qitem.done.set()
+
+                        fut.add_done_callback(_on_done)
+
+                    _wire_async(res, item)
+                else:
+                    item.result = res
+                    item.done.set()
+            except Exception as exc:
+                item.error = exc
+                item.done.set()
+        return processed
+
+    def _drain_pending_commands_with_error(self, error_msg: str) -> None:
+        while True:
+            try:
+                item = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if not item.done.is_set():
+                item.result = {"ok": False, "error": error_msg}
+                item.done.set()
+
     # ------------------------------------------------------------------
     # Command Dispatcher (all 14 locked JSON commands)
     # ------------------------------------------------------------------
-    def handle_command(self, request: dict[str, Any]) -> dict[str, Any]:
+    def handle_command(self, request: dict[str, Any], *, allow_deferred: bool = False) -> Any:
         Gf, Sdf, Usd, UsdGeom, _UsdLux, _UsdPhysics, UsdShade, *_ = import_pxr()
         with self._lock:
             cmd = str(
@@ -807,10 +1539,18 @@ class LiveCleanerController:
                     "site_id": self.site_id,
                     "attachment_type": self.attachment_type,
                     "stage_open": stage is not None,
+                    "physics_mode": self._is_physx_active(),
+                    "main_thread_queue": self._use_main_thread_queue,
                     "ts": now_iso,
                 }
 
             if cmd == "get_state":
+                if stage is not None and self._is_physx_active():
+                    wp = self._read_robot_world_pose(stage)
+                    if wp is not None:
+                        self.pose = [round(wp[0], 4), round(wp[1], 4), round(wp[2], 2)]
+                scan = self.compute_lidar_scan(stage)
+                modules = self._compute_module_status()
                 return {
                     "ok": True,
                     "cmd": "get_state",
@@ -821,12 +1561,23 @@ class LiveCleanerController:
                     "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]},
                     "vx": round(self.vx, 4),
                     "wz": round(self.wz, 4),
+                    "drive_status": self._drive_status,
+                    "drive_goal": (
+                        {"x": self._drive_goal[0], "y": self._drive_goal[1], "yaw_deg": self._drive_goal[2]}
+                        if self._drive_goal is not None
+                        else None
+                    ),
                     "cleaning_mode": self.cleaning_mode,
-                    "attachment_active": bool(self.cleaning_requested_active and not self.estop_active and self.cleaning_mode != "idle"),
+                    "attachment_active": bool(modules["attachment_active"]),
                     "chute_angle_deg": round(self.chute_angle_deg, 2),
                     "led_color": self.led_color,
                     "estop_active": self.estop_active,
-                    "modules": self._compute_module_status(),
+                    "modules": modules,
+                    "lidar_points": scan["lidar_points"],
+                    "lidar_source": scan["source"],
+                    "obstacle_detected": bool(scan["obstacle_detected"]),
+                    "obstacle_distance_m": scan["obstacle_distance_m"],
+                    "obstacle_xy": scan["obstacle_xy"],
                     "pedestrian": {
                         "running": self._ped_running,
                         "position": list(self._ped_pos),
@@ -840,40 +1591,127 @@ class LiveCleanerController:
             if cmd == "set_robot_velocity":
                 vx = float(params.get("vx", 0.0))
                 wz = float(params.get("wz", 0.0))
+                self._drive_goal = None
                 if self.estop_active:
+                    self._cmd_vx, self._cmd_wz = 0.0, 0.0
                     self.vx, self.wz = 0.0, 0.0
+                    self._drive_status = "estop"
                     if stage is not None:
-                        self._apply_wheel_drives(stage, 0.0, 0.0)
+                        self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
+                        self._apply_cleaning_deck_visuals(stage, attachment_active=False)
                     return {"ok": False, "cmd": cmd, "error": "estop_active", "vx": 0.0, "wz": 0.0}
-                self.vx = max(-1.2, min(1.2, vx))
-                self.wz = max(-1.5, min(1.5, wz))
+                self._cmd_vx = max(-1.2, min(1.2, vx))
+                self._cmd_wz = max(-1.5, min(1.5, wz))
+                physx_active = self._is_physx_active()
+                if not physx_active:
+                    self.vx = self._cmd_vx
+                    self.wz = self._cmd_wz
+                elif abs(self._cmd_vx) < 1e-3 and abs(self._cmd_wz) < 1e-3:
+                    self.vx = 0.0
+                    self.wz = 0.0
+                self._drive_status = "manual" if (abs(self._cmd_vx) > 1e-3 or abs(self._cmd_wz) > 1e-3) else "idle"
                 if stage is not None:
-                    self._apply_wheel_drives(stage, self.vx, self.wz)
-                return {"ok": True, "cmd": cmd, "vx": self.vx, "wz": self.wz}
+                    self._apply_wheel_drives(stage, self._cmd_vx, self._cmd_wz, use_skid_steer_scale=physx_active)
+                    mods = self._compute_module_status()
+                    if not mods["attachment_active"]:
+                        self._apply_cleaning_deck_visuals(stage, attachment_active=False)
+                return {"ok": True, "cmd": cmd, "vx": self._cmd_vx, "wz": self._cmd_wz, "drive_status": self._drive_status}
 
             if cmd == "drive_to_pose":
                 if self.estop_active:
-                    return {"ok": False, "cmd": cmd, "error": "estop_active", "pose": self.pose}
+                    return {"ok": False, "cmd": cmd, "error": "estop_active", "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]}}
                 x = float(params.get("x", self.pose[0]))
                 y = float(params.get("y", self.pose[1]))
-                yaw_deg = float(params.get("yaw_deg", self.pose[2]))
-                if stage is not None:
-                    self._apply_robot_pose(stage, x, y, yaw_deg)
+                yaw_raw = params.get("yaw_deg", None)
+                yaw_opt = _wrap_angle_deg(float(yaw_raw)) if yaw_raw is not None else None
+                max_speed = max(0.15, min(0.95, float(params.get("max_speed_mps", 0.55))))
+                pos_tol = max(0.05, min(0.25, float(params.get("pos_tol_m", 0.22))))
+                yaw_tol = max(2.0, min(45.0, float(params.get("yaw_tol_deg", 10.0))))
+
+                dist = math.hypot(x - self.pose[0], y - self.pose[1])
+                yaw_ok = yaw_opt is None or abs(_wrap_angle_deg(yaw_opt - self.pose[2])) <= yaw_tol
+                if dist <= pos_tol and yaw_ok:
+                    self._drive_goal = None
+                    self._cmd_vx = 0.0
+                    self._cmd_wz = 0.0
+                    self.vx = 0.0
+                    self.wz = 0.0
+                    self._drive_status = "reached"
+                    if stage is not None:
+                        self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
                 else:
-                    self.pose = [round(x, 4), round(y, 4), round(yaw_deg, 2)]
-                return {"ok": True, "cmd": cmd, "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]}}
+                    self._drive_goal = (x, y, yaw_opt)
+                    self._drive_max_speed_mps = max_speed
+                    self._drive_pos_tol_m = pos_tol
+                    self._drive_yaw_tol_deg = yaw_tol
+                    self._drive_prev_heading_err = 0.0
+                    self._drive_status = "driving"
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "drive_status": self._drive_status,
+                    "goal": {"x": x, "y": y, "yaw_deg": yaw_opt},
+                    "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]},
+                }
 
             if cmd == "set_site":
                 site_id = str(params.get("site_id", "")).strip()
                 if site_id not in VALID_SITES:
                     return {"ok": False, "cmd": cmd, "error": f"Unknown site_id {site_id!r}"}
-                self.site_id = site_id
+                force_reload = bool(params.get("force_reload", False))
                 default_att = "snow_plow_auger" if site_id == "street_plaza" else "indoor_vacuum"
+                current_stage_site = self.site_id
+                if stage is not None:
+                    world = stage.GetPrimAtPath("/World")
+                    if world and world.IsValid():
+                        sa = world.GetAttribute("cleaner:siteId")
+                        if sa and sa.Get():
+                            current_stage_site = str(sa.Get())
+
+                needs_reload = force_reload or (stage is None) or (site_id != current_stage_site)
+                self.site_id = site_id
                 self.attachment_type = default_att
-                switched_stage = False
-                if self._site_switch_callback is not None:
-                    switched_stage = bool(self._site_switch_callback(site_id))
-                elif stage is not None:
+                self._drive_goal = None
+                self._drive_status = "idle"
+                self._cmd_vx = 0.0
+                self._cmd_wz = 0.0
+                self.vx = 0.0
+                self.wz = 0.0
+
+                def _build_site_resp(reloaded: bool) -> dict[str, Any]:
+                    return {
+                        "ok": True,
+                        "cmd": cmd,
+                        "site_id": self.site_id,
+                        "attachment_type": self.attachment_type,
+                        "stage_reloaded": bool(reloaded),
+                    }
+
+                if self._site_switch_callback is not None and needs_reload:
+                    cb_res = self._site_switch_callback(site_id)
+                    if inspect.isawaitable(cb_res):
+                        def _finish_async(res_val: Any) -> dict[str, Any]:
+                            ok_reloaded = bool(res_val.get("ok", True)) if isinstance(res_val, dict) else bool(res_val)
+                            out = _build_site_resp(ok_reloaded)
+                            if isinstance(res_val, dict) and not ok_reloaded:
+                                out["ok"] = False
+                                out["error"] = str(res_val.get("error") or "site_switch_failed")
+                            return out
+
+                        if allow_deferred:
+                            return _DeferredCommandResponse(awaitable=cb_res, on_complete=_finish_async, cmd=cmd)
+                        try:
+                            asyncio.get_running_loop()
+                            asyncio.ensure_future(cb_res)
+                            out = _build_site_resp(True)
+                            out["stage_switch_pending"] = True
+                            return out
+                        except RuntimeError:
+                            return _finish_async(asyncio.run(cb_res))
+                    ok_reloaded = bool(cb_res.get("ok", True)) if isinstance(cb_res, dict) else bool(cb_res)
+                    return _build_site_resp(ok_reloaded)
+
+                if stage is not None:
                     with Usd.EditContext(stage, self._session_layer(stage)):
                         world = stage.GetPrimAtPath("/World")
                         if world and world.IsValid():
@@ -881,13 +1719,7 @@ class LiveCleanerController:
                             if sa:
                                 sa.Set(site_id)
                         set_robot_attachment(stage, default_att, robot_root_path=self.robot_path)
-                return {
-                    "ok": True,
-                    "cmd": cmd,
-                    "site_id": self.site_id,
-                    "attachment_type": self.attachment_type,
-                    "stage_reloaded": switched_stage,
-                }
+                return _build_site_resp(False)
 
             if cmd == "set_attachment":
                 att = str(params.get("attachment_type", "")).strip()
@@ -912,8 +1744,9 @@ class LiveCleanerController:
                 else:
                     self.cleaning_mode = mode
                     self.cleaning_requested_active = bool(active and mode != "idle")
+                modules = self._compute_module_status()
                 if stage is not None:
-                    self._apply_cleaning_deck_visuals(stage)
+                    self._apply_cleaning_deck_visuals(stage, attachment_active=bool(modules["attachment_active"]))
                     self._apply_led_color(stage, led)
                 else:
                     self.led_color = led
@@ -921,9 +1754,11 @@ class LiveCleanerController:
                     "ok": True,
                     "cmd": cmd,
                     "mode": self.cleaning_mode,
-                    "active": self.cleaning_requested_active,
+                    "active": bool(modules["attachment_active"]),
+                    "requested_active": self.cleaning_requested_active,
                     "chute_angle_deg": self.chute_angle_deg,
                     "led_color": self.led_color,
+                    "modules": modules,
                 }
 
             if cmd == "clear_target":
@@ -943,6 +1778,7 @@ class LiveCleanerController:
                     c_attr = t_prim.GetAttribute("cleaner:cleared")
                     if c_attr:
                         c_attr.Set(True)
+                self._last_lidar_pose = None
                 grown_dump = None
                 if self.site_id == "street_plaza" and kind in ("dry_snow", "wet_snow", ""):
                     grown_dump = self._grow_nearest_snow_dump(stage, float(tr[0]), float(tr[1]))
@@ -993,6 +1829,7 @@ class LiveCleanerController:
                             m.GetPrim().GetReferences().AddReference((mesh_dir / mesh_file).resolve().as_posix())
                             col = uv_box_mesh(stage, f"{t_path}/Collider", (0.0, 0.0, 0.35), (radius_m * 1.2, radius_m * 1.2, 0.70), None, solid=True)
                             UsdGeom.Imageable(col).MakeInvisible()
+                self._last_lidar_pose = None
                 return {"ok": True, "cmd": cmd, "target_id": tid, "kind": kind, "x": x, "y": y, "radius_m": radius_m}
 
             if cmd == "set_lighting":
@@ -1062,13 +1899,18 @@ class LiveCleanerController:
 
             if cmd == "safe_stop":
                 self.estop_active = True
+                self._drive_goal = None
+                self._drive_status = "estop"
+                self._cmd_vx = 0.0
+                self._cmd_wz = 0.0
                 self.vx = 0.0
                 self.wz = 0.0
                 self.cleaning_mode = "idle"
                 self.cleaning_requested_active = False
+                self._last_attachment_active = False
                 if stage is not None:
-                    self._apply_wheel_drives(stage, 0.0, 0.0)
-                    self._apply_cleaning_deck_visuals(stage)
+                    self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
+                    self._apply_cleaning_deck_visuals(stage, attachment_active=False)
                     self._apply_led_color(stage, "red")
                 else:
                     self.led_color = "red"
@@ -1076,6 +1918,8 @@ class LiveCleanerController:
 
             if cmd == "clear_safe_stop":
                 self.estop_active = False
+                if self._drive_status == "estop":
+                    self._drive_status = "idle"
                 if stage is not None:
                     self._apply_led_color(stage, "blue")
                 else:
@@ -1104,7 +1948,8 @@ class LiveCleanerController:
                         if not isinstance(req, dict):
                             resp = {"ok": False, "error": "request_must_be_json_object"}
                         else:
-                            resp = controller.handle_command(req)
+                            # Thread-safe: routes through Kit main-thread queue when attach_kit_stream=True
+                            resp = controller.dispatch_command(req)
                     except json.JSONDecodeError as exc:
                         resp = {"ok": False, "error": f"invalid_json:{exc}"}
                     except Exception as exc:
@@ -1128,6 +1973,10 @@ class LiveCleanerController:
         self._last_wall_s = time.monotonic()
 
         def _on_update(event) -> None:
+            # Always drain queued TCP commands on Kit's main thread first!
+            self.process_pending_commands()
+            if self._switching_stage:
+                return
             now = time.monotonic()
             dt = None
             try:
@@ -1144,8 +1993,19 @@ class LiveCleanerController:
         def _on_stage_closing(_event) -> None:
             self._ped_running = False
             self._ped_sampler = None
+            self._drive_goal = None
+            self._cmd_vx = 0.0
+            self._cmd_wz = 0.0
+            self.vx = 0.0
+            self.wz = 0.0
+            self._prev_physx_pose = None
+            if self._switching_stage:
+                # Planned site switch: keep Kit update subscription & TCP :8227 alive!
+                self._explicit_stage = None
+                return
             self._update_sub = None
             self._stage_closing_sub = None
+            self._drain_pending_commands_with_error("stage_closing")
 
         self._update_sub = app.get_update_event_stream().create_subscription_to_pop(
             _on_update, name="cleanbot.live_controller.update"
@@ -1166,6 +2026,15 @@ class LiveCleanerController:
         if self._tcp_server is not None:
             return {"ok": True, "running": True, "host": self.tcp_host, "port": self.tcp_port, "already_running": True}
         self.tcp_host = str(host)
+        self._use_main_thread_queue = bool(attach_kit_stream)
+        self._kit_attached = bool(attach_kit_stream)
+        if attach_kit_stream:
+            try:
+                self._attach_kit_hooks()
+            except Exception as exc:
+                self._use_main_thread_queue = False
+                self._kit_attached = False
+                return {"ok": False, "running": False, "host": self.tcp_host, "port": int(port), "error": f"Kit hook attach failed: {exc}"}
         srv = _ReuseThreadingTCPServer((self.tcp_host, int(port)), self._make_tcp_handler())
         self._tcp_server = srv
         self.tcp_port = int(srv.server_address[1])
@@ -1173,14 +2042,17 @@ class LiveCleanerController:
             target=srv.serve_forever, kwargs={"poll_interval": 0.15}, name=f"cleanbot-tcp-{self.tcp_port}", daemon=True
         )
         self._tcp_thread.start()
-        if attach_kit_stream:
-            self._attach_kit_hooks()
         return {"ok": True, "running": True, "host": self.tcp_host, "port": self.tcp_port, "already_running": False}
 
     def stop_tcp_server(self) -> dict[str, Any]:
         self._ped_running = False
+        self._drive_goal = None
+        self._use_main_thread_queue = False
+        self._kit_attached = False
+        self._switching_stage = False
         self._update_sub = None
         self._stage_closing_sub = None
+        self._drain_pending_commands_with_error("server_stopping")
         srv = self._tcp_server
         self._tcp_server = None
         if srv is not None:
@@ -1232,14 +2104,18 @@ def start_live_services(
     host: str = DEFAULT_TCP_HOST,
     stage: Any | None = None,
     attach_kit_stream: bool = True,
+    site_switch_callback: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Idempotently start singleton TCP `:8227` controller and HTTP `:8765` camera server."""
     ctrl = getattr(sys, _CTRL_SYS_ATTR, None)
     if ctrl is None or not isinstance(ctrl, LiveCleanerController):
-        ctrl = LiveCleanerController(stage=stage)
+        ctrl = LiveCleanerController(stage=stage, site_switch_callback=site_switch_callback)
         setattr(sys, _CTRL_SYS_ATTR, ctrl)
-    elif stage is not None:
-        ctrl.set_stage(stage)
+    else:
+        if stage is not None:
+            ctrl.set_stage(stage)
+        if site_switch_callback is not None:
+            ctrl.set_site_switch_callback(site_switch_callback)
     tcp_res = ctrl.start_tcp_server(host=host, port=tcp_port, attach_kit_stream=attach_kit_stream)
 
     cam_srv = getattr(sys, _CAM_HTTP_SYS_ATTR, None)

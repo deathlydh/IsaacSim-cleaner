@@ -1,9 +1,11 @@
 """SystemManager: coordinates active HAL mode, site/module swaps, lighting, and Isaac Sim auto-watch."""
 from __future__ import annotations
 
+import math
 import socket
 import threading
 from typing import Any
+import uuid
 
 from adapters.base import AttachmentType, CleanerHAL
 from adapters.mock_cleaner import MockCleanerAdapter
@@ -45,6 +47,7 @@ class SystemManager:
         self._isaac_starting: bool = bool(auto_isaac)
         self._isaac_auto_switched: bool = False
         self._auto_switch_attempted_online: bool = False
+        self._pedestrian_running: bool = False
 
         self._last_probe: dict[str, Any] = {
             "reachable": False,
@@ -259,6 +262,7 @@ class SystemManager:
                 "auto_isaac_watching": watching,
                 "isaac_auto_switched": bool(self._isaac_auto_switched),
                 "user_pinned_mock": bool(self._user_pinned_mock),
+                "pedestrian_running": bool(self._pedestrian_running),
                 "active_mode": self._active_mode,
                 "active_site_id": tel.site_id,
                 "active_attachment_type": tel.attachment_type,
@@ -402,7 +406,184 @@ class SystemManager:
                 if reachable
                 else "Мост Isaac Sim 6.1 (:8227) не обнаружен — запустите Cleaner_Full_3D_Start.bat или start_cleaner_3d.bat",
             )
+            st_block = res.get("state")
+            if isinstance(st_block, dict) and isinstance(st_block.get("pedestrian"), dict):
+                self._pedestrian_running = bool(st_block["pedestrian"].get("running", False))
+            res["pedestrian_running"] = bool(self._pedestrian_running)
             return res
+
+    def control_isaac_pedestrian(
+        self,
+        action: str,
+        *,
+        speed_mps: float | None = None,
+        hold_s: float | None = None,
+        loop: bool = True,
+    ) -> dict[str, Any]:
+        """Start or stop 101-joint Pedestrian01 patrol in live Isaac Sim (:8227) or Mock fallback."""
+        act = str(action).strip().lower()
+        if act not in ("start", "stop"):
+            raise ValueError(f"Unsupported pedestrian action: {action!r}")
+
+        with self._lock:
+            isaac_synced = False
+            kit_resp: dict[str, Any] | None = None
+            if self._isaac_connected or self._active_mode == "isaac":
+                if act == "start":
+                    params: dict[str, Any] = {"loop": bool(loop)}
+                    if speed_mps is not None:
+                        params["speed_mps"] = float(speed_mps)
+                    if hold_s is not None:
+                        params["hold_s"] = float(hold_s)
+                    kit_resp = self.sim_adapter.kit.send_command("start_pedestrian_patrol", params)
+                else:
+                    kit_resp = self.sim_adapter.kit.send_command("stop_pedestrian_patrol")
+                isaac_synced = bool(kit_resp.get("ok"))
+                if isaac_synced:
+                    self._isaac_connected = True
+
+            # Keep Mock stand in sync when Isaac Sim is offline or active_mode == mock
+            if self._active_mode == "mock" or not isaac_synced:
+                if act == "start":
+                    self.mock_adapter.inject_fault("pedestrian_crossing", {"persistent": True, "distance_m": 1.05})
+                else:
+                    self.mock_adapter.clear_faults()
+
+            self._pedestrian_running = act == "start"
+            actor = self.db.get_active_user()["username"]
+            self.db.record_event(
+                category="operator",
+                code="ISAAC_PEDESTRIAN_STARTED" if self._pedestrian_running else "ISAAC_PEDESTRIAN_STOPPED",
+                message=(
+                    f"Пешеход 3D {'запущен' if self._pedestrian_running else 'остановлен'} "
+                    f"({'Isaac Sim :8227' if isaac_synced else 'Mock-стенд'})"
+                ),
+                actor=actor,
+                payload={"action": act, "running": self._pedestrian_running, "isaac_synced": isaac_synced},
+            )
+            return {
+                "ok": True,
+                "action": act,
+                "running": self._pedestrian_running,
+                "isaac_synced": isaac_synced,
+                "kit_response": kit_resp,
+                "message": (
+                    "101-суставный пешеход запущен в 3D-сцене Isaac Sim"
+                    if (self._pedestrian_running and isaac_synced)
+                    else (
+                        "Пешеход остановлен в 3D-сцене Isaac Sim"
+                        if ((not self._pedestrian_running) and isaac_synced)
+                        else (
+                            "Пешеход активирован на карте Mock-стенда (Isaac Sim :8227 офлайн)"
+                            if self._pedestrian_running
+                            else "Пешеход остановлен на Mock-стенде"
+                        )
+                    )
+                ),
+            }
+
+    def spawn_isaac_target(
+        self,
+        kind: str,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        radius_m: float | None = None,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Spawn a live snowdrift, ice patch, puddle, or obstacle in Isaac Sim (:8227) & active adapter."""
+        valid_kinds = ("dry_snow", "wet_snow", "ice_patch", "large_obstacle", "wet_hazard", "dry_trash")
+        kind_s = str(kind).strip()
+        if kind_s not in valid_kinds:
+            raise ValueError(f"Unsupported target kind: {kind!r}")
+
+        with self._lock:
+            tel = self.active_adapter.get_telemetry()
+            site_cfg = load_site_config(tel.site_id)
+            bounds = site_cfg.get("bounds_m", {})
+            x_min = float(bounds.get("x_min", -18.0)) + 1.2
+            x_max = float(bounds.get("x_max", 18.0)) - 1.2
+            y_min = float(bounds.get("y_min", -12.0)) + 1.2
+            y_max = float(bounds.get("y_max", 12.0)) - 1.2
+
+            if x is None or y is None:
+                yaw_rad = math.radians(tel.pose.yaw_deg)
+                fx = tel.pose.x + math.cos(yaw_rad) * 2.4
+                fy = tel.pose.y + math.sin(yaw_rad) * 2.4
+                eff_x = round(max(x_min, min(x_max, fx)), 2)
+                eff_y = round(max(y_min, min(y_max, fy)), 2)
+            else:
+                eff_x = round(max(x_min, min(x_max, float(x))), 2)
+                eff_y = round(max(y_min, min(y_max, float(y))), 2)
+
+            default_r = 0.45 if kind_s == "large_obstacle" else (0.55 if kind_s in ("wet_hazard", "dry_trash") else 0.90)
+            eff_r = max(0.15, min(2.5, float(radius_m) if radius_m is not None else default_r))
+            eff_tid = (str(target_id).strip() if target_id else "") or f"live_{kind_s}_{uuid.uuid4().hex[:6]}"
+
+            isaac_synced = False
+            if self._isaac_connected or self._active_mode == "isaac":
+                resp = self.sim_adapter.kit.send_command(
+                    "spawn_target",
+                    {"target_id": eff_tid, "kind": kind_s, "x": eff_x, "y": eff_y, "radius_m": eff_r},
+                )
+                isaac_synced = bool(resp.get("ok"))
+                if isaac_synced:
+                    self._isaac_connected = True
+                # Keep SimCleanerAdapter local target list synchronized
+                self.sim_adapter._targets = [t for t in self.sim_adapter._targets if t.get("id") != eff_tid]
+                self.sim_adapter._targets.append({
+                    "id": eff_tid,
+                    "zone_id": site_cfg["zones"][0]["id"],
+                    "kind": kind_s,
+                    "label": f"Live {kind_s}",
+                    "x": eff_x,
+                    "y": eff_y,
+                    "radius_m": eff_r,
+                    "cleared": False,
+                    "flagged": False,
+                    "bypassed": False,
+                })
+
+            if self._active_mode == "mock" or not isaac_synced:
+                self.mock_adapter.inject_fault(
+                    "spawn_target",
+                    {"id": eff_tid, "kind": kind_s, "x": eff_x, "y": eff_y, "radius_m": eff_r, "label": f"Live {kind_s}"},
+                )
+
+            actor = self.db.get_active_user()["username"]
+            self.db.record_event(
+                category="operator",
+                code="ISAAC_TARGET_SPAWNED",
+                message=(
+                    f"Создан объект {kind_s} ({eff_tid}) в ({eff_x:.1f}, {eff_y:.1f}) "
+                    f"({'Isaac Sim :8227' if isaac_synced else 'Mock-стенд'})"
+                ),
+                actor=actor,
+                payload={
+                    "target_id": eff_tid,
+                    "kind": kind_s,
+                    "x": eff_x,
+                    "y": eff_y,
+                    "radius_m": eff_r,
+                    "site_id": tel.site_id,
+                    "isaac_synced": isaac_synced,
+                },
+            )
+            return {
+                "ok": True,
+                "target_id": eff_tid,
+                "kind": kind_s,
+                "x": eff_x,
+                "y": eff_y,
+                "radius_m": eff_r,
+                "site_id": tel.site_id,
+                "isaac_synced": isaac_synced,
+                "message": (
+                    f"Объект {kind_s} добавлен в 3D-сцену Isaac Sim ({eff_x:.1f}, {eff_y:.1f})"
+                    if isaac_synced
+                    else f"Объект {kind_s} добавлен на карту Mock-стенда ({eff_x:.1f}, {eff_y:.1f})"
+                ),
+            }
 
     def shutdown(self) -> None:
         """Stop background :8227 watcher thread cleanly and disconnect SimCleanerAdapter if active."""

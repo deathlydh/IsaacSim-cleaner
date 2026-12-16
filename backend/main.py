@@ -26,6 +26,8 @@ from backend.models import (
     CreateMissionRequest,
     DemoTriggerRequest,
     IncidentReviewRequest,
+    IsaacPedestrianRequest,
+    IsaacSpawnTargetRequest,
     SensorHeaterRequest,
     SystemAttachmentRequest,
     SystemLightingRequest,
@@ -251,6 +253,31 @@ def create_app(
     @app.post("/api/v1/system/isaac/probe")
     def post_isaac_probe() -> dict[str, Any]:
         return svc()["system_manager"].probe_isaac()
+
+    @app.post("/api/v1/system/isaac/pedestrian")
+    def post_isaac_pedestrian(req: IsaacPedestrianRequest) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].control_isaac_pedestrian(
+                req.action,
+                speed_mps=req.speed_mps,
+                hold_s=req.hold_s,
+                loop=req.loop,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/system/isaac/spawn-target")
+    def post_isaac_spawn_target(req: IsaacSpawnTargetRequest) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].spawn_isaac_target(
+                req.kind,
+                x=req.x,
+                y=req.y,
+                radius_m=req.radius_m,
+                target_id=req.target_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/v1/system/lighting")
     def post_system_lighting(req: SystemLightingRequest) -> dict[str, Any]:

@@ -4,6 +4,9 @@ import type {
   CleaningMode,
   DemoScenario,
   IncidentRecord,
+  IsaacPedestrianResponse,
+  IsaacSpawnKind,
+  IsaacSpawnTargetResponse,
   LightingPreset,
   MapData,
   MissionRecord,
@@ -107,6 +110,25 @@ export const api = {
 
   async probeIsaac(): Promise<{ connected?: boolean; ok?: boolean; message?: string }> {
     return requestJson('/system/isaac/probe', { method: 'POST' });
+  },
+
+  async controlIsaacPedestrian(action: 'start' | 'stop'): Promise<IsaacPedestrianResponse> {
+    return requestJson('/system/isaac/pedestrian', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+  },
+
+  async spawnIsaacTarget(payload: {
+    kind: IsaacSpawnKind;
+    x?: number;
+    y?: number;
+    radius_m?: number;
+  }): Promise<IsaacSpawnTargetResponse> {
+    return requestJson('/system/isaac/spawn-target', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 
   async setLighting(lighting: LightingPreset): Promise<Record<string, unknown>> {

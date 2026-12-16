@@ -23,6 +23,9 @@ def Xform "World"
         custom double cleaner:totalLengthM = 1.42
         custom double cleaner:widthM = 0.92
         bool physxArticulation:enabledSelfCollisions = 0
+        float physxArticulation:sleepThreshold = 0.005
+        int physxArticulation:solverPositionIterationCount = 16
+        int physxArticulation:solverVelocityIterationCount = 4
         float3 xformOp:rotateXYZ = (0, 0, 0)
         double3 xformOp:translate = (0, 0, 0)
         uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
@@ -58,17 +61,33 @@ def Xform "World"
                     token outputs:surface
                 }
             }
+
+            def Material "WheelTirePhysicsMat" (
+                prepend apiSchemas = ["PhysicsMaterialAPI", "PhysxMaterialAPI"]
+            )
+            {
+                float physics:dynamicFriction = 0.65
+                float physics:restitution = 0.02
+                float physics:staticFriction = 0.78
+                token physxMaterial:frictionCombineMode = "average"
+                token physxMaterial:restitutionCombineMode = "min"
+            }
         }
 
         def Xform "DriveBase" (
-            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
         )
         {
             custom string cleaner:assetSource = "blender_usdc"
             custom string cleaner:customGlbOverride = "assets/meshes/custom_drive_base.glb"
             custom string cleaner:moduleRole = "locomotion"
             custom string[] cleaner:preferredIsaacAssets = ["/Isaac/Robots/Clearpath/Husky/husky.usd", "/Isaac/Robots/Clearpath/Jackal/jackal.usd", "/Isaac/Robots/NVIDIA/NovaCarter/nova_carter.usd"]
+            point3f physics:centerOfMass = (-0.04, 0, 0.24)
+            float3 physics:diagonalInertia = (4.2, 6.8, 7.6)
             float physics:mass = 68
+            float physxRigidBody:angularDamping = 0.25
+            float physxRigidBody:linearDamping = 0.08
+            float physxRigidBody:maxDepenetrationVelocity = 2
 
             def Xform "Visuals" (
                 prepend references = @../assets/meshes/drive_base_shell.usdc@
@@ -77,12 +96,13 @@ def Xform "World"
             }
 
             def Mesh "ChassisCollider" (
-                prepend apiSchemas = ["PhysicsCollisionAPI"]
+                prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsMeshCollisionAPI"]
             )
             {
                 float3[] extent = [(-0.4606, -0.2448, 0.14), (0.4606, 0.2448, 0.5)]
                 int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
                 int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+                uniform token physics:approximation = "convexHull"
                 point3f[] points = [(-0.4606, -0.2448, 0.5), (0.4606, -0.2448, 0.5), (0.4606, 0.2448, 0.5), (-0.4606, 0.2448, 0.5), (-0.4606, 0.2448, 0.14), (0.4606, 0.2448, 0.14), (0.4606, -0.2448, 0.14), (-0.4606, -0.2448, 0.14), (0.4606, -0.2448, 0.14), (0.4606, 0.2448, 0.14), (0.4606, 0.2448, 0.5), (0.4606, -0.2448, 0.5), (-0.4606, 0.2448, 0.14), (-0.4606, -0.2448, 0.14), (-0.4606, -0.2448, 0.5), (-0.4606, 0.2448, 0.5), (0.4606, 0.2448, 0.14), (-0.4606, 0.2448, 0.14), (-0.4606, 0.2448, 0.5), (0.4606, 0.2448, 0.5), (-0.4606, -0.2448, 0.14), (0.4606, -0.2448, 0.14), (0.4606, -0.2448, 0.5), (-0.4606, -0.2448, 0.5)]
                 texCoord2f[] primvars:st = [(0, 0), (0.9212, 0), (0.9212, 0.4896), (0, 0.4896), (0, 0), (0.9212, 0), (0.9212, 0.4896), (0, 0.4896), (0, 0), (0.4896, 0), (0.4896, 0.36), (0, 0.36), (0, 0), (0.4896, 0), (0.4896, 0.36), (0, 0.36), (0, 0), (0.9212, 0), (0.9212, 0.36), (0, 0.36), (0, 0), (0.9212, 0), (0.9212, 0.36), (0, 0.36)] (
                     interpolation = "vertex"
@@ -98,10 +118,13 @@ def Xform "World"
             }
 
             def Xform "FrontLeftWheel" (
-                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
             )
             {
+                point3f physics:centerOfMass = (0, 0, 0)
+                float3 physics:diagonalInertia = (0.09, 0.16, 0.09)
                 float physics:mass = 6.5
+                float physxRigidBody:angularDamping = 0.05
                 double3 xformOp:translate = (0.3, 0.34, 0.19)
                 uniform token[] xformOpOrder = ["xformOp:translate"]
 
@@ -109,24 +132,34 @@ def Xform "World"
                     prepend references = @../assets/meshes/wheel_chained.usdc@
                 )
                 {
+                    double xformOp:rotateY = 0
+                    uniform token[] xformOpOrder = ["xformOp:rotateY"]
                 }
 
                 def Cylinder "Collider" (
-                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                    prepend apiSchemas = ["PhysicsCollisionAPI", "PhysxCollisionAPI", "MaterialBindingAPI"]
                 )
                 {
                     uniform token axis = "Y"
                     double height = 0.11
+                    rel material:binding:physics = </World/Robot/Materials/WheelTirePhysicsMat> (
+                        bindMaterialAs = "weakerThanDescendants"
+                    )
+                    float physxCollision:contactOffset = 0.02
+                    float physxCollision:restOffset = 0
                     double radius = 0.19
                     token visibility = "invisible"
                 }
             }
 
             def Xform "FrontRightWheel" (
-                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
             )
             {
+                point3f physics:centerOfMass = (0, 0, 0)
+                float3 physics:diagonalInertia = (0.09, 0.16, 0.09)
                 float physics:mass = 6.5
+                float physxRigidBody:angularDamping = 0.05
                 double3 xformOp:translate = (0.3, -0.34, 0.19)
                 uniform token[] xformOpOrder = ["xformOp:translate"]
 
@@ -134,24 +167,34 @@ def Xform "World"
                     prepend references = @../assets/meshes/wheel_chained.usdc@
                 )
                 {
+                    double xformOp:rotateY = 0
+                    uniform token[] xformOpOrder = ["xformOp:rotateY"]
                 }
 
                 def Cylinder "Collider" (
-                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                    prepend apiSchemas = ["PhysicsCollisionAPI", "PhysxCollisionAPI", "MaterialBindingAPI"]
                 )
                 {
                     uniform token axis = "Y"
                     double height = 0.11
+                    rel material:binding:physics = </World/Robot/Materials/WheelTirePhysicsMat> (
+                        bindMaterialAs = "weakerThanDescendants"
+                    )
+                    float physxCollision:contactOffset = 0.02
+                    float physxCollision:restOffset = 0
                     double radius = 0.19
                     token visibility = "invisible"
                 }
             }
 
             def Xform "RearLeftWheel" (
-                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
             )
             {
+                point3f physics:centerOfMass = (0, 0, 0)
+                float3 physics:diagonalInertia = (0.09, 0.16, 0.09)
                 float physics:mass = 6.5
+                float physxRigidBody:angularDamping = 0.05
                 double3 xformOp:translate = (-0.3, 0.34, 0.19)
                 uniform token[] xformOpOrder = ["xformOp:translate"]
 
@@ -159,24 +202,34 @@ def Xform "World"
                     prepend references = @../assets/meshes/wheel_chained.usdc@
                 )
                 {
+                    double xformOp:rotateY = 0
+                    uniform token[] xformOpOrder = ["xformOp:rotateY"]
                 }
 
                 def Cylinder "Collider" (
-                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                    prepend apiSchemas = ["PhysicsCollisionAPI", "PhysxCollisionAPI", "MaterialBindingAPI"]
                 )
                 {
                     uniform token axis = "Y"
                     double height = 0.11
+                    rel material:binding:physics = </World/Robot/Materials/WheelTirePhysicsMat> (
+                        bindMaterialAs = "weakerThanDescendants"
+                    )
+                    float physxCollision:contactOffset = 0.02
+                    float physxCollision:restOffset = 0
                     double radius = 0.19
                     token visibility = "invisible"
                 }
             }
 
             def Xform "RearRightWheel" (
-                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+                prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysxRigidBodyAPI", "PhysicsMassAPI"]
             )
             {
+                point3f physics:centerOfMass = (0, 0, 0)
+                float3 physics:diagonalInertia = (0.09, 0.16, 0.09)
                 float physics:mass = 6.5
+                float physxRigidBody:angularDamping = 0.05
                 double3 xformOp:translate = (-0.3, -0.34, 0.19)
                 uniform token[] xformOpOrder = ["xformOp:translate"]
 
@@ -184,14 +237,21 @@ def Xform "World"
                     prepend references = @../assets/meshes/wheel_chained.usdc@
                 )
                 {
+                    double xformOp:rotateY = 0
+                    uniform token[] xformOpOrder = ["xformOp:rotateY"]
                 }
 
                 def Cylinder "Collider" (
-                    prepend apiSchemas = ["PhysicsCollisionAPI"]
+                    prepend apiSchemas = ["PhysicsCollisionAPI", "PhysxCollisionAPI", "MaterialBindingAPI"]
                 )
                 {
                     uniform token axis = "Y"
                     double height = 0.11
+                    rel material:binding:physics = </World/Robot/Materials/WheelTirePhysicsMat> (
+                        bindMaterialAs = "weakerThanDescendants"
+                    )
+                    float physxCollision:contactOffset = 0.02
+                    float physxCollision:restOffset = 0
                     double radius = 0.19
                     token visibility = "invisible"
                 }
@@ -204,8 +264,8 @@ def Xform "World"
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 120
-                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:damping = 180
+                float drive:angular:physics:maxForce = 650
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -214,14 +274,16 @@ def Xform "World"
                 rel physics:body1 = </World/Robot/DriveBase/FrontLeftWheel>
                 point3f physics:localPos0 = (0.3, 0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
+                float physxJoint:armature = 0.05
+                float physxJoint:maxJointVelocity = 1000
             }
 
             def PhysicsRevoluteJoint "FrontRightWheelJoint" (
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 120
-                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:damping = 180
+                float drive:angular:physics:maxForce = 650
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -230,14 +292,16 @@ def Xform "World"
                 rel physics:body1 = </World/Robot/DriveBase/FrontRightWheel>
                 point3f physics:localPos0 = (0.3, -0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
+                float physxJoint:armature = 0.05
+                float physxJoint:maxJointVelocity = 1000
             }
 
             def PhysicsRevoluteJoint "RearLeftWheelJoint" (
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 120
-                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:damping = 180
+                float drive:angular:physics:maxForce = 650
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -246,14 +310,16 @@ def Xform "World"
                 rel physics:body1 = </World/Robot/DriveBase/RearLeftWheel>
                 point3f physics:localPos0 = (-0.3, 0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
+                float physxJoint:armature = 0.05
+                float physxJoint:maxJointVelocity = 1000
             }
 
             def PhysicsRevoluteJoint "RearRightWheelJoint" (
                 prepend apiSchemas = ["PhysxJointAPI", "PhysicsDriveAPI:angular"]
             )
             {
-                float drive:angular:physics:damping = 120
-                float drive:angular:physics:maxForce = 250
+                float drive:angular:physics:damping = 180
+                float drive:angular:physics:maxForce = 650
                 float drive:angular:physics:stiffness = 0
                 float drive:angular:physics:targetVelocity = 0
                 uniform token drive:angular:physics:type = "force"
@@ -262,12 +328,16 @@ def Xform "World"
                 rel physics:body1 = </World/Robot/DriveBase/RearRightWheel>
                 point3f physics:localPos0 = (-0.3, -0.34, 0.19)
                 point3f physics:localPos1 = (0, 0, 0)
+                float physxJoint:armature = 0.05
+                float physxJoint:maxJointVelocity = 1000
             }
 
             def PhysicsFixedJoint "PerceptionDeckJoint"
             {
                 rel physics:body0 = </World/Robot/DriveBase>
                 rel physics:body1 = </World/Robot/PerceptionDeck>
+                point3f physics:localPos0 = (0, 0, 0.52)
+                point3f physics:localPos1 = (0, 0, 0.52)
             }
 
             def PhysicsFixedJoint "CleaningAttachmentJoint"
@@ -287,6 +357,8 @@ def Xform "World"
             custom string cleaner:customGlbOverride = "assets/meshes/custom_perception_deck.glb"
             custom string cleaner:interlockRule = "perception_active_when_driving_or_scanning"
             custom string cleaner:moduleRole = "analyze_while_moving"
+            point3f physics:centerOfMass = (0, 0, 0.64)
+            float3 physics:diagonalInertia = (0.75, 1.15, 1.35)
             float physics:mass = 16
 
             def Xform "Visuals" (
@@ -380,6 +452,8 @@ def Xform "World"
         {
             custom string cleaner:activeAttachment = "snow_plow_auger"
             custom string cleaner:mountType = "front_quick_hitch_L_frame"
+            point3f physics:centerOfMass = (0.58, 0, 0.26)
+            float3 physics:diagonalInertia = (1.6, 1.1, 1.8)
             float physics:mass = 24
 
             def Xform "SnowShell" (

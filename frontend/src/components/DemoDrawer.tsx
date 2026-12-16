@@ -2,24 +2,29 @@ import React, { useState } from 'react';
 import {
   AlertTriangle,
   BatteryWarning,
+  Box,
   Building2,
+  Droplets,
   EyeOff,
   Loader2,
   Moon,
   OctagonAlert,
   Play,
+  Plus,
   RotateCcw,
   Snowflake,
   Sparkles,
+  Square,
   Sun,
   Sunrise,
+  UserRound,
   UserRoundX,
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import { LIGHTING_META } from '../constants/cleaner';
 import { useApp } from '../context/AppContext';
-import type { DemoScenario, LightingPreset } from '../types/api';
+import type { DemoScenario, IsaacSpawnKind, LightingPreset } from '../types/api';
 
 function scenarioVisual(id: string): {
   icon: React.ComponentType<{ className?: string }>;
@@ -83,17 +88,71 @@ export const DemoDrawer: React.FC = () => {
     demoDrawerOpen,
     setDemoDrawerOpen,
     demoScenarios,
+    systemStatus,
+    activeSiteId,
     activeLighting,
     switchLighting,
     setActiveView,
     pushToast,
     refreshAll,
+    refreshStatus,
+    refreshMap,
   } = useApp();
 
   const [runningId, setRunningId] = useState<string | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [pedBusy, setPedBusy] = useState<'start' | 'stop' | null>(null);
+  const [spawningKind, setSpawningKind] = useState<IsaacSpawnKind | null>(null);
 
   if (!demoDrawerOpen) return null;
+
+  const isaacOnline = Boolean(systemStatus.isaac_connected);
+  const isaacStarting = !isaacOnline && Boolean(systemStatus.isaac_starting);
+
+  const handlePedestrianAction = async (action: 'start' | 'stop') => {
+    setPedBusy(action);
+    try {
+      const res = await api.controlIsaacPedestrian(action);
+      pushToast({
+        type: res.running ? 'success' : 'info',
+        title: res.running ? 'Пешеход 3D запущен' : 'Пешеход 3D остановлен',
+        detail: res.message,
+      });
+      void refreshStatus();
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: 'Ошибка управления пешеходом 3D',
+        detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+      });
+    } finally {
+      setPedBusy(null);
+    }
+  };
+
+  const handleQuickSpawn = async (kind: IsaacSpawnKind, label: string) => {
+    setSpawningKind(kind);
+    try {
+      const res = await api.spawnIsaacTarget({ kind });
+      pushToast({
+        type: res.isaac_synced ? 'success' : 'info',
+        title: `Добавлен объект: ${label}`,
+        detail:
+          res.message ||
+          `Координаты (${res.x.toFixed(1)}, ${res.y.toFixed(1)}) • ID ${res.target_id}`,
+      });
+      void refreshMap(activeSiteId);
+      void refreshStatus();
+    } catch (err) {
+      pushToast({
+        type: 'error',
+        title: `Ошибка спавна (${label})`,
+        detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+      });
+    } finally {
+      setSpawningKind(null);
+    }
+  };
 
   const handleTrigger = async (sc: DemoScenario) => {
     setRunningId(sc.id);
@@ -214,8 +273,135 @@ export const DemoDrawer: React.FC = () => {
           </button>
         </div>
 
-        {/* 7 Scenarios List */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-2.5">
+        {/* 3D Isaac Sim Scene Control + 7 Scenarios List */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+          {/* Compact 3D Scene Isaac Sim (:8227) Control Block */}
+          <section className="rounded-xl bg-gradient-to-b from-[#101C35] to-[#0D1628] border border-cyan-500/35 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <Box className="w-4 h-4 text-cyan-400 shrink-0" />
+                <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-200">
+                  Управление 3D-сценой Isaac Sim (:8227)
+                </h3>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${
+                  isaacOnline
+                    ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
+                    : isaacStarting
+                      ? 'bg-amber-500/15 border-amber-400/45 text-amber-200'
+                      : 'bg-slate-800/90 border-slate-700 text-slate-300'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    isaacOnline
+                      ? 'bg-emerald-400 animate-pulse'
+                      : isaacStarting
+                        ? 'bg-amber-400 animate-pulse'
+                        : 'bg-slate-500'
+                  }`}
+                />
+                <span>{isaacOnline ? 'Онлайн' : isaacStarting ? 'Запускается...' : 'Офлайн'}</span>
+              </span>
+            </div>
+
+            {/* Pedestrian 3D start / stop */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={pedBusy !== null}
+                onClick={() => void handlePedestrianAction('start')}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/35 border border-emerald-400/40 text-emerald-100 text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                {pedBusy === 'start' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <UserRound className="w-3.5 h-3.5 text-emerald-300" />
+                )}
+                <span>Запустить пешехода 3D</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={pedBusy !== null}
+                onClick={() => void handlePedestrianAction('stop')}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700 text-slate-200 text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                {pedBusy === 'stop' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Square className="w-3 h-3 text-amber-300 fill-current" />
+                )}
+                <span>Остановить пешехода 3D</span>
+              </button>
+            </div>
+
+            {/* Quick spawn snowdrift / obstacle / hazard in 3D */}
+            <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                Быстрый спавн перед роботом
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {(
+                  [
+                    {
+                      kind: 'dry_snow',
+                      label: 'Сугроб',
+                      cls: 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-400/40 text-sky-100',
+                      icon: Snowflake,
+                    },
+                    {
+                      kind: 'wet_snow',
+                      label: 'Мокрый снег',
+                      cls: 'bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-400/40 text-cyan-100',
+                      icon: Snowflake,
+                    },
+                    {
+                      kind: 'ice_patch',
+                      label: 'Наледь',
+                      cls: 'bg-indigo-500/15 hover:bg-indigo-500/25 border-indigo-400/40 text-indigo-100',
+                      icon: Sparkles,
+                    },
+                    {
+                      kind: 'large_obstacle',
+                      label: 'Препятствие',
+                      cls: 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/40 text-amber-100',
+                      icon: AlertTriangle,
+                    },
+                    {
+                      kind: 'wet_hazard',
+                      label: 'Лужа',
+                      cls: 'bg-violet-500/15 hover:bg-violet-500/25 border-violet-400/40 text-violet-100',
+                      icon: Droplets,
+                    },
+                  ] as Array<{
+                    kind: IsaacSpawnKind;
+                    label: string;
+                    cls: string;
+                    icon: React.ComponentType<{ className?: string }>;
+                  }>
+                ).map(({ kind, label, cls, icon: Icon }) => (
+                  <button
+                    key={kind}
+                    type="button"
+                    disabled={spawningKind !== null}
+                    onClick={() => void handleQuickSpawn(kind, label)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold transition-colors disabled:opacity-50 ${cls}`}
+                  >
+                    {spawningKind === kind ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Plus className="w-3 h-3 opacity-80" />
+                    )}
+                    <Icon className="w-3 h-3" />
+                    <span>{label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+
           {demoScenarios.map((sc, idx) => {
             const vis = scenarioVisual(sc.id);
             const Icon = vis.icon;

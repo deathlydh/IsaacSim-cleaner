@@ -242,6 +242,14 @@ class MissionManager:
             2,
         )
 
+        ped_state = None
+        ped_getter = getattr(self.adapter, "get_pedestrian_state", None)
+        if callable(ped_getter):
+            try:
+                ped_state = ped_getter()
+            except Exception:
+                ped_state = None
+
         return {
             "ts": utc_now_iso(),
             "site_id": tel.site_id,
@@ -267,6 +275,8 @@ class MissionManager:
                 "estop_active": tel.estop_active,
                 "obstacle_detected": tel.obstacle_detected,
                 "obstacle_distance_m": tel.obstacle_distance_m,
+                "obstacle_xy": list(tel.obstacle_xy) if tel.obstacle_xy is not None else None,
+                "pedestrian": ped_state,
                 "lidar_points": tel.lidar_points,
                 "active_path": tel.active_path,
             },

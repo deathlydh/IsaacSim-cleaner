@@ -64,6 +64,10 @@ export interface SystemStatus {
   backend_ready: boolean;
   cv_ready: boolean;
   isaac_connected: boolean;
+  isaac_starting: boolean;
+  auto_isaac_watching: boolean;
+  isaac_auto_switched: boolean;
+  pedestrian_running: boolean;
   active_mode: AdapterMode;
   active_site_id: SiteId;
   active_attachment_type: AttachmentType;
@@ -71,6 +75,33 @@ export interface SystemStatus {
   active_user: ActiveUser;
   outbox_pending: number;
   active_mission_id: number | null;
+}
+
+export type IsaacSpawnKind =
+  | 'dry_snow'
+  | 'wet_snow'
+  | 'ice_patch'
+  | 'large_obstacle'
+  | 'wet_hazard';
+
+export interface IsaacPedestrianResponse {
+  ok: boolean;
+  action: 'start' | 'stop';
+  running: boolean;
+  isaac_synced: boolean;
+  message?: string;
+}
+
+export interface IsaacSpawnTargetResponse {
+  ok: boolean;
+  target_id: string;
+  kind: string;
+  x: number;
+  y: number;
+  radius_m: number;
+  site_id?: SiteId;
+  isaac_synced: boolean;
+  message?: string;
 }
 
 export interface RobotPose {

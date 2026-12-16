@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import io
 import json
 import math
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -150,7 +154,16 @@ class TestCleanBotS1Usd(unittest.TestCase):
         self.assertAlmostEqual(robot.GetAttribute("cleaner:widthM").Get(), 0.92, places=3)
         self.assertAlmostEqual(robot.GetAttribute("cleaner:heightM").Get(), 1.04, places=3)
 
-        # 4WD articulated wheels & RevoluteJoints
+        # 4WD articulated wheels, RevoluteJoints, tire friction & explicit CoM/inertia
+        tire_mat = stage.GetPrimAtPath("/World/Robot/Materials/WheelTirePhysicsMat")
+        self.assertTrue(tire_mat and tire_mat.IsValid())
+        self.assertTrue(tire_mat.HasAPI(UsdPhysics.MaterialAPI))
+        chassis_col = stage.GetPrimAtPath("/World/Robot/DriveBase/ChassisCollider")
+        self.assertTrue(chassis_col and chassis_col.HasAPI(UsdPhysics.MeshCollisionAPI))
+        db_mass = UsdPhysics.MassAPI(stage.GetPrimAtPath("/World/Robot/DriveBase"))
+        self.assertIsNotNone(db_mass.GetCenterOfMassAttr().Get())
+        self.assertIsNotNone(db_mass.GetDiagonalInertiaAttr().Get())
+
         for w_name in cfg["modules"]["drive_base"]["wheels"]:
             w_prim = stage.GetPrimAtPath(f"/World/Robot/DriveBase/{w_name}")
             self.assertTrue(w_prim and w_prim.IsValid(), f"Missing wheel prim: {w_name}")
@@ -159,6 +172,9 @@ class TestCleanBotS1Usd(unittest.TestCase):
             self.assertTrue(j_prim and j_prim.IsValid(), f"Missing wheel joint: {w_name}Joint")
             self.assertEqual(j_prim.GetTypeName(), "PhysicsRevoluteJoint")
             self.assertTrue(j_prim.HasAPI(UsdPhysics.DriveAPI, "angular"))
+            drv = UsdPhysics.DriveAPI.Get(j_prim, "angular")
+            self.assertGreaterEqual(float(drv.GetDampingAttr().Get()), 150.0)
+            self.assertGreaterEqual(float(drv.GetMaxForceAttr().Get()), 500.0)
 
         # PerceptionDeck sensors
         for rel in ("Sensors/Lidar360", "Sensors/FrontCamera", "Sensors/FloorCamera", "Sensors/IMU"):
@@ -348,24 +364,29 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         port = int(tcp_info["port"])
 
         try:
-            # 1. ping & 2. get_state
+            # 1. ping & 2. get_state (includes real 90-ray 360-degree lidar_points)
             r_ping = send_tcp_command({"cmd": "ping"}, port=port)
             self.assertTrue(r_ping["ok"] and r_ping["pong"])
             r_st = send_tcp_command({"cmd": "get_state"}, port=port)
             self.assertTrue(r_st["ok"])
             self.assertEqual(r_st["site_id"], "street_plaza")
             self.assertEqual(r_st["targets"]["total"], 11)
+            self.assertEqual(len(r_st["lidar_points"]), 90)
 
-            # 3. set_robot_velocity & 4. drive_to_pose
+            # 3. set_robot_velocity & 4. smooth closed-loop drive_to_pose (NO instant teleport!)
             r_vel = send_tcp_command({"cmd": "set_robot_velocity", "vx": 0.45, "wz": 0.15}, port=port)
             self.assertTrue(r_vel["ok"])
-            r_pose = send_tcp_command({"cmd": "drive_to_pose", "x": -12.5, "y": -4.2, "yaw_deg": 18.0}, port=port)
+            spawn_x, spawn_y = ctrl.pose[0], ctrl.pose[1]
+            r_pose = send_tcp_command(
+                {"cmd": "drive_to_pose", "x": -14.8, "y": -10.8, "yaw_deg": 0.0, "max_speed_mps": 0.65},
+                port=port,
+            )
             self.assertTrue(r_pose["ok"])
-            r_tr, *_ = UsdGeom.XformCommonAPI(stage.GetPrimAtPath("/World/Robot")).GetXformVectors(0)
-            self.assertAlmostEqual(float(r_tr[0]), -12.5, places=3)
-            self.assertAlmostEqual(float(r_tr[1]), -4.2, places=3)
+            self.assertEqual(r_pose["drive_status"], "driving")
+            # Must NOT teleport instantaneously on TCP reply
+            self.assertAlmostEqual(ctrl.pose[0], spawn_x, places=2)
 
-            # 5. set_attachment & 6. set_cleaning_deck
+            # 5. set_attachment & 6. set_cleaning_deck while moving -> auger spins
             r_att = send_tcp_command({"cmd": "set_attachment", "attachment_type": "indoor_vacuum"}, port=port)
             self.assertTrue(r_att["ok"])
             self.assertEqual(r_att["attachment_type"], "indoor_vacuum")
@@ -378,9 +399,17 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
             self.assertTrue(r_deck["ok"])
             self.assertAlmostEqual(r_deck["chute_angle_deg"], -52.0, places=2)
             self.assertEqual(r_deck["led_color"], "violet")
-            # Step controller so auger visibly rotates
-            ctrl.step(0.20, stage=stage)
+
+            # Step closed-loop drive until arrival within tol <= 0.25 m
+            for _ in range(120):
+                ctrl.step(0.10, stage=stage)
+                if ctrl._drive_status == "reached":
+                    break
+            self.assertEqual(ctrl._drive_status, "reached")
+            r_tr, *_ = UsdGeom.XformCommonAPI(stage.GetPrimAtPath("/World/Robot")).GetXformVectors(0)
+            self.assertLessEqual(math.hypot(float(r_tr[0]) - (-14.8), float(r_tr[1]) - (-10.8)), 0.25)
             self.assertGreater(ctrl._auger_angle_deg, 0.0)
+            self.assertNotEqual(ctrl._wheel_angle_left_deg, 0.0)
 
             # 7. clear_target hides target AND grows nearest snow dump bank!
             dump_bank = stage.GetPrimAtPath("/World/SnowDumps/DUMP_SOUTH/SnowBank")
@@ -480,6 +509,332 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         self.assertIn("timeline.stop()", src)
         self.assertIn("next_update_async", src)
         self.assertIn("open_stage_async", src)
+        self.assertIn("site_switch_callback=switch_cleaner_scene", src)
+
+    def test_main_thread_command_queue_when_attach_kit_stream_true(self) -> None:
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=ROOT, command_dispatch_timeout_s=1.5)
+
+        captured_callbacks: dict[str, object] = {}
+
+        class _FakeUpdateStream:
+            def create_subscription_to_pop(self, fn, name: str = ""):
+                captured_callbacks["on_update"] = fn
+                return object()
+
+        class _FakeEventDispatcher:
+            def observe_event(self, event_name: str, on_event, observer_name: str = ""):
+                captured_callbacks["on_closing"] = on_event
+                return object()
+
+        fake_app = types.SimpleNamespace(get_update_event_stream=lambda: _FakeUpdateStream())
+        fake_ctx = types.SimpleNamespace(
+            get_stage=lambda: stage,
+            stage_event_name=lambda ev: f"stage:{ev}",
+        )
+        fake_carb_ed = types.SimpleNamespace(get_eventdispatcher=lambda: _FakeEventDispatcher())
+        fake_carb = types.SimpleNamespace(eventdispatcher=fake_carb_ed)
+        fake_omni_kit_app = types.SimpleNamespace(get_app=lambda: fake_app)
+        fake_omni_kit = types.SimpleNamespace(app=fake_omni_kit_app)
+        fake_omni_usd = types.SimpleNamespace(
+            get_context=lambda: fake_ctx,
+            StageEventType=types.SimpleNamespace(CLOSING="CLOSING"),
+        )
+        fake_omni_tl = types.SimpleNamespace(
+            get_timeline_interface=lambda: types.SimpleNamespace(is_playing=lambda: False)
+        )
+        fake_omni = types.SimpleNamespace(kit=fake_omni_kit, usd=fake_omni_usd, timeline=fake_omni_tl)
+        fake_modules = {
+            "carb": fake_carb,
+            "carb.eventdispatcher": fake_carb_ed,
+            "omni": fake_omni,
+            "omni.kit": fake_omni_kit,
+            "omni.kit.app": fake_omni_kit_app,
+            "omni.usd": fake_omni_usd,
+            "omni.timeline": fake_omni_tl,
+        }
+        saved = {k: sys.modules.get(k) for k in fake_modules}
+        sys.modules.update(fake_modules)
+        try:
+            tcp_info = ctrl.start_tcp_server(host="127.0.0.1", port=0, attach_kit_stream=True)
+            self.assertTrue(tcp_info["ok"] and tcp_info["running"])
+            self.assertTrue(ctrl._use_main_thread_queue)
+            port = int(tcp_info["port"])
+
+            exec_thread_ids: list[int] = []
+            orig_handle = ctrl.handle_command
+
+            def _wrapped_handle(req, *, allow_deferred: bool = False):
+                exec_thread_ids.append(threading.get_ident())
+                return orig_handle(req, allow_deferred=allow_deferred)
+
+            ctrl.handle_command = _wrapped_handle  # type: ignore[method-assign]
+
+            client_result: dict[str, object] = {}
+
+            def _client_call() -> None:
+                client_result["resp"] = send_tcp_command({"cmd": "set_lighting", "preset": "dusk"}, port=port, timeout_s=3.0)
+
+            t_cli = threading.Thread(target=_client_call, daemon=True)
+            t_cli.start()
+
+            # Wait briefly until TCP handler enqueues command; MUST NOT execute on background thread!
+            deadline = time.monotonic() + 1.5
+            while ctrl._cmd_queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(ctrl._cmd_queue.empty(), "TCP handler did not enqueue command to main-thread queue")
+            self.assertEqual(exec_thread_ids, [], "USD command must NOT execute on background TCP thread")
+
+            # Pump Kit _on_update on MAIN thread -> drains queue & wakes client
+            on_update = captured_callbacks["on_update"]
+            self.assertTrue(callable(on_update))
+            on_update(types.SimpleNamespace(payload={"dt": 0.016}))
+
+            t_cli.join(timeout=2.0)
+            self.assertFalse(t_cli.is_alive())
+            resp = client_result["resp"]
+            self.assertTrue(resp["ok"])  # type: ignore[index]
+            self.assertEqual(resp["preset"], "dusk")  # type: ignore[index]
+            self.assertEqual(exec_thread_ids, [threading.main_thread().ident])
+
+            # Verify timeout works cleanly when _on_update does NOT pump
+            ctrl.command_dispatch_timeout_s = 0.15
+            timeout_resp = send_tcp_command({"cmd": "ping"}, port=port, timeout_s=2.0)
+            self.assertFalse(timeout_resp["ok"])
+            self.assertIn("main_thread_dispatch_timeout", str(timeout_resp.get("error", "")))
+        finally:
+            ctrl.stop_tcp_server()
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_strict_interlock_auger_and_brushes_stop_when_stationary(self) -> None:
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=ROOT)
+
+        # Stationary with snow_blower active=True requested -> strict interlock MUST block auger!
+        r_deck = ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
+        self.assertTrue(r_deck["ok"])
+        self.assertFalse(r_deck["active"])
+        st0 = ctrl.handle_command({"cmd": "get_state"})
+        self.assertFalse(st0["attachment_active"])
+        self.assertFalse(st0["modules"]["drive_base_moving"])
+        self.assertFalse(st0["modules"]["attachment_interlock_ok"])
+        self.assertFalse(st0["modules"]["attachment_active"])
+
+        for _ in range(5):
+            ctrl.step(0.10, stage=stage)
+        self.assertEqual(ctrl._auger_angle_deg, 0.0, "SnowAuger MUST NOT spin when vx=0, wz=0")
+
+        # Start driving -> interlock engages -> SnowAuger spins
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.40, "wz": 0.0})
+        st_mov = ctrl.handle_command({"cmd": "get_state"})
+        self.assertTrue(st_mov["modules"]["drive_base_moving"])
+        self.assertTrue(st_mov["modules"]["attachment_interlock_ok"])
+        self.assertTrue(st_mov["modules"]["attachment_active"])
+        ctrl.step(0.15, stage=stage)
+        self.assertGreater(ctrl._auger_angle_deg, 0.0)
+
+        # Stop base -> SnowAuger MUST freeze immediately!
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 0.0})
+        frozen_auger = ctrl._auger_angle_deg
+        st_stop = ctrl.handle_command({"cmd": "get_state"})
+        self.assertFalse(st_stop["attachment_active"])
+        self.assertFalse(st_stop["modules"]["attachment_active"])
+        for _ in range(4):
+            ctrl.step(0.15, stage=stage)
+        self.assertAlmostEqual(ctrl._auger_angle_deg, frozen_auger, places=6)
+
+        # Same strict interlock for indoor_vacuum side brushes
+        ctrl.handle_command({"cmd": "set_attachment", "attachment_type": "indoor_vacuum"})
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "vacuum_turbo", "active": True})
+        ctrl.step(0.20, stage=stage)
+        self.assertEqual(ctrl._brush_angle_deg, 0.0, "Side brushes MUST NOT spin when stationary")
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.50, "wz": 0.0})
+        ctrl.step(0.20, stage=stage)
+        self.assertGreater(ctrl._brush_angle_deg, 0.0)
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 0.0})
+        frozen_brush = ctrl._brush_angle_deg
+        ctrl.step(0.20, stage=stage)
+        self.assertAlmostEqual(ctrl._brush_angle_deg, frozen_brush, places=6)
+
+    def test_smooth_drive_to_pose_no_physx_double_write_and_90_ray_lidar(self) -> None:
+        _Gf, _Sdf, Usd, UsdGeom, _UsdLux, UsdPhysics, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=ROOT)
+
+        # 1. Smooth drive_to_pose convergence + 90-ray LiDAR
+        x0, y0 = ctrl.pose[0], ctrl.pose[1]
+        resp = ctrl.handle_command({"cmd": "drive_to_pose", "x": x0 + 2.2, "y": y0 + 1.1, "yaw_deg": 25.0, "max_speed_mps": 0.6})
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["drive_status"], "driving")
+        self.assertAlmostEqual(ctrl.pose[0], x0, places=3)
+
+        steps_taken = 0
+        for _ in range(180):
+            ctrl.step(0.08, stage=stage)
+            steps_taken += 1
+            if ctrl._drive_status == "reached":
+                break
+        self.assertEqual(ctrl._drive_status, "reached")
+        self.assertGreater(steps_taken, 5, "drive_to_pose must converge smoothly over multiple steps, not teleport")
+        self.assertLessEqual(math.hypot(ctrl.pose[0] - (x0 + 2.2), ctrl.pose[1] - (y0 + 1.1)), 0.25)
+
+        st = ctrl.handle_command({"cmd": "get_state"})
+        self.assertEqual(len(st["lidar_points"]), 90)
+        self.assertEqual(st["lidar_source"], "geometric_fallback")
+
+        # Spawn a large_obstacle 0.85 m straight ahead -> LiDAR MUST detect obstacle < 1.2 m
+        rad = math.radians(ctrl.pose[2])
+        ox = ctrl.pose[0] + math.cos(rad) * 0.85
+        oy = ctrl.pose[1] + math.sin(rad) * 0.85
+        ctrl.handle_command({"cmd": "spawn_target", "target_id": "lidar_test_cone", "kind": "large_obstacle", "x": ox, "y": oy, "radius_m": 0.35})
+        st_obs = ctrl.handle_command({"cmd": "get_state"})
+        self.assertTrue(st_obs["obstacle_detected"])
+        self.assertIsNotNone(st_obs["obstacle_distance_m"])
+        self.assertLess(float(st_obs["obstacle_distance_m"]), 1.2)
+
+        # 2. Dynamic PhysX mode: NEVER calls SetTranslate on /World/Robot while driving — ONLY sets DriveAPI!
+        stage_phys = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        ctrl_phys = LiveCleanerController(stage=stage_phys, root=ROOT, physics_mode=True)
+        root_before, *_ = UsdGeom.XformCommonAPI(stage_phys.GetPrimAtPath("/World/Robot")).GetXformVectors(0)
+        ctrl_phys.handle_command({"cmd": "drive_to_pose", "x": -10.0, "y": -10.8, "yaw_deg": 0.0})
+        ctrl_phys.step(0.05, stage=stage_phys)
+        root_after, *_ = UsdGeom.XformCommonAPI(stage_phys.GetPrimAtPath("/World/Robot")).GetXformVectors(0)
+        self.assertAlmostEqual(float(root_after[0]), float(root_before[0]), places=5)
+        self.assertAlmostEqual(float(root_after[1]), float(root_before[1]), places=5)
+        fl_drive = UsdPhysics.DriveAPI.Get(stage_phys.GetPrimAtPath("/World/Robot/Joints/FrontLeftWheelJoint"), "angular")
+        self.assertNotEqual(float(fl_drive.GetTargetVelocityAttr().Get()), 0.0)
+
+    def test_live_site_switch_callback_and_start_cleaner_async_reload(self) -> None:
+        import start_cleaner
+
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        plaza_stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        campus_stage = Usd.Stage.Open(str(ROOT / "scenes" / "campus_hall.usda"))
+
+        # 1. Verify LiveCleanerController invokes site_switch_callback on street_plaza <-> campus_hall
+        called_sites: list[str] = []
+
+        def _sync_cb(new_site: str) -> bool:
+            called_sites.append(new_site)
+            ctrl.set_stage(campus_stage if new_site == "campus_hall" else plaza_stage)
+            return True
+
+        ctrl = LiveCleanerController(stage=plaza_stage, root=ROOT, site_switch_callback=_sync_cb)
+        # Same site does NOT unnecessarily reload stage
+        r_same = ctrl.handle_command({"cmd": "set_site", "site_id": "street_plaza"})
+        self.assertTrue(r_same["ok"] and not r_same["stage_reloaded"])
+        self.assertEqual(called_sites, [])
+
+        # Switch street_plaza -> campus_hall -> street_plaza invokes callback both times
+        r_to_campus = ctrl.handle_command({"cmd": "set_site", "site_id": "campus_hall"})
+        self.assertTrue(r_to_campus["ok"] and r_to_campus["stage_reloaded"])
+        self.assertEqual(r_to_campus["attachment_type"], "indoor_vacuum")
+        r_to_plaza = ctrl.handle_command({"cmd": "set_site", "site_id": "street_plaza"})
+        self.assertTrue(r_to_plaza["ok"] and r_to_plaza["stage_reloaded"])
+        self.assertEqual(r_to_plaza["attachment_type"], "snow_plow_auger")
+        self.assertEqual(called_sites, ["campus_hall", "street_plaza"])
+
+        # 2. Verify start_cleaner.switch_cleaner_scene obeys Isaac Sim 6.1 safety lifecycle
+        lifecycle: list[str] = []
+        current_stage_holder = {"stage": plaza_stage}
+        attached_cams: list[str] = []
+        viewport_obj = types.SimpleNamespace(camera_path="")
+
+        class _FakeApp:
+            async def next_update_async(self) -> None:
+                lifecycle.append("frame")
+
+        class _FakeTimeline:
+            def __init__(self) -> None:
+                self.playing = True
+
+            def is_playing(self) -> bool:
+                return self.playing
+
+            def stop(self) -> None:
+                self.playing = False
+                lifecycle.append("timeline.stop")
+
+            def play(self) -> None:
+                self.playing = True
+                lifecycle.append("timeline.play")
+
+        class _FakeCtx:
+            async def open_stage_async(self, path: str):
+                lifecycle.append(f"open_stage:{Path(path).name}")
+                current_stage_holder["stage"] = campus_stage if "campus_hall" in path else plaza_stage
+                return True, ""
+
+            def get_stage(self):
+                return current_stage_holder["stage"]
+
+        class _FakeCamera:
+            def __init__(self, prim_path: str, resolution=(1280, 720), frequency: int = 10) -> None:
+                self.prim_path = prim_path
+
+            def initialize(self) -> None:
+                attached_cams.append(self.prim_path)
+
+        fake_tl = _FakeTimeline()
+        fake_omni_kit_app = types.SimpleNamespace(get_app=lambda: _FakeApp())
+        fake_omni_vp_util = types.SimpleNamespace(get_viewport_from_window_name=lambda: viewport_obj)
+        fake_omni_vp = types.SimpleNamespace(utility=fake_omni_vp_util)
+        fake_omni_kit = types.SimpleNamespace(app=fake_omni_kit_app, viewport=fake_omni_vp)
+        fake_omni_tl = types.SimpleNamespace(get_timeline_interface=lambda: fake_tl)
+        fake_omni_usd = types.SimpleNamespace(get_context=lambda: _FakeCtx())
+        fake_omni = types.SimpleNamespace(kit=fake_omni_kit, timeline=fake_omni_tl, usd=fake_omni_usd)
+        fake_isaac_cam = types.SimpleNamespace(Camera=_FakeCamera)
+        fake_isaac_sensors = types.SimpleNamespace(camera=fake_isaac_cam)
+        fake_isaac = types.SimpleNamespace(sensors=fake_isaac_sensors)
+        fake_mods = {
+            "carb": types.SimpleNamespace(log_warn=lambda _m: None),
+            "omni": fake_omni,
+            "omni.kit": fake_omni_kit,
+            "omni.kit.app": fake_omni_kit_app,
+            "omni.timeline": fake_omni_tl,
+            "omni.usd": fake_omni_usd,
+            "omni.kit.viewport": fake_omni_vp,
+            "omni.kit.viewport.utility": fake_omni_vp_util,
+            "isaacsim": fake_isaac,
+            "isaacsim.sensors": fake_isaac_sensors,
+            "isaacsim.sensors.camera": fake_isaac_cam,
+        }
+        saved_mods = {k: sys.modules.get(k) for k in fake_mods}
+        old_ctrl_attr = getattr(sys, "_cleanbot_live_controller", None)
+        sys.modules.update(fake_mods)
+        setattr(sys, "_cleanbot_live_controller", ctrl)
+        try:
+            res = asyncio.run(start_cleaner.switch_cleaner_scene("campus_hall", wait_frames=10))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["site_id"], "campus_hall")
+            self.assertEqual(res["cameras_attached"], ["floor", "front"])
+            self.assertEqual(viewport_obj.camera_path, "/World/Review/Overview")
+            self.assertTrue(fake_tl.playing)
+            self.assertEqual(ctrl.site_id, "campus_hall")
+            self.assertEqual(ctrl.attachment_type, "indoor_vacuum")
+
+            # Verify exact Isaac Sim 6.1 safety order: timeline.stop -> >=10 frames -> open_stage -> timeline.play
+            stop_idx = lifecycle.index("timeline.stop")
+            open_idx = lifecycle.index("open_stage:campus_hall.usda")
+            play_idx = lifecycle.index("timeline.play")
+            self.assertLess(stop_idx, open_idx)
+            self.assertGreaterEqual(lifecycle[stop_idx + 1 : open_idx].count("frame"), 10)
+            self.assertLess(open_idx, play_idx)
+            self.assertIn("/World/Robot/PerceptionDeck/Sensors/FrontCamera", attached_cams)
+            self.assertIn("/World/Robot/PerceptionDeck/Sensors/FloorCamera", attached_cams)
+        finally:
+            setattr(sys, "_cleanbot_live_controller", old_ctrl_attr)
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
 
 
 if __name__ == "__main__":

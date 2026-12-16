@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
+from pathlib import Path
 import socket
 import socketserver
+import sys
 import threading
+import time
 import unittest
 from typing import Any
 
@@ -27,8 +31,50 @@ class _MockKitHandler(socketserver.StreamRequestHandler):
         req = json.loads(line.decode("utf-8"))
         cmd = req.get("cmd")
         self.server.commands.append(req)  # type: ignore[attr-defined]
-        if cmd == "get_state":
-            resp = {"ok": True, "pose": {"x": 1.2, "y": -0.5, "yaw_deg": 15.0}, "vx": 0.0, "wz": 0.0, "estop_active": False}
+        state = self.server.sim_state  # type: ignore[attr-defined]
+        if cmd == "drive_to_pose":
+            state["goal"] = (float(req.get("x", state["x"])), float(req.get("y", state["y"])), float(req.get("yaw_deg", state["yaw_deg"])))
+            state["drive_status"] = "driving"
+            resp = {"ok": True, "cmd": cmd, "drive_status": "driving", "pose": {"x": state["x"], "y": state["y"], "yaw_deg": state["yaw_deg"]}}
+        elif cmd == "set_robot_velocity":
+            state["vx"] = float(req.get("vx", 0.0))
+            state["wz"] = float(req.get("wz", 0.0))
+            state["goal"] = None
+            state["drive_status"] = "idle"
+            resp = {"ok": True, "cmd": cmd, "vx": state["vx"], "wz": state["wz"]}
+        elif cmd == "get_state":
+            # Advance incrementally toward goal across get_state polls (no instant teleport)
+            goal = state.get("goal")
+            if goal is not None:
+                gx, gy, gyaw = goal
+                dx, dy = gx - state["x"], gy - state["y"]
+                dist = math.hypot(dx, dy)
+                if dist <= 0.20:
+                    state["x"], state["y"], state["yaw_deg"] = gx, gy, gyaw
+                    state["vx"], state["wz"] = 0.0, 0.0
+                    state["goal"] = None
+                    state["drive_status"] = "reached"
+                else:
+                    step = min(dist, 0.65)
+                    state["x"] += (dx / dist) * step
+                    state["y"] += (dy / dist) * step
+                    state["yaw_deg"] = math.degrees(math.atan2(dy, dx))
+                    state["vx"] = 0.45
+                    state["wz"] = 0.0
+                    state["drive_status"] = "driving"
+            lidar = [[round(state["x"] + 5.0 * math.cos(2.0 * math.pi * i / 90), 3), round(state["y"] + 5.0 * math.sin(2.0 * math.pi * i / 90), 3)] for i in range(90)]
+            resp = {
+                "ok": True,
+                "pose": {"x": round(state["x"], 3), "y": round(state["y"], 3), "yaw_deg": round(state["yaw_deg"], 2)},
+                "vx": state["vx"],
+                "wz": state["wz"],
+                "drive_status": state["drive_status"],
+                "estop_active": False,
+                "lidar_points": lidar,
+                "obstacle_detected": False,
+                "obstacle_distance_m": 5.0,
+                "pedestrian": {"running": False, "position": [-8.0, 8.0, 0.0]},
+            }
         else:
             resp = {"ok": True, "cmd": cmd}
         self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
@@ -224,6 +270,7 @@ class TestRealAndSimAdapters(unittest.TestCase):
     def test_sim_cleaner_mock_socket_and_http_camera(self) -> None:
         tcp_server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockKitHandler)
         tcp_server.commands = []  # type: ignore[attr-defined]
+        tcp_server.sim_state = {"x": 1.2, "y": -0.5, "yaw_deg": 15.0, "vx": 0.0, "wz": 0.0, "goal": None, "drive_status": "idle"}  # type: ignore[attr-defined]
         tcp_port = tcp_server.server_address[1]
         http_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockCameraHandler)
         http_port = http_server.server_address[1]
@@ -233,13 +280,18 @@ class TestRealAndSimAdapters(unittest.TestCase):
         t1.start()
         t2.start()
         try:
-            sim = SimCleanerAdapter(SimCleanerConfig(host="127.0.0.1", kit_port=tcp_port, camera_port=http_port, timeout_s=1.0))
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(host="127.0.0.1", kit_port=tcp_port, camera_port=http_port, timeout_s=1.0, nav_poll_interval_s=0.005)
+            )
             probe = sim.probe()
             self.assertTrue(probe["reachable"])
             self.assertTrue(probe["kit_tcp_ok"])
             self.assertTrue(probe["camera_http_ok"])
 
             self.assertTrue(sim.connect())
+            tel_init = sim.get_telemetry()
+            self.assertEqual(len(tel_init.lidar_points), 90)
+            self.assertEqual(tel_init.obstacle_distance_m, 5.0)
             sim.set_lighting("night")
             sim.set_cleaning_mode(CleaningMode.SNOW_BLOWER, chute_angle_deg=40.0)
             # Stationary deck command must have active=False
@@ -252,9 +304,14 @@ class TestRealAndSimAdapters(unittest.TestCase):
             deck_cmds = [c for c in tcp_server.commands if c["cmd"] == "set_cleaning_deck"]  # type: ignore[attr-defined]
             self.assertTrue(deck_cmds[-1]["active"])
 
-            # Navigation, target spawn/clear, E-STOP, and HTTP camera frame
-            nav = sim.navigate_to(2.0, 1.0, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER)
+            # Closed-loop navigation (must poll get_state multiple times, NOT teleport!)
+            polls_before = sum(1 for c in tcp_server.commands if c["cmd"] == "get_state")  # type: ignore[attr-defined]
+            nav = sim.navigate_to(2.4, 0.5, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER)
             self.assertEqual(nav.status, "reached")
+            polls_after = sum(1 for c in tcp_server.commands if c["cmd"] == "get_state")  # type: ignore[attr-defined]
+            self.assertGreaterEqual(polls_after - polls_before, 3)
+            self.assertLessEqual(math.hypot(nav.final_pose.x - 2.4, nav.final_pose.y - 0.5), 0.25)
+
             sim.spawn_target("t_cone", "large_obstacle", 3.0, 1.0, 0.4)
             sim.clear_target("t_cone")
             sim.safe_stop()
@@ -272,6 +329,66 @@ class TestRealAndSimAdapters(unittest.TestCase):
             tcp_server.server_close()
             http_server.shutdown()
             http_server.server_close()
+
+    def test_sim_cleaner_end_to_end_live_controller_closed_loop_lidar_and_cancel(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        isaac_dir = root / "tools" / "isaac"
+        if str(isaac_dir) not in sys.path:
+            sys.path.insert(0, str(isaac_dir))
+        from live_scene_controller import LiveCleanerController
+        from usd_env import import_pxr
+
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(root / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=root)
+        # Place robot 2.0 m from snow_01 (-13.0, -4.5) with clear straight approach
+        ctrl.teleport_to_pose(stage, -15.0, -4.5, 0.0)
+        tcp_info = ctrl.start_tcp_server(host="127.0.0.1", port=0, attach_kit_stream=False)
+        port = int(tcp_info["port"])
+
+        stop_stepper = threading.Event()
+
+        def _stepper() -> None:
+            while not stop_stepper.is_set():
+                ctrl.step(0.12, stage=stage)
+                time.sleep(0.01)
+
+        stepper_t = threading.Thread(target=_stepper, daemon=True)
+        stepper_t.start()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_cam:
+                s_cam.bind(("127.0.0.1", 0))
+                unused_cam_port = int(s_cam.getsockname()[1])
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(host="127.0.0.1", kit_port=port, camera_port=unused_cam_port, timeout_s=1.5, nav_poll_interval_s=0.015),
+                site_id="street_plaza",
+            )
+            self.assertTrue(sim.connect())
+            tel0 = sim.get_telemetry()
+            self.assertEqual(len(tel0.lidar_points), 90)
+            batt_before = tel0.resources.battery_pct
+
+            # Drive smoothly over snow_01 (-13.0, -4.5): real-time resources + target clearing in 3D!
+            nav = sim.navigate_to(-13.0, -4.5, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, timeout_s=15.0)
+            self.assertEqual(nav.status, "reached")
+            self.assertIn("snow_01", nav.cleared_target_ids)
+            self.assertTrue(bool(stage.GetPrimAtPath("/World/Targets/snow_01").GetAttribute("cleaner:cleared").Get()))
+            self.assertLess(sim.get_telemetry().resources.battery_pct, batt_before)
+
+            # Cancel check aborts long navigation mid-way cleanly
+            cancel_flag = {"hit": 0}
+
+            def _cancel_after_2() -> str | None:
+                cancel_flag["hit"] += 1
+                return "cancelled" if cancel_flag["hit"] >= 3 else None
+
+            nav_c = sim.navigate_to(6.0, -4.5, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, cancel_check=_cancel_after_2)
+            self.assertEqual(nav_c.status, "cancelled")
+            self.assertLess(nav_c.final_pose.x, 4.0)
+        finally:
+            stop_stepper.set()
+            stepper_t.join(timeout=1.5)
+            ctrl.stop_tcp_server()
 
 
 if __name__ == "__main__":

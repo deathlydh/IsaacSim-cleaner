@@ -33,7 +33,17 @@ from adapters.base import (
     ServiceActionResult,
 )
 from adapters.resource_sim import ResourceSimulator
-from mission._fallbacks import DebrisSceneSimulator, load_robot_config, load_site_config
+from mission._fallbacks import (
+    DebrisSceneSimulator,
+    ObstacleAvoider,
+    SafetySupervisor,
+    load_robot_config,
+    load_site_config,
+)
+
+
+def _wrap_angle_deg(angle: float) -> float:
+    return (float(angle) + 180.0) % 360.0 - 180.0
 
 
 LOCKED_KIT_COMMANDS = (
@@ -65,6 +75,9 @@ class SimCleanerConfig:
     camera_port: int = 8765
     timeout_s: float = 1.5
     camera_timeout_s: float = 1.2
+    site_switch_timeout_s: float = 25.0
+    nav_poll_interval_s: float = 0.08
+    obstacle_wait_limit_s: float = 8.0
 
 
 class LiveKitBridgeClient:
@@ -217,6 +230,24 @@ class SimCleanerAdapter(CleanerHAL):
         self._coverage_pct = 0.0
         self._active_path: list[list[float]] = []
 
+        # Live 360-degree LiDAR, obstacle supervisor, and pedestrian state from Kit :8227
+        self._avoider = ObstacleAvoider(self._site_cfg)
+        self._safety = SafetySupervisor(
+            stop_distance_m=1.2,
+            wait_limit_s=self.cfg.obstacle_wait_limit_s,
+            occlusion_threshold_pct=45.0,
+        )
+        self._last_lidar_points: list[list[float]] = []
+        self._obstacle_detected: bool = False
+        self._obstacle_distance_m: float | None = None
+        self._obstacle_xy: tuple[float, float] | None = None
+        self._obstacle_wait_elapsed_s: float = 0.0
+        self._rerouting: bool = False
+        self._pedestrian_running: bool = False
+        self._pedestrian_xy: tuple[float, float] | None = None
+        self._drive_status: str = "idle"
+        self._last_deck_signature: tuple[str, bool, float, str] | None = None
+
         self._res = ResourceSimulator(
             attachment_type=self._attachment_type,
             environment=str(self._site_cfg.get("environment", "outdoor_winter")),
@@ -267,7 +298,19 @@ class SimCleanerAdapter(CleanerHAL):
             and self._cleaning_mode in (CleaningMode.VACUUM_ECO.value, CleaningMode.VACUUM_TURBO.value, CleaningMode.TURBO.value)
         )
         fouled = self._res.is_sensor_fouled()
-        led = "red" if self._estop_active else ("amber" if fouled else ("cyan" if self._servicing else ("violet" if attachment_active else ("green" if moving else "blue"))))
+        led = (
+            "red"
+            if self._estop_active
+            else (
+                "amber"
+                if (fouled or self._obstacle_detected)
+                else (
+                    "cyan"
+                    if (self._servicing or self._res.snapshot().sensor_heater_active)
+                    else ("violet" if attachment_active else ("green" if moving else "blue"))
+                )
+            )
+        )
         mods = ModuleStatus(
             drive_base_moving=moving,
             drive_base_ok=not self._estop_active,
@@ -281,10 +324,14 @@ class SimCleanerAdapter(CleanerHAL):
         )
         return mods, auger_active, plow_down, brushes_active, led
 
-    def _sync_deck_to_kit_unlocked(self) -> None:
+    def _sync_deck_to_kit_unlocked(self, *, force: bool = True) -> None:
         mods, _, _, _, led = self._compute_modules_unlocked()
         if not self._connected:
             return
+        sig = (self._cleaning_mode, bool(mods.attachment_active), round(self._chute_angle_deg, 1), led)
+        if not force and self._last_deck_signature == sig:
+            return
+        self._last_deck_signature = sig
         self.kit.send_command(
             "set_cleaning_deck",
             {
@@ -294,6 +341,35 @@ class SimCleanerAdapter(CleanerHAL):
                 "led_color": led,
             },
         )
+
+    def _near_target_kind_unlocked(self, kind: str, radius_extra: float = 0.65) -> bool:
+        for t in self._targets:
+            if t.get("cleared"):
+                continue
+            if t.get("kind") == kind:
+                if math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"])) <= float(t.get("radius_m", 0.9)) + radius_extra:
+                    return True
+        return False
+
+    def _dynamic_obstacles_unlocked(self) -> list[dict[str, Any]]:
+        dyn: list[dict[str, Any]] = []
+        for t in self._targets:
+            if t.get("cleared"):
+                continue
+            if t.get("kind") in ("large_obstacle", "wet_hazard"):
+                dyn.append({"x": float(t["x"]), "y": float(t["y"]), "radius_m": float(t.get("radius_m", 0.45))})
+        if self._pedestrian_xy is not None and self._pedestrian_running:
+            dyn.append({"x": self._pedestrian_xy[0], "y": self._pedestrian_xy[1], "radius_m": 0.60})
+        if self._obstacle_detected and self._obstacle_xy is not None:
+            dyn.append({"x": self._obstacle_xy[0], "y": self._obstacle_xy[1], "radius_m": 0.55})
+        return dyn
+
+    def get_pedestrian_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": bool(self._pedestrian_running),
+                "position": [self._pedestrian_xy[0], self._pedestrian_xy[1]] if self._pedestrian_xy is not None else None,
+            }
 
     def connect(self) -> bool:
         with self._lock:
@@ -309,12 +385,12 @@ class SimCleanerAdapter(CleanerHAL):
                 self.stop()
             self._connected = False
 
-    def _refresh_state_from_kit_unlocked(self) -> None:
+    def _refresh_state_from_kit_unlocked(self) -> dict[str, Any] | None:
         if not self._connected:
-            return
+            return None
         st = self.kit.send_command("get_state")
         if not st.get("ok"):
-            return
+            return None
         pose = st.get("pose")
         if isinstance(pose, dict):
             self._pose = RobotPose(
@@ -328,27 +404,80 @@ class SimCleanerAdapter(CleanerHAL):
             self._wz = float(st["wz"])
         if "estop_active" in st:
             self._estop_active = bool(st["estop_active"])
+        if "drive_status" in st:
+            self._drive_status = str(st["drive_status"])
+
+        raw_lidar = st.get("lidar_points")
+        if isinstance(raw_lidar, list):
+            parsed_pts: list[list[float]] = []
+            for pt in raw_lidar:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    parsed_pts.append([round(float(pt[0]), 3), round(float(pt[1]), 3)])
+            self._last_lidar_points = parsed_pts
+
+        if "obstacle_detected" in st:
+            self._obstacle_detected = bool(st["obstacle_detected"])
+        if "obstacle_distance_m" in st:
+            raw_od = st.get("obstacle_distance_m")
+            self._obstacle_distance_m = round(float(raw_od), 3) if raw_od is not None else None
+        raw_oxy = st.get("obstacle_xy")
+        if isinstance(raw_oxy, (list, tuple)) and len(raw_oxy) >= 2:
+            self._obstacle_xy = (float(raw_oxy[0]), float(raw_oxy[1]))
+        elif not self._obstacle_detected:
+            self._obstacle_xy = None
+
+        ped = st.get("pedestrian")
+        if isinstance(ped, dict):
+            self._pedestrian_running = bool(ped.get("running", False))
+            ppos = ped.get("position")
+            if isinstance(ppos, (list, tuple)) and len(ppos) >= 2:
+                self._pedestrian_xy = (float(ppos[0]), float(ppos[1]))
+                if self._pedestrian_running:
+                    ped_d = math.hypot(self._pedestrian_xy[0] - self._pose.x, self._pedestrian_xy[1] - self._pose.y)
+                    if ped_d < self._safety.stop_distance_m and (
+                        not self._obstacle_detected
+                        or self._obstacle_distance_m is None
+                        or ped_d < self._obstacle_distance_m
+                    ):
+                        self._obstacle_detected = True
+                        self._obstacle_distance_m = round(ped_d, 3)
+                        self._obstacle_xy = self._pedestrian_xy
+
+        self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
+        return st
 
     def set_site(self, site_id: str) -> bool:
         with self._lock:
             cfg = load_site_config(site_id)
             self._site_id = site_id
             self._site_cfg = cfg
+            self._avoider = ObstacleAvoider(cfg)
             spawn = cfg.get("robot_spawn", {})
             self._pose = RobotPose(float(spawn.get("x", 0.0)), float(spawn.get("y", 0.0)), float(spawn.get("yaw_deg", 0.0)))
             dock = cfg.get("dock_station", {})
             self._dock_xy = (float(dock.get("x", self._pose.x)), float(dock.get("y", self._pose.y)))
             self._docked = True
+            self._active_path = []
+            self._last_lidar_points = []
+            self._obstacle_detected = False
+            self._obstacle_distance_m = None
+            self._obstacle_xy = None
+            self._obstacle_wait_elapsed_s = 0.0
+            self._rerouting = False
+            self._pedestrian_running = False
+            self._pedestrian_xy = None
             self._fallback_sim = DebrisSceneSimulator(site_id=site_id, seed=42)
             self._targets = [dict(t, cleared=False, flagged=False, bypassed=False) for t in cfg.get("default_targets", [])]
             att = str(cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
             self._attachment_type = att
             self._cleaning_mode = CleaningMode.IDLE.value
+            self._last_deck_signature = None
             self._res.reset(battery_pct=96.0, attachment_type=att, environment=str(cfg.get("environment", "outdoor_winter")))
             if self._connected:
-                self.kit.send_command("set_site", {"site_id": site_id})
+                self.kit.send_command("set_site", {"site_id": site_id}, timeout_s=self.cfg.site_switch_timeout_s)
                 self.kit.send_command("set_attachment", {"attachment_type": att})
-                self._sync_deck_to_kit_unlocked()
+                self._sync_deck_to_kit_unlocked(force=True)
+                self._refresh_state_from_kit_unlocked()
             return True
 
     def set_attachment(self, attachment_type: AttachmentType | str) -> bool:
@@ -451,6 +580,13 @@ class SimCleanerAdapter(CleanerHAL):
                 brushes_active=brushes_active,
                 led_color=led,
                 estop_active=self._estop_active,
+                obstacle_detected=self._obstacle_detected,
+                obstacle_distance_m=self._obstacle_distance_m,
+                obstacle_xy=self._obstacle_xy,
+                obstacle_wait_elapsed_s=round(self._obstacle_wait_elapsed_s, 2),
+                obstacle_wait_limit_s=self.cfg.obstacle_wait_limit_s,
+                rerouting=self._rerouting,
+                lidar_points=list(self._last_lidar_points),
                 active_path=list(self._active_path),
                 cleaned_area_m2=self._cleaned_area_m2,
                 coverage_pct=self._coverage_pct,
@@ -490,61 +626,322 @@ class SimCleanerAdapter(CleanerHAL):
         timeout_s: float = 60.0,
         cancel_check: Any = None,
     ) -> NavigationResult:
+        """Closed-loop 3D navigation via Kit `drive_to_pose` + continuous `get_state` polling.
+
+        Never teleports in 1 call: follows A* waypoints while checking `cancel_check`,
+        E-STOP, live 360-degree LiDAR / pedestrian obstacles, real-time resource consumption,
+        and clearing snow/debris targets as the robot physically reaches them in 3D.
+        """
         t0 = time.monotonic()
+        cleared_ids: list[str] = []
+        rerouted = False
+        goal_xy = (float(x), float(y))
+        goal_yaw = float(yaw_deg)
+
         with self._lock:
             if self._estop_active:
-                return NavigationResult(status="estop", final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg))
+                return NavigationResult(
+                    status="estop",
+                    final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                    error_code="ESTOP_ACTIVE",
+                    error_message="Активирован аппаратный E-STOP",
+                )
+            if not self._connected:
+                return NavigationResult(
+                    status="failed",
+                    final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                    error_code="KIT_OFFLINE",
+                    error_message="Isaac Sim (:8227) не подключён",
+                )
             if cleaning_mode is not None:
                 self._cleaning_mode = cleaning_mode.value if isinstance(cleaning_mode, CleaningMode) else str(cleaning_mode)
-            dist = math.hypot(float(x) - self._pose.x, float(y) - self._pose.y)
-            self._vx = 0.45 if dist > 0.05 else 0.0
-            self._wz = 0.0
-            self._docked = False
-            self._sync_deck_to_kit_unlocked()
 
-            if self._connected:
-                resp = self.kit.send_command("drive_to_pose", {"x": float(x), "y": float(y), "yaw_deg": float(yaw_deg)}, timeout_s=min(10.0, timeout_s))
+            self._refresh_state_from_kit_unlocked()
+            waypoints = self._avoider.plan_path(
+                (self._pose.x, self._pose.y),
+                goal_xy,
+                dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+            )
+            self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
+            self._docked = False
+            self._obstacle_wait_elapsed_s = 0.0
+            self._rerouting = False
+
+            kin = self.robot_cfg.get("modules", {}).get("drive_base", {}).get("kinematics", {})
+            mode_s = self._cleaning_mode
+            if mode_s == CleaningMode.SNOW_PLOW.value:
+                cruise_v = float(kin.get("snow_plow_vx_mps", 0.45))
+            elif mode_s in (CleaningMode.SNOW_BLOWER.value, CleaningMode.TURBO.value):
+                cruise_v = float(kin.get("snow_blower_vx_mps", 0.35))
+            elif mode_s in (CleaningMode.VACUUM_ECO.value, CleaningMode.VACUUM_TURBO.value):
+                cruise_v = float(kin.get("vacuum_vx_mps", 0.55))
+            else:
+                cruise_v = float(kin.get("transit_vx_mps", 0.85))
+
+        wp_idx = 1 if len(waypoints) > 1 else 0
+        reroute_count = 0
+        max_reroutes = 4
+        poll_sleep = max(0.005, float(self.cfg.nav_poll_interval_s))
+
+        while wp_idx < len(waypoints):
+            wx, wy = float(waypoints[wp_idx][0]), float(waypoints[wp_idx][1])
+            is_final = wp_idx == len(waypoints) - 1
+            wp_yaw: float | None = goal_yaw if is_final else None
+
+            with self._lock:
+                if self._estop_active:
+                    return NavigationResult(
+                        status="estop",
+                        final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
+                        error_code="ESTOP_ACTIVE",
+                    )
+                # Arm cleaning deck mode before motion; Kit hardware interlock engages auger ONLY once base moves!
+                deck_req_active = self._cleaning_mode != CleaningMode.IDLE.value
+                self.kit.send_command(
+                    "set_cleaning_deck",
+                    {
+                        "mode": self._cleaning_mode,
+                        "active": deck_req_active,
+                        "chute_angle_deg": self._chute_angle_deg,
+                        "led_color": "violet" if deck_req_active else "green",
+                    },
+                )
+                drive_params: dict[str, Any] = {
+                    "x": wx,
+                    "y": wy,
+                    "max_speed_mps": cruise_v,
+                    "pos_tol_m": 0.24,
+                }
+                if wp_yaw is not None:
+                    drive_params["yaw_deg"] = wp_yaw
+                resp = self.kit.send_command("drive_to_pose", drive_params)
                 if not resp.get("ok"):
-                    self._vx = 0.0
-                    self._sync_deck_to_kit_unlocked()
+                    self.stop()
                     return NavigationResult(
                         status="failed",
                         final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                        duration_s=round(time.monotonic() - t0, 3),
+                        cleared_target_ids=cleared_ids,
                         error_code="KIT_DRIVE_FAILED",
                         error_message=str(resp.get("error") or "drive_to_pose failed"),
                     )
 
-            mods, _, _, _, _ = self._compute_modules_unlocked()
-            self._res.step(
-                max(0.2, dist / 0.45),
-                vx=self._vx,
-                wz=0.0,
-                cleaning_mode=self._cleaning_mode,
-                attachment_active=mods.attachment_active,
-            )
-            self._pose = RobotPose(float(x), float(y), float(yaw_deg))
-            cleared_ids: list[str] = []
-            if mods.attachment_active:
-                for t in self._targets:
-                    if t.get("cleared"):
-                        continue
-                    tkind = str(t.get("kind", ""))
-                    if tkind in ("large_obstacle", "wet_hazard", "ice_patch"):
-                        continue
-                    if math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"])) <= float(t.get("radius_m", 0.9)) + 0.45:
-                        t["cleared"] = True
-                        cleared_ids.append(str(t["id"]))
-                        self._res.record_target_cleared(tkind, float(t.get("radius_m", 0.9)), float(t.get("depth_cm", 10.0)))
-                        if self._connected:
-                            self.kit.send_command("clear_target", {"target_id": str(t["id"])})
+            last_poll_t = time.monotonic()
+            paused_for_obstacle = False
+            replanned_this_leg = False
 
-            self._vx = 0.0
-            self._sync_deck_to_kit_unlocked()
+            while True:
+                if callable(cancel_check):
+                    sig = cancel_check()
+                    if sig == "cancelled":
+                        self.stop()
+                        return NavigationResult(
+                            status="cancelled",
+                            final_pose=self.get_telemetry().pose,
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                        )
+                    if sig == "paused":
+                        self.stop()
+                        return NavigationResult(
+                            status="paused",
+                            final_pose=self.get_telemetry().pose,
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                        )
+
+                if (time.monotonic() - t0) > float(timeout_s):
+                    self.stop()
+                    return NavigationResult(
+                        status="unreachable",
+                        final_pose=self.get_telemetry().pose,
+                        duration_s=round(time.monotonic() - t0, 3),
+                        rerouted=rerouted,
+                        cleared_target_ids=cleared_ids,
+                        error_code="NAV_TIMEOUT",
+                        error_message=f"Таймаут навигации ({timeout_s:.1f} с) до ({wx:.2f}, {wy:.2f})",
+                    )
+
+                with self._lock:
+                    if self._estop_active:
+                        self._vx = 0.0
+                        self._wz = 0.0
+                        self._active_path = []
+                        return NavigationResult(
+                            status="estop",
+                            final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                            error_code="ESTOP_ACTIVE",
+                        )
+
+                    st = self._refresh_state_from_kit_unlocked()
+                    if st is None:
+                        self._vx = 0.0
+                        self._wz = 0.0
+                        return NavigationResult(
+                            status="failed",
+                            final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                            error_code="KIT_DISCONNECTED",
+                            error_message="Потеряна связь с Isaac Sim (:8227)",
+                        )
+                    if self._estop_active:
+                        self._active_path = []
+                        return NavigationResult(
+                            status="estop",
+                            final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                            error_code="ESTOP_ACTIVE",
+                        )
+
+                    now_t = time.monotonic()
+                    dt_step = max(0.01, min(0.5, now_t - last_poll_t))
+                    last_poll_t = now_t
+
+                    mods, _, _, _, _ = self._compute_modules_unlocked()
+                    in_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.75)
+                    self._res.step(
+                        dt_step,
+                        vx=self._vx,
+                        wz=self._wz,
+                        cleaning_mode=self._cleaning_mode,
+                        attachment_active=mods.attachment_active,
+                        in_wet_snow=in_wet,
+                        environment=str(self._site_cfg.get("environment", "outdoor_winter")),
+                    )
+
+                    # Auto-unload plow blade near snow_dump_zones
+                    for dz in self._site_cfg.get("snow_dump_zones", []):
+                        rx0, ry0, rx1, ry1 = [float(v) for v in dz["rect_m"]]
+                        cx = max(rx0, min(self._pose.x, rx1))
+                        cy = max(ry0, min(self._pose.y, ry1))
+                        if math.hypot(self._pose.x - cx, self._pose.y - cy) <= 1.8:
+                            self._res.dump_blade_snow()
+
+                    # Real-time target clearing as the robot physically drives over snow/trash targets
+                    if mods.attachment_active:
+                        for t in self._targets:
+                            if t.get("cleared"):
+                                continue
+                            tkind = str(t.get("kind", ""))
+                            if tkind in ("large_obstacle", "wet_hazard", "ice_patch"):
+                                continue
+                            if self._attachment_type == AttachmentType.SNOW_PLOW_AUGER.value and tkind not in ("dry_snow", "wet_snow"):
+                                continue
+                            if self._attachment_type == AttachmentType.INDOOR_VACUUM.value and tkind != "dry_trash":
+                                continue
+                            td = math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"]))
+                            if td <= max(0.95, float(t.get("radius_m", 0.9)) + 0.35):
+                                t["cleared"] = True
+                                cleared_ids.append(str(t["id"]))
+                                self._res.record_target_cleared(
+                                    tkind,
+                                    radius_m=float(t.get("radius_m", 0.9)),
+                                    depth_cm=float(t.get("depth_cm", 10.0)),
+                                )
+                                self.kit.send_command("clear_target", {"target_id": str(t["id"])})
+
+                    # Check wet-snow optical fouling & low resource return triggers
+                    res_snap = self._res.snapshot()
+                    if res_snap.sensor_occlusion_pct >= 45.0:
+                        self.stop()
+                        return NavigationResult(
+                            status="sensor_fouled",
+                            final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                            error_code="SENSOR_SNOW_FOULED",
+                            error_message=f"Залепление оптики мокрым снегом ({res_snap.sensor_occlusion_pct:.1f}%)",
+                        )
+
+                    need_dock, dock_reason = self._res.needs_dock_return()
+                    if need_dock and math.hypot(goal_xy[0] - self._dock_xy[0], goal_xy[1] - self._dock_xy[1]) > 1.5:
+                        self.stop()
+                        return NavigationResult(
+                            status="resource_low",
+                            final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                            duration_s=round(time.monotonic() - t0, 3),
+                            rerouted=rerouted,
+                            cleared_target_ids=cleared_ids,
+                            error_code=dock_reason,
+                            error_message=f"Требуется возврат на станцию: {dock_reason}",
+                        )
+
+                    # Waypoint arrival check (tol <= 0.25 m)
+                    dist_wp = math.hypot(wx - self._pose.x, wy - self._pose.y)
+                    drive_status = str(st.get("drive_status") or "")
+                    yaw_ok = (not is_final) or (abs(_wrap_angle_deg(goal_yaw - self._pose.yaw_deg)) <= 15.0) or (drive_status == "reached")
+                    if drive_status == "reached" or (dist_wp <= 0.25 and yaw_ok):
+                        self._obstacle_wait_elapsed_s = 0.0
+                        self._rerouting = False
+                        break
+
+                    # Safety supervisor: forward LiDAR / pedestrian stop, wait, and A* reroute
+                    eff_obs_dist = (
+                        self._obstacle_distance_m
+                        if (self._obstacle_detected and self._obstacle_distance_m is not None and self._obstacle_distance_m < self._safety.stop_distance_m)
+                        else None
+                    )
+                    sup = self._safety.evaluate(
+                        obstacle_distance_m=eff_obs_dist,
+                        wait_elapsed_s=self._obstacle_wait_elapsed_s,
+                        sensor_occlusion_pct=res_snap.sensor_occlusion_pct,
+                        estop_active=self._estop_active,
+                    )
+                    if sup["action"] == "stop_wait" or drive_status == "obstacle_waiting":
+                        if not paused_for_obstacle:
+                            self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+                            self._vx = 0.0
+                            self._wz = 0.0
+                            self._sync_deck_to_kit_unlocked(force=True)
+                            paused_for_obstacle = True
+                        self._obstacle_wait_elapsed_s += dt_step
+                    elif sup["action"] == "reroute" and reroute_count < max_reroutes:
+                        reroute_count += 1
+                        rerouted = True
+                        self._rerouting = True
+                        self._obstacle_wait_elapsed_s = 0.0
+                        paused_for_obstacle = False
+                        waypoints = self._avoider.plan_path(
+                            (self._pose.x, self._pose.y),
+                            goal_xy,
+                            dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                        )
+                        self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
+                        wp_idx = 1 if len(waypoints) > 1 else 0
+                        replanned_this_leg = True
+                        break
+                    else:
+                        self._obstacle_wait_elapsed_s = 0.0
+                        if paused_for_obstacle:
+                            paused_for_obstacle = False
+                            self.kit.send_command("drive_to_pose", drive_params)
+
+                time.sleep(poll_sleep)
+
+            if not replanned_this_leg:
+                wp_idx += 1
+
+        with self._lock:
+            self.stop()
+            self._active_path = []
             self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
             return NavigationResult(
-                status="reached",
+                status="blocked_rerouted" if rerouted else "reached",
                 final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 duration_s=round(time.monotonic() - t0, 3),
+                rerouted=rerouted,
                 cleared_target_ids=cleared_ids,
             )
 
@@ -632,13 +1029,49 @@ class SimCleanerAdapter(CleanerHAL):
         with self._lock:
             self.stop()
             self._cleaning_mode = CleaningMode.IDLE.value
+            dock_cfg = self._site_cfg.get("dock_station", {})
+            dock_yaw = float(dock_cfg.get("yaw_deg", 0.0))
+            dist_dock = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1])
+            connected = self._connected
+
+        if connected and dist_dock > 0.65:
+            nav = self.navigate_to(
+                self._dock_xy[0],
+                self._dock_xy[1],
+                dock_yaw,
+                cleaning_mode=CleaningMode.IDLE,
+                timeout_s=90.0,
+                cancel_check=cancel_check,
+            )
+            if nav.status in ("cancelled", "estop"):
+                snap = self._res.snapshot()
+                return ServiceActionResult(
+                    ok=False,
+                    battery_pct=snap.battery_pct,
+                    hopper_fill_pct=snap.hopper_fill_pct,
+                    sensor_occlusion_pct=snap.sensor_occlusion_pct,
+                    duration_s=round(time.monotonic() - t0, 3),
+                    message=f"Возврат на станцию прерван ({nav.status})",
+                )
+
+        with self._lock:
+            self.stop()
             self._servicing = True
-            self._sync_deck_to_kit_unlocked()
-            if self._connected:
-                self.kit.send_command("drive_to_pose", {"x": self._dock_xy[0], "y": self._dock_xy[1], "yaw_deg": 0.0})
-            self._pose.x, self._pose.y = self._dock_xy
             self._docked = True
+            self._sync_deck_to_kit_unlocked(force=True)
             for _ in range(120):
+                if callable(cancel_check) and cancel_check() == "cancelled":
+                    self._servicing = False
+                    self._service_stage = None
+                    snap = self._res.snapshot()
+                    return ServiceActionResult(
+                        ok=False,
+                        battery_pct=snap.battery_pct,
+                        hopper_fill_pct=snap.hopper_fill_pct,
+                        sensor_occlusion_pct=snap.sensor_occlusion_pct,
+                        duration_s=round(time.monotonic() - t0, 3),
+                        message="Обслуживание прервано оператором",
+                    )
                 done, stage = self._res.service_step(
                     0.6,
                     target_battery_pct=target_battery_pct,
@@ -650,6 +1083,7 @@ class SimCleanerAdapter(CleanerHAL):
                     break
             self._servicing = False
             self._service_stage = None
+            self._sync_deck_to_kit_unlocked(force=True)
             snap = self._res.snapshot()
             return ServiceActionResult(
                 ok=True,

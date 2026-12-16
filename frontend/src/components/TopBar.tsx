@@ -4,6 +4,7 @@ import {
   BatteryFull,
   BatteryLow,
   BatteryMedium,
+  Box,
   Building2,
   ChevronDown,
   Cpu,
@@ -228,6 +229,31 @@ export const TopBar: React.FC = () => {
           })}
         </div>
 
+        {/* Live Isaac Sim 6.1 3D Status Badge */}
+        {systemStatus.isaac_connected ? (
+          <button
+            type="button"
+            disabled={switchingMode || probingIsaac}
+            onClick={() =>
+              void (systemStatus.active_mode !== 'isaac' ? handleModeSelect('isaac') : handleProbeIsaac())
+            }
+            title="NVIDIA Isaac Sim 6.1 (:8227) онлайн — нажмите для переключения или проверки 3D-моста"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/45 text-emerald-200 text-xs font-semibold transition-colors whitespace-nowrap"
+          >
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            <Box className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+            <span>Isaac Sim 3D • Онлайн</span>
+          </button>
+        ) : systemStatus.isaac_starting ? (
+          <div
+            title="Ожидание готовности NVIDIA Isaac Sim 6.1 (:8227) — автопереключение произойдёт автоматически"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/45 text-amber-200 text-xs font-semibold whitespace-nowrap"
+          >
+            <Loader2 className="w-3.5 h-3.5 text-amber-300 animate-spin shrink-0" />
+            <span>Isaac Sim запускается...</span>
+          </div>
+        ) : null}
+
         {/* Mode dropdown */}
         <div className="relative">
           <button
@@ -279,10 +305,16 @@ export const TopBar: React.FC = () => {
                             className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
                               systemStatus.isaac_connected
                                 ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-slate-800 text-slate-400'
+                                : systemStatus.isaac_starting
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-slate-800 text-slate-400'
                             }`}
                           >
-                            {systemStatus.isaac_connected ? 'Онлайн' : 'Офлайн'}
+                            {systemStatus.isaac_connected
+                              ? 'Онлайн'
+                              : systemStatus.isaac_starting
+                                ? 'Запускается...'
+                                : 'Офлайн'}
                           </span>
                         )}
                       </div>

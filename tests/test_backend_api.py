@@ -307,6 +307,98 @@ class TestBackendAPI(unittest.TestCase):
         # Verify launcher check-only
         self.assertEqual(launcher.main(["--check-only", "--mode", "mock"]), 0)
 
+    def test_isaac_3d_control_endpoints_pedestrian_and_spawn_target(self) -> None:
+        # 1. Offline/Mock fallback works cleanly for pedestrian start/stop
+        r_start = self.client.post("/api/v1/system/isaac/pedestrian", json={"action": "start"})
+        self.assertEqual(r_start.status_code, 200)
+        d_start = r_start.json()
+        self.assertTrue(d_start["ok"])
+        self.assertTrue(d_start["running"])
+        self.assertFalse(d_start["isaac_synced"])
+        self.assertTrue(self.client.get("/api/v1/system/status").json()["pedestrian_running"])
+
+        r_stop = self.client.post("/api/v1/system/isaac/pedestrian", json={"action": "stop"})
+        self.assertEqual(r_stop.status_code, 200)
+        self.assertFalse(r_stop.json()["running"])
+
+        # 2. Spawn all 5 required target kinds (explicit XY + omitted XY default)
+        for kind, coords in (
+            ("dry_snow", {"x": -11.5, "y": -5.5}),
+            ("wet_snow", {"x": -8.0, "y": -2.0}),
+            ("ice_patch", {"x": 2.0, "y": -1.0}),
+            ("large_obstacle", {"x": 4.5, "y": 2.5}),
+            ("wet_hazard", {}),
+        ):
+            payload = {"kind": kind, **coords}
+            r_sp = self.client.post("/api/v1/system/isaac/spawn-target", json=payload)
+            self.assertEqual(r_sp.status_code, 200, f"spawn failed for {kind}: {r_sp.text}")
+            body = r_sp.json()
+            self.assertTrue(body["ok"])
+            self.assertEqual(body["kind"], kind)
+            self.assertTrue(body["target_id"])
+
+        # Newly spawned targets appear in /api/v1/map
+        mp_targets = self.client.get("/api/v1/map?site_id=street_plaza").json()["targets"]
+        self.assertTrue(any(str(t["id"]).startswith("live_dry_snow_") for t in mp_targets))
+        self.assertTrue(any(str(t["id"]).startswith("live_large_obstacle_") for t in mp_targets))
+
+        # Validation rejects invalid action / kind
+        self.assertEqual(self.client.post("/api/v1/system/isaac/pedestrian", json={"action": "fly"}).status_code, 422)
+        self.assertEqual(self.client.post("/api/v1/system/isaac/spawn-target", json={"kind": "lava"}).status_code, 422)
+
+        # 3. Verify live forwarding to Isaac Sim :8227 when connected
+        kit_port = _pick_unused_local_port()
+        unused_cam_port = _pick_unused_local_port()
+        kit_cmds: list[dict[str, object]] = []
+
+        class _LiveForwardHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                while True:
+                    raw = self.rfile.readline(65536)
+                    if not raw:
+                        break
+                    req = json.loads(raw.decode("utf-8"))
+                    kit_cmds.append(req)
+                    self.wfile.write((json.dumps({"ok": True, "cmd": req.get("cmd")}) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+        srv = _ReuseMockKitTcpServer(("127.0.0.1", kit_port), _LiveForwardHandler)
+        t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp2:
+                root2 = Path(tmp2)
+                sim2 = SimCleanerAdapter(
+                    SimCleanerConfig(host="127.0.0.1", kit_port=kit_port, camera_port=unused_cam_port, timeout_s=0.5, camera_timeout_s=0.15),
+                    site_id="street_plaza",
+                )
+                app2 = create_app(
+                    db_path=root2 / "c2.db",
+                    media_dir=root2 / "m2",
+                    outbox_path=root2 / "o2.jsonl",
+                    sim_adapter=sim2,
+                    seed_historical=False,
+                )
+                with TestClient(app2) as c2:
+                    self.assertEqual(c2.post("/api/v1/system/mode", json={"mode": "isaac"}).status_code, 200)
+                    r1 = c2.post("/api/v1/system/isaac/pedestrian", json={"action": "start"})
+                    self.assertTrue(r1.json()["isaac_synced"])
+                    r2 = c2.post("/api/v1/system/isaac/pedestrian", json={"action": "stop"})
+                    self.assertTrue(r2.json()["isaac_synced"])
+                    r3 = c2.post(
+                        "/api/v1/system/isaac/spawn-target",
+                        json={"kind": "large_obstacle", "x": 1.5, "y": -2.5},
+                    )
+                    self.assertTrue(r3.json()["isaac_synced"])
+                sent = [str(c.get("cmd")) for c in kit_cmds]
+                self.assertIn("start_pedestrian_patrol", sent)
+                self.assertIn("stop_pedestrian_patrol", sent)
+                self.assertIn("spawn_target", sent)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=1.5)
+
 
 class _ReuseMockKitTcpServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True

@@ -194,6 +194,9 @@ def author_cleanbot_into_stage(
     UsdPhysics.ArticulationRootAPI.Apply(robot_prim)
     robot_prim.AddAppliedSchema("PhysxArticulationAPI")
     robot_prim.CreateAttribute("physxArticulation:enabledSelfCollisions", Sdf.ValueTypeNames.Bool, custom=False).Set(False)
+    robot_prim.CreateAttribute("physxArticulation:solverPositionIterationCount", Sdf.ValueTypeNames.Int, custom=False).Set(16)
+    robot_prim.CreateAttribute("physxArticulation:solverVelocityIterationCount", Sdf.ValueTypeNames.Int, custom=False).Set(4)
+    robot_prim.CreateAttribute("physxArticulation:sleepThreshold", Sdf.ValueTypeNames.Float, custom=False).Set(0.005)
 
     overall = cfg["overall_dimensions_m"]
     robot_prim.CreateAttribute("cleaner:robotId", Sdf.ValueTypeNames.String, custom=True).Set(str(cfg["robot_id"]))
@@ -221,6 +224,16 @@ def author_cleanbot_into_stage(
         emissive_color=LED_COLOR_PALETTE["amber"][1],
     )
 
+    # Dedicated CPU PhysX tire friction material for stable 4WD skid-steer traction without lateral lockup
+    tire_phys_mat = UsdShade.Material.Define(stage, f"{mats_scope}/WheelTirePhysicsMat")
+    tire_phys_api = UsdPhysics.MaterialAPI.Apply(tire_phys_mat.GetPrim())
+    tire_phys_api.CreateStaticFrictionAttr(0.78)
+    tire_phys_api.CreateDynamicFrictionAttr(0.65)
+    tire_phys_api.CreateRestitutionAttr(0.02)
+    tire_phys_mat.GetPrim().AddAppliedSchema("PhysxMaterialAPI")
+    tire_phys_mat.GetPrim().CreateAttribute("physxMaterial:frictionCombineMode", Sdf.ValueTypeNames.Token, custom=False).Set("average")
+    tire_phys_mat.GetPrim().CreateAttribute("physxMaterial:restitutionCombineMode", Sdf.ValueTypeNames.Token, custom=False).Set("min")
+
     # ------------------------------------------------------------------
     # MODULE 1: DriveBase (Black 4WD CAD chassis + 4 articulated wheels)
     # ------------------------------------------------------------------
@@ -230,8 +243,15 @@ def author_cleanbot_into_stage(
     db_xf = UsdGeom.Xform.Define(stage, db_path)
     db_prim = db_xf.GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(db_prim)
+    db_prim.AddAppliedSchema("PhysxRigidBodyAPI")
+    db_prim.CreateAttribute("physxRigidBody:linearDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.08)
+    db_prim.CreateAttribute("physxRigidBody:angularDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.25)
+    db_prim.CreateAttribute("physxRigidBody:maxDepenetrationVelocity", Sdf.ValueTypeNames.Float, custom=False).Set(2.0)
     mass_api = UsdPhysics.MassAPI.Apply(db_prim)
     mass_api.CreateMassAttr(68.0)
+    # Slightly rearward, low CoM counterbalances the front attachment for zero nose-tipping under E-STOP
+    mass_api.CreateCenterOfMassAttr(Gf.Vec3f(-0.04, 0.0, 0.24))
+    mass_api.CreateDiagonalInertiaAttr(Gf.Vec3f(4.2, 6.8, 7.6))
     db_prim.CreateAttribute("cleaner:moduleRole", Sdf.ValueTypeNames.String, custom=True).Set(str(db_cfg["role"]))
 
     db_asset = resolve_module_asset_path("drive_base", cfg, root=root, isaac_assets_root=isaac_assets_root)
@@ -246,7 +266,7 @@ def author_cleanbot_into_stage(
     db_vis = UsdGeom.Xform.Define(stage, f"{db_path}/Visuals")
     _add_asset_reference(db_vis.GetPrim(), db_asset["asset_path"])
 
-    # Analytical CPU-friendly chassis collider box
+    # Analytical CPU-friendly convexHull chassis collider box (no triangle-mesh warning on dynamic body)
     chassis_col = uv_box_mesh(
         stage,
         f"{db_path}/ChassisCollider",
@@ -255,6 +275,7 @@ def author_cleanbot_into_stage(
         None,
         solid=True,
     )
+    UsdPhysics.MeshCollisionAPI.Apply(chassis_col.GetPrim()).CreateApproximationAttr("convexHull")
     UsdGeom.Imageable(chassis_col).MakeInvisible()
 
     # Front quick-hitch anchor prim
@@ -286,19 +307,32 @@ def author_cleanbot_into_stage(
         UsdGeom.XformCommonAPI(w_xf).SetTranslate(Gf.Vec3d(wx, wy, wz))
         w_prim = w_xf.GetPrim()
         UsdPhysics.RigidBodyAPI.Apply(w_prim)
-        UsdPhysics.MassAPI.Apply(w_prim).CreateMassAttr(6.5)
+        w_prim.AddAppliedSchema("PhysxRigidBodyAPI")
+        w_prim.CreateAttribute("physxRigidBody:angularDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.05)
+        w_mass = UsdPhysics.MassAPI.Apply(w_prim)
+        w_mass.CreateMassAttr(6.5)
+        w_mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.0))
+        w_mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.09, 0.16, 0.09))
 
         w_vis = UsdGeom.Xform.Define(stage, f"{w_path}/Visuals")
+        w_vis.AddRotateYOp(UsdGeom.XformOp.PrecisionDouble).Set(0.0)
         _add_asset_reference(w_vis.GetPrim(), wheel_mesh_path)
 
         w_col = UsdGeom.Cylinder.Define(stage, f"{w_path}/Collider")
         w_col.CreateAxisAttr("Y")
         w_col.CreateRadiusAttr(w_rad)
         w_col.CreateHeightAttr(w_wid)
-        UsdPhysics.CollisionAPI.Apply(w_col.GetPrim())
+        w_col_prim = w_col.GetPrim()
+        UsdPhysics.CollisionAPI.Apply(w_col_prim)
+        w_col_prim.AddAppliedSchema("PhysxCollisionAPI")
+        w_col_prim.CreateAttribute("physxCollision:contactOffset", Sdf.ValueTypeNames.Float, custom=False).Set(0.02)
+        w_col_prim.CreateAttribute("physxCollision:restOffset", Sdf.ValueTypeNames.Float, custom=False).Set(0.0)
+        UsdShade.MaterialBindingAPI.Apply(w_col_prim).Bind(
+            tire_phys_mat, UsdShade.Tokens.weakerThanDescendants, "physics"
+        )
         UsdGeom.Imageable(w_col).MakeInvisible()
 
-        # Revolute joint along Y axis with velocity DriveAPI for 4WD skid-steer
+        # Revolute joint along Y axis with tuned velocity DriveAPI for CPU PhysX 4WD skid-steer
         j_path = f"{joints_scope}/{w_name}Joint"
         joint = UsdPhysics.RevoluteJoint.Define(stage, j_path)
         joint.CreateAxisAttr("Y")
@@ -306,12 +340,15 @@ def author_cleanbot_into_stage(
         joint.CreateBody1Rel().SetTargets([Sdf.Path(w_path)])
         joint.CreateLocalPos0Attr().Set(Gf.Vec3f(wx, wy, wz))
         joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.0))
-        joint.GetPrim().AddAppliedSchema("PhysxJointAPI")
-        drive = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), "angular")
+        j_prim = joint.GetPrim()
+        j_prim.AddAppliedSchema("PhysxJointAPI")
+        j_prim.CreateAttribute("physxJoint:armature", Sdf.ValueTypeNames.Float, custom=False).Set(0.05)
+        j_prim.CreateAttribute("physxJoint:maxJointVelocity", Sdf.ValueTypeNames.Float, custom=False).Set(1000.0)
+        drive = UsdPhysics.DriveAPI.Apply(j_prim, "angular")
         drive.CreateTypeAttr("force")
-        drive.CreateDampingAttr(120.0)
+        drive.CreateDampingAttr(180.0)
         drive.CreateStiffnessAttr(0.0)
-        drive.CreateMaxForceAttr(250.0)
+        drive.CreateMaxForceAttr(650.0)
         drive.CreateTargetVelocityAttr(0.0)
 
     # ------------------------------------------------------------------
@@ -323,7 +360,10 @@ def author_cleanbot_into_stage(
     pd_xf = UsdGeom.Xform.Define(stage, pd_path)
     pd_prim = pd_xf.GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(pd_prim)
-    UsdPhysics.MassAPI.Apply(pd_prim).CreateMassAttr(16.0)
+    pd_mass = UsdPhysics.MassAPI.Apply(pd_prim)
+    pd_mass.CreateMassAttr(16.0)
+    pd_mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.64))
+    pd_mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.75, 1.15, 1.35))
     pd_prim.CreateAttribute("cleaner:moduleRole", Sdf.ValueTypeNames.String, custom=True).Set(str(pd_cfg["role"]))
     pd_prim.CreateAttribute("cleaner:interlockRule", Sdf.ValueTypeNames.String, custom=True).Set(str(pd_cfg["interlock_rule"]))
 
@@ -340,6 +380,8 @@ def author_cleanbot_into_stage(
     pd_joint = UsdPhysics.FixedJoint.Define(stage, f"{joints_scope}/PerceptionDeckJoint")
     pd_joint.CreateBody0Rel().SetTargets([Sdf.Path(db_path)])
     pd_joint.CreateBody1Rel().SetTargets([Sdf.Path(pd_path)])
+    pd_joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.52))
+    pd_joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.52))
 
     # Live-controllable LED Status Bar & Safety Beacon prims (exact contract paths!)
     z_roof = float(pd_dims["z_bottom"]) + float(pd_dims["height"]) - 0.005
@@ -405,7 +447,10 @@ def author_cleanbot_into_stage(
     att_xf = UsdGeom.Xform.Define(stage, att_path)
     att_prim = att_xf.GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(att_prim)
-    UsdPhysics.MassAPI.Apply(att_prim).CreateMassAttr(24.0)
+    att_mass = UsdPhysics.MassAPI.Apply(att_prim)
+    att_mass.CreateMassAttr(24.0)
+    att_mass.CreateCenterOfMassAttr(Gf.Vec3f(0.58, 0.0, 0.26))
+    att_mass.CreateDiagonalInertiaAttr(Gf.Vec3f(1.6, 1.1, 1.8))
     att_prim.CreateAttribute("cleaner:mountType", Sdf.ValueTypeNames.String, custom=True).Set("front_quick_hitch_L_frame")
     att_prim.CreateAttribute("cleaner:activeAttachment", Sdf.ValueTypeNames.String, custom=True).Set(attachment)
 

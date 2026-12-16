@@ -79,6 +79,21 @@ class SystemLightingRequest(BaseModel):
         return val
 
 
+class IsaacPedestrianRequest(BaseModel):
+    action: Literal["start", "stop"]
+    speed_mps: float | None = None
+    hold_s: float | None = None
+    loop: bool = True
+
+
+class IsaacSpawnTargetRequest(BaseModel):
+    kind: Literal["dry_snow", "wet_snow", "ice_patch", "large_obstacle", "wet_hazard", "dry_trash"]
+    x: float | None = None
+    y: float | None = None
+    radius_m: float | None = None
+    target_id: str | None = None
+
+
 class ZoneConfigItem(BaseModel):
     id: str
     enabled: bool = True
