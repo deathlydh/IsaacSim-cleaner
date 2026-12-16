@@ -33,10 +33,38 @@ SITE_SCENE_MAP = {
 DEFAULT_SITE_ID = "street_plaza"
 
 
+def _sync_rtx_camera_exposure(stage: Any, prim_paths: tuple[str, ...]) -> None:
+    """Author canonical physical camera exposure on session layer so USDRT/Fabric never drifts to f/1.0, 1.0s after stage switches."""
+    if stage is None:
+        return
+    try:
+        from pxr import Sdf, Usd
+
+        session = stage.GetSessionLayer() or stage.GetRootLayer()
+        with Usd.EditContext(stage, session):
+            for path in prim_paths:
+                prim = stage.GetPrimAtPath(path)
+                if not prim or not prim.IsValid():
+                    continue
+                prim.CreateAttribute("exposure:fStop", Sdf.ValueTypeNames.Float).Set(5.0)
+                prim.CreateAttribute("exposure:iso", Sdf.ValueTypeNames.Float).Set(100.0)
+                prim.CreateAttribute("exposure:time", Sdf.ValueTypeNames.Float).Set(0.02)
+                prim.CreateAttribute("exposure:responsivity", Sdf.ValueTypeNames.Float).Set(1.1026709)
+    except Exception:
+        pass
+
+
 def _attach_cleanbot_cameras(stage: Any) -> dict[str, Any]:
     """Attach read-only RTX camera sensors for FrontCamera & FloorCamera (never closes render products)."""
     import carb
 
+    _sync_rtx_camera_exposure(
+        stage,
+        (
+            "/World/Robot/PerceptionDeck/Sensors/FrontCamera",
+            "/World/Robot/PerceptionDeck/Sensors/FloorCamera",
+        ),
+    )
     cameras: dict[str, Any] = {}
     try:
         from isaacsim.sensors.camera import Camera
@@ -56,14 +84,15 @@ def _attach_cleanbot_cameras(stage: Any) -> dict[str, Any]:
 
 
 def _aim_overview_camera(stage: Any) -> bool:
-    """Aim primary Isaac Sim viewport to `/World/Review/Overview`."""
+    """Aim primary Isaac Sim viewport to `/World/Review/Overview` and sync physical exposure."""
     import carb
 
+    overview = "/World/Review/Overview"
+    _sync_rtx_camera_exposure(stage, (overview,))
     try:
         from omni.kit.viewport.utility import get_viewport_from_window_name
 
         viewport = get_viewport_from_window_name()
-        overview = "/World/Review/Overview"
         if viewport is not None and stage and stage.GetPrimAtPath(overview).IsValid():
             viewport.camera_path = overview
             return True

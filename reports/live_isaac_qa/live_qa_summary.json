@@ -1,0 +1,630 @@
+{
+  "generated_utc": "2026-12-16T10:34:28.197915+00:00",
+  "branch": "main",
+  "merge_commit": "e4e1254",
+  "isaac_sim_version": "6.1.0",
+  "rtx_visual_qa": {
+    "street_plaza_overview": "reports/live_isaac_qa/01_overview_street_plaza.png",
+    "front_cam_live": "reports/live_isaac_qa/02_front_cam_live.jpg",
+    "floor_cam_live": "reports/live_isaac_qa/03_floor_cam_live.jpg",
+    "discharge_chute_blocks_front_camera": false,
+    "wet_cobblestone_blown_out": false,
+    "post_switch_exposure_bug_fixed": {
+      "symptom": "After campus_hall -> street_plaza open_stage_async, USDRT/Fabric initialized unauthored Overview camera exposure to fStop=1.0, time=1.0 (+10.3 stops, mean RGB 254.2)",
+      "fix_file": "tools/isaac/start_cleaner.py",
+      "fix": "Explicitly author physical exposure (fStop=5.0, iso=100.0, time=0.02, responsivity=1.1026709) on session layer in _sync_rtx_camera_exposure() during _aim_overview_camera() and _attach_cleanbot_cameras()",
+      "verified_overview_mean_rgb_after_fix": 66.58
+    }
+  },
+  "physx_4wd_driving_qa": {
+    "stationary_interlock": {
+      "command": "set_cleaning_deck(mode='snow_blower', active=True)",
+      "drive_base_moving": false,
+      "attachment_interlock_ok": false,
+      "attachment_active": false,
+      "pass": true
+    },
+    "drive_to_pose_snow_01": {
+      "goal": {
+        "x": -13.0,
+        "y": -4.5,
+        "yaw_deg": 0.0,
+        "max_speed_mps": 0.55
+      },
+      "start_pose": {
+        "x": -17.2001,
+        "y": -10.8,
+        "yaw_deg": 0.0
+      },
+      "end_pose": {
+        "x": -13.2035,
+        "y": -4.4614,
+        "yaw_deg": 9.83
+      },
+      "displacement_m": 7.49,
+      "physx_sim_speed_mps": 0.99,
+      "wall_clock_speed_mps": 0.396,
+      "robot_root_untouched_xyz": [
+        -17.2,
+        -10.8,
+        0.0
+      ],
+      "drive_base_physx_world_xyz": [
+        -13.204,
+        -4.461,
+        0.0
+      ],
+      "wheels_physx_rotated": true,
+      "auger_active_while_moving": true,
+      "auger_angle_deg_at_stop": 144.0,
+      "auger_halted_on_stop": true,
+      "drive_status_final": "reached",
+      "screenshot": "reports/live_isaac_qa/04_robot_driving_plaza.png"
+    },
+    "lidar_360_physx": {
+      "source": "physx",
+      "ray_count": 90,
+      "min_range_m": 2.8,
+      "max_range_m": 20.0,
+      "rays_under_0_8m_self_hit": 0
+    }
+  },
+  "scene_switch_and_pedestrian_qa": {
+    "street_plaza_to_campus_hall": {
+      "ok": true,
+      "elapsed_s": 3.38,
+      "stage_reloaded": true,
+      "attachment_type": "indoor_vacuum",
+      "tcp_8227_alive": true,
+      "http_8765_alive": true,
+      "cuda_error_700": false,
+      "campus_physx_drive_reached": {
+        "x": -12.06,
+        "y": -6.32,
+        "yaw_deg": 51.6
+      },
+      "screenshots": [
+        "reports/live_isaac_qa/05_overview_campus_hall.png",
+        "reports/live_isaac_qa/06_campus_front_cam.jpg"
+      ]
+    },
+    "campus_hall_to_street_plaza": {
+      "ok": true,
+      "elapsed_s": 3.28,
+      "stage_reloaded": true,
+      "attachment_type": "snow_plow_auger",
+      "tcp_8227_alive": true,
+      "http_8765_alive": true,
+      "cuda_error_700": false
+    },
+    "pedestrian_101_joint_patrol": {
+      "start_pos": [
+        -8.0,
+        8.0,
+        0.0
+      ],
+      "mid_walk_pos": [
+        -5.15,
+        8.0,
+        0.0
+      ],
+      "phase": "walk",
+      "clip": "Walk",
+      "stop_returned_to_idle": true,
+      "screenshot": "reports/live_isaac_qa/07_pedestrian_walking.png"
+    }
+  },
+  "cv_live_rtx_calibration": {
+    "zero_truth_leak_ast_test": "PASS (4/4)",
+    "synthetic_cv_unit_tests": "PASS (9/9)",
+    "calibration_changes": [
+      "Tightened defocused wet-snow lens occlusion thresholds (local_lap_var < 2.8, local_grad < 1.15) to eliminate false 80.2% occlusion on smooth 3D RTX dry_snow mounds while keeping 100% synthetic lens-fouling accuracy across day/dusk/night.",
+      "Added fixed camera-mount bottom self-body ROI mask (y < 0.885*H on street_plaza snow scoop/plow lip; y < 0.955*H on campus_hall FrontCamera vacuum rim).",
+      "Added pure geometric _is_thin_floor_line() filter rejecting painted floor zone border stripes (straight and L-shaped) and porcelain grout seams.",
+      "Expanded vertical morph-close kernel (43x9) for close-up orange traffic cone reflective collars so cones fuse into a single large_obstacle detection; added ice_patch specular halo claiming.",
+      "Calibrated campus_hall wet_hazard cool-dark puddle detection (v_ratio < 0.35, b-r >= 3.0, 92 <= H <= 135) and rejected wide horizon far-wall/window architectural bands on FrontCamera."
+    ],
+    "live_rtx_before_summary": {
+      "clean_plaza_dock_floor": {
+        "is_clean": false,
+        "score": 70.5,
+        "dets": [
+          "wet_snow"
+        ]
+      },
+      "clean_plaza_dock_front": {
+        "is_clean": false,
+        "score": 45.3,
+        "dets": [
+          "wet_snow"
+        ]
+      },
+      "plaza_dry_snow_floor": {
+        "is_clean": false,
+        "occ_pct": 80.2,
+        "dets": []
+      },
+      "plaza_dry_snow_front": {
+        "is_clean": false,
+        "occ_pct": 13.0,
+        "dets": [
+          "wet_snow (missed snow_01)"
+        ]
+      },
+      "plaza_cone_front": {
+        "dets": [
+          "2x split large_obstacle + 4 snow FPs"
+        ]
+      },
+      "campus_clean_floor": {
+        "is_clean": false,
+        "score": 0.0,
+        "dets": [
+          "3x dry_trash on teal zone tape"
+        ]
+      },
+      "campus_clean_front": {
+        "is_clean": false,
+        "score": 9.6,
+        "dets": [
+          "2x dry_trash on far wall/tape"
+        ]
+      },
+      "campus_wet_hazard_floor": {
+        "dets": [
+          "dry_trash (misclassified)"
+        ]
+      },
+      "campus_wet_hazard_front": {
+        "dets": [
+          "2x dry_trash (misclassified + wall)"
+        ]
+      }
+    },
+    "live_rtx_after_frames": [
+      {
+        "source": "raw_plaza_clean_dock_floor.jpg",
+        "annotated": "cv_plaza_clean_cobblestone_floor.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "floor",
+        "expected": "clean",
+        "is_clean": true,
+        "cleanliness_score": 100.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "continue",
+        "processing_ms": 28.5,
+        "detections": []
+      },
+      {
+        "source": "raw_plaza_clean_dock_front.jpg",
+        "annotated": "cv_plaza_clean_cobblestone_front.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "front",
+        "expected": "clean",
+        "is_clean": true,
+        "cleanliness_score": 100.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "continue",
+        "processing_ms": 18.9,
+        "detections": []
+      },
+      {
+        "source": "raw_plaza_dry_snow_front.jpg",
+        "annotated": "cv_plaza_dry_snow_front.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "front",
+        "expected": "dry_snow",
+        "is_clean": false,
+        "cleanliness_score": 11.21,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "snow_turbo",
+        "processing_ms": 18.91,
+        "detections": [
+          {
+            "kind": "dry_snow",
+            "label_ru": "Сухой снег",
+            "confidence": 0.98,
+            "bbox": [
+              314,
+              318,
+              1280,
+              636
+            ],
+            "area_ratio": 0.23937,
+            "ground_offset_m": [
+              0.84,
+              -0.21
+            ],
+            "avoid_contact": false
+          },
+          {
+            "kind": "wet_snow",
+            "label_ru": "Мокрый снег",
+            "confidence": 0.95,
+            "bbox": [
+              0,
+              200,
+              208,
+              260
+            ],
+            "area_ratio": 0.00861,
+            "ground_offset_m": [
+              2.8,
+              1.95
+            ],
+            "avoid_contact": false
+          }
+        ]
+      },
+      {
+        "source": "raw_plaza_dry_snow_floor.jpg",
+        "annotated": "cv_plaza_dry_snow_floor.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "floor",
+        "expected": "dry_snow",
+        "is_clean": false,
+        "cleanliness_score": 35.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "snow_turbo",
+        "processing_ms": 18.95,
+        "detections": [
+          {
+            "kind": "dry_snow",
+            "label_ru": "Сухой снег",
+            "confidence": 0.98,
+            "bbox": [
+              48,
+              20,
+              1280,
+              636
+            ],
+            "area_ratio": 0.77144,
+            "ground_offset_m": [
+              0.23,
+              -0.02
+            ],
+            "avoid_contact": false
+          }
+        ]
+      },
+      {
+        "source": "raw_plaza_wet_snow_front.jpg",
+        "annotated": "cv_plaza_wet_snow_front.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "front",
+        "expected": "wet_snow",
+        "is_clean": false,
+        "cleanliness_score": 35.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "snow_turbo",
+        "processing_ms": 18.0,
+        "detections": [
+          {
+            "kind": "wet_snow",
+            "label_ru": "Мокрый снег",
+            "confidence": 0.95,
+            "bbox": [
+              108,
+              362,
+              1280,
+              636
+            ],
+            "area_ratio": 0.26933,
+            "ground_offset_m": [
+              0.84,
+              -0.07
+            ],
+            "avoid_contact": false
+          }
+        ]
+      },
+      {
+        "source": "raw_plaza_ice_patch_front.jpg",
+        "annotated": "cv_plaza_ice_patch_front.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "front",
+        "expected": "ice_patch",
+        "is_clean": false,
+        "cleanliness_score": 32.27,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "slow_ice",
+        "processing_ms": 19.85,
+        "detections": [
+          {
+            "kind": "ice_patch",
+            "label_ru": "Наледь / гололёд",
+            "confidence": 0.925,
+            "bbox": [
+              354,
+              356,
+              1248,
+              636
+            ],
+            "area_ratio": 0.20627,
+            "ground_offset_m": [
+              0.84,
+              -0.22
+            ],
+            "avoid_contact": false
+          },
+          {
+            "kind": "dry_snow",
+            "label_ru": "Сухой снег",
+            "confidence": 0.936,
+            "bbox": [
+              0,
+              244,
+              118,
+              340
+            ],
+            "area_ratio": 0.00719,
+            "ground_offset_m": [
+              1.97,
+              1.55
+            ],
+            "avoid_contact": false
+          }
+        ]
+      },
+      {
+        "source": "raw_plaza_cone_front.jpg",
+        "annotated": "cv_plaza_large_obstacle_cone.jpg",
+        "site_id": "street_plaza",
+        "camera_role": "front",
+        "expected": "large_obstacle",
+        "is_clean": false,
+        "cleanliness_score": 0.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "bypass_obstacle",
+        "processing_ms": 17.96,
+        "detections": [
+          {
+            "kind": "large_obstacle",
+            "label_ru": "Крупное препятствие",
+            "confidence": 0.952,
+            "bbox": [
+              686,
+              148,
+              850,
+              546
+            ],
+            "area_ratio": 0.03595,
+            "ground_offset_m": [
+              1.05,
+              -0.2
+            ],
+            "avoid_contact": true
+          },
+          {
+            "kind": "wet_snow",
+            "label_ru": "Мокрый снег",
+            "confidence": 0.924,
+            "bbox": [
+              924,
+              478,
+              1074,
+              636
+            ],
+            "area_ratio": 0.01822,
+            "ground_offset_m": [
+              0.84,
+              -0.48
+            ],
+            "avoid_contact": false
+          },
+          {
+            "kind": "wet_snow",
+            "label_ru": "Мокрый снег",
+            "confidence": 0.942,
+            "bbox": [
+              998,
+              186,
+              1280,
+              246
+            ],
+            "area_ratio": 0.01259,
+            "ground_offset_m": [
+              3.01,
+              -1.94
+            ],
+            "avoid_contact": false
+          },
+          {
+            "kind": "dry_snow",
+            "label_ru": "Сухой снег",
+            "confidence": 0.98,
+            "bbox": [
+              552,
+              416,
+              612,
+              622
+            ],
+            "area_ratio": 0.00991,
+            "ground_offset_m": [
+              0.87,
+              0.08
+            ],
+            "avoid_contact": false
+          }
+        ]
+      },
+      {
+        "source": "raw_campus_clean_floor.jpg",
+        "annotated": "cv_campus_clean_floor.jpg",
+        "site_id": "campus_hall",
+        "camera_role": "floor",
+        "expected": "clean",
+        "is_clean": true,
+        "cleanliness_score": 100.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "continue",
+        "processing_ms": 127.77,
+        "detections": []
+      },
+      {
+        "source": "raw_campus_clean_front.jpg",
+        "annotated": "cv_campus_clean_front.jpg",
+        "site_id": "campus_hall",
+        "camera_role": "front",
+        "expected": "clean",
+        "is_clean": true,
+        "cleanliness_score": 100.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "continue",
+        "processing_ms": 27.4,
+        "detections": []
+      },
+      {
+        "source": "06_campus_front_cam.jpg",
+        "annotated": "cv_campus_dry_trash_front.jpg",
+        "site_id": "campus_hall",
+        "camera_role": "front",
+        "expected": "dry_trash",
+        "is_clean": false,
+        "cleanliness_score": 69.8,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "continue",
+        "processing_ms": 30.59,
+        "detections": [
+          {
+            "kind": "dry_trash",
+            "label_ru": "Сухой мусор",
+            "confidence": 0.936,
+            "bbox": [
+              820,
+              424,
+              1052,
+              556
+            ],
+            "area_ratio": 0.01709,
+            "ground_offset_m": [
+              1.02,
+              -0.46
+            ],
+            "avoid_contact": false
+          }
+        ]
+      },
+      {
+        "source": "raw_campus_wet_hazard_floor.jpg",
+        "annotated": "cv_campus_wet_hazard_floor.jpg",
+        "site_id": "campus_hall",
+        "camera_role": "floor",
+        "expected": "wet_hazard",
+        "is_clean": false,
+        "cleanliness_score": 60.0,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "bypass_obstacle",
+        "processing_ms": 32.97,
+        "detections": [
+          {
+            "kind": "wet_hazard",
+            "label_ru": "Лужа (не всасывать!)",
+            "confidence": 0.932,
+            "bbox": [
+              250,
+              160,
+              1280,
+              720
+            ],
+            "area_ratio": 0.47053,
+            "ground_offset_m": [
+              0.2,
+              -0.08
+            ],
+            "avoid_contact": true
+          }
+        ]
+      },
+      {
+        "source": "raw_campus_backpack_front.jpg",
+        "annotated": "cv_campus_large_obstacle_backpack.jpg",
+        "site_id": "campus_hall",
+        "camera_role": "front",
+        "expected": "large_obstacle",
+        "is_clean": false,
+        "cleanliness_score": 42.51,
+        "sensor_occlusion_pct": 0.0,
+        "sensor_fouled": false,
+        "recommended_action": "bypass_obstacle",
+        "processing_ms": 29.89,
+        "detections": [
+          {
+            "kind": "large_obstacle",
+            "label_ru": "Крупное препятствие",
+            "confidence": 0.948,
+            "bbox": [
+              662,
+              280,
+              878,
+              568
+            ],
+            "area_ratio": 0.05149,
+            "ground_offset_m": [
+              0.99,
+              -0.2
+            ],
+            "avoid_contact": true
+          },
+          {
+            "kind": "dry_trash",
+            "label_ru": "Сухой мусор",
+            "confidence": 0.883,
+            "bbox": [
+              812,
+              586,
+              1062,
+              682
+            ],
+            "area_ratio": 0.01272,
+            "ground_offset_m": [
+              0.76,
+              -0.37
+            ],
+            "avoid_contact": false
+          }
+        ]
+      }
+    ]
+  },
+  "scada_live_1440x900_qa": {
+    "system_status": {
+      "ok": true,
+      "isaac_connected": true,
+      "active_mode": "isaac",
+      "active_site_id": "street_plaza",
+      "active_attachment_type": "snow_plow_auger",
+      "isaac_auto_switched": true,
+      "kit_tcp_ok": true,
+      "camera_http_ok": true
+    },
+    "cdp_ui_check": {
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "doc_overflow_px": 0,
+      "header_overflow_px": 0,
+      "header_max_child_right_px": 1428,
+      "console_errors": 0,
+      "page_exceptions": 0,
+      "broken_images": 0,
+      "screenshot": "reports/live_isaac_qa/08_scada_live_1440x900.png"
+    }
+  },
+  "verification_suites": {
+    "python_unittest": "Ran 79 tests in 38.052s — OK (79/79 PASS)",
+    "frontend_tsc": "npx.cmd tsc --noEmit — 0 errors"
+  }
+}

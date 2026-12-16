@@ -144,8 +144,9 @@ def estimate_sensor_occlusion(
     else:
         v_min, s_max = 198, 44
 
-    # Optical defocus kills high-frequency Laplacian variance while wet snow on lens stays milky cool-white
-    low_texture = (local_lap_var < 8.5) & (local_grad < 20.0)
+    # Optical defocus kills high-frequency Laplacian variance & Sobel gradient energy,
+    # whereas in-focus 3D ground snow mounds retain measurable shading gradient & edge texture.
+    low_texture = (local_lap_var < 2.8) & (local_grad < 1.15)
     milky_snow = (v_ch >= v_min) & (s_ch <= s_max) & (b_ch >= r_ch - 3)
     cand = (low_texture & milky_snow).astype(np.uint8) * 255
 
@@ -212,6 +213,21 @@ def _make_detection(
     }
 
 
+def _is_thin_floor_line(cnt: np.ndarray, bw: int, bh: int, area: float) -> bool:
+    """Pure geometric filter rejecting painted zone border stripes and thin floor tile seams."""
+    rect = cv2.minAreaRect(cnt)
+    rw, rh = sorted((float(rect[1][0]), float(rect[1][1])))
+    rot_ar = rh / max(1.0, rw)
+    if rw < 13.0 and rot_ar >= 5.5:
+        return True
+    perim = float(cv2.arcLength(cnt, True))
+    stroke_w = (2.0 * float(area)) / max(1.0, perim)
+    extent = float(area) / max(1.0, float(bw * bh))
+    if stroke_w < 20.0 and perim >= 220.0 and extent < 0.25:
+        return True
+    return False
+
+
 def _detect_street_plaza(
     small_rgb: np.ndarray,
     orig_w: int,
@@ -228,8 +244,10 @@ def _detect_street_plaza(
     b_ch = small_rgb[:, :, 2].astype(np.int16)
 
     roi_y0 = int(0.03 * _WORK_HEIGHT) if camera_role == "floor" else int(0.145 * _WORK_HEIGHT)
+    # Exclude fixed bottom self-chassis/scoop lip edge (bottom 11.5% of camera mount FOV)
+    roi_y1 = int(0.885 * _WORK_HEIGHT)
     roi_mask = np.zeros((_WORK_HEIGHT, _WORK_WIDTH), dtype=np.uint8)
-    roi_mask[roi_y0:, :] = 255
+    roi_mask[roi_y0:roi_y1, :] = 255
 
     # Exclude lens-fouling snow blobs and their soft optical blur rim from ground target detection
     if np.any(occlusion_mask):
@@ -245,8 +263,8 @@ def _detect_street_plaza(
     # 1. large_obstacle (high-visibility safety orange traffic cone / barrier)
     v_cone_min = 82 if lighting == "day" else 56 if lighting == "dusk" else 50
     orange_raw = (((h_ch <= 20) | (h_ch >= 166)) & (s_ch >= 105) & (v_ch >= v_cone_min) & (roi_mask > 0)).astype(np.uint8) * 255
-    # Merge cone orange bands across horizontal white reflective collars
-    cone_merged = cv2.morphologyEx(orange_raw, cv2.MORPH_CLOSE, np.ones((27, 7), np.uint8))
+    # Merge cone orange bands across wide horizontal white reflective collars
+    cone_merged = cv2.morphologyEx(orange_raw, cv2.MORPH_CLOSE, np.ones((43, 9), np.uint8))
     cone_merged = cv2.morphologyEx(cone_merged, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
     contours, _ = cv2.findContours(cone_merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -261,7 +279,7 @@ def _detect_street_plaza(
         if orange_px < 95:
             continue
         # Expand slightly downward to cover weighted rubber base and clear small snow apron directly under cone
-        by2 = min(_WORK_HEIGHT, y + bh + max(6, bh // 8))
+        by2 = min(roi_y1, y + bh + max(6, bh // 8))
         bx1 = max(0, x - 4)
         bx2 = min(_WORK_WIDTH, x + bw + 4)
         conf = 0.80 + min(0.18, (orange_px / max(1.0, float(bw * bh))) * 0.35)
@@ -287,12 +305,15 @@ def _detect_street_plaza(
     ice_mask = cv2.morphologyEx(ice_raw, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
     ice_mask = cv2.morphologyEx(ice_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
+    ice_claimed = np.zeros((_WORK_HEIGHT, _WORK_WIDTH), dtype=np.uint8)
     contours, _ = cv2.findContours(ice_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours:
         area = cv2.contourArea(cnt)
         if area < 420.0:
             continue
         x, y, bw, bh = cv2.boundingRect(cnt)
+        if _is_thin_floor_line(cnt, bw, bh, float(area)):
+            continue
         cmask = np.zeros((bh, bw), dtype=np.uint8)
         cv2.drawContours(cmask, [cnt - [x, y]], -1, 255, -1)
         sub_s = s_ch[y : y + bh, x : x + bw][cmask > 0]
@@ -305,7 +326,12 @@ def _detect_street_plaza(
         detections.append(
             _make_detection("ice_patch", conf, (x, y, x + bw, y + bh), float(area), orig_w, orig_h, camera_role)
         )
-        cv2.drawContours(claimed, [cnt], -1, 255, -1)
+        cv2.drawContours(ice_claimed, [cnt], -1, 255, -1)
+
+    if np.any(ice_claimed):
+        # Claim specular highlight halo around glazed ice so sun-glint edges aren't misreported as wet_snow
+        ice_halo = cv2.dilate(ice_claimed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21)))
+        claimed = cv2.bitwise_or(claimed, ice_halo)
 
     # 3. dry_snow vs wet_snow (distinctly brighter than dark wet cobblestone)
     unclaimed_roi = (roi_mask > 0) & (claimed == 0)
@@ -332,7 +358,7 @@ def _detect_street_plaza(
     snow_mask = cv2.morphologyEx(snow_raw, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     snow_mask = cv2.morphologyEx(snow_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
 
-    has_occlusion = bool(np.any(occlusion_mask))
+    has_occlusion = int(np.count_nonzero(occlusion_mask)) >= int(0.05 * _WORK_WIDTH * _WORK_HEIGHT)
     lap_sq = (
         cv2.Laplacian(cv2.cvtColor(small_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32), cv2.CV_32F, ksize=3) ** 2
         if has_occlusion
@@ -345,6 +371,11 @@ def _detect_street_plaza(
         if area < 420.0:
             continue
         x, y, bw, bh = cv2.boundingRect(cnt)
+        if _is_thin_floor_line(cnt, bw, bh, float(area)):
+            continue
+        # Ignore distant off-plaza horizon berms strictly attached to the upper sky/curb border on FrontCamera
+        if camera_role == "front" and y <= (roi_y0 + 3) and (y + bh) <= int(0.46 * _WORK_HEIGHT):
+            continue
         cmask = np.zeros((bh, bw), dtype=np.uint8)
         cv2.drawContours(cmask, [cnt - [x, y]], -1, 255, -1)
         m = cmask > 0
@@ -397,8 +428,10 @@ def _detect_campus_hall(
     b_ch = small_rgb[:, :, 2].astype(np.float32)
 
     roi_y0 = int(0.03 * _WORK_HEIGHT) if camera_role == "floor" else int(0.145 * _WORK_HEIGHT)
+    # Exclude only the narrow bottom vacuum-housing lip on FrontCamera (FloorCamera is unobstructed)
+    roi_y1 = _WORK_HEIGHT if camera_role == "floor" else int(0.955 * _WORK_HEIGHT)
     roi_mask = np.zeros((_WORK_HEIGHT, _WORK_WIDTH), dtype=np.uint8)
-    roi_mask[roi_y0:, :] = 255
+    roi_mask[roi_y0:roi_y1, :] = 255
     if np.any(occlusion_mask):
         occ_dil = cv2.dilate(occlusion_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33)))
         roi_mask[occ_dil > 0] = 0
@@ -445,6 +478,8 @@ def _detect_campus_hall(
         x, y, bw, bh = cv2.boundingRect(cnt)
         if bw < 10 or bh < 10:
             continue
+        if _is_thin_floor_line(cnt, bw, bh, float(area)):
+            continue
 
         cmask = np.zeros((bh, bw), dtype=np.uint8)
         cv2.drawContours(cmask, [cnt - [x, y]], -1, 255, -1)
@@ -460,11 +495,17 @@ def _detect_campus_hall(
             continue
 
         h_over_w = bh / max(1.0, float(bw))
+        # Reject wide horizontal far-wall/window/column backdrop bands touching top of FrontCamera ROI
+        if camera_role == "front" and y <= (roi_y0 + 3):
+            if bw >= int(0.46 * _WORK_WIDTH) or (h_over_w < 0.62 and (y + bh) <= int(0.50 * _WORK_HEIGHT)):
+                continue
+
         v_med = float(np.median(sub_v))
         v_p20 = float(np.percentile(sub_v, 20))
         v_ratio = v_med / v_bg
         v_p20_ratio = v_p20 / v_bg
         b_minus_r = float(np.median(sub_b - sub_r))
+        h_med = float(np.median(sub_h))
         warm_frac = float(np.mean((sub_r - sub_b) > 8.0))
         # Vivid high-visibility safety orange (excludes muted brown coffee grounds / kraft paper)
         orange_frac = float(
@@ -486,23 +527,27 @@ def _detect_campus_hall(
             interior_lap_energy = float(np.mean(lap_sq[y : y + bh, x : x + bw][m]))
             specular_frac = 0.0
 
+        is_cool_puddle = (b_minus_r >= 7.0) or (
+            v_ratio < 0.35 and b_minus_r >= 3.0 and 92.0 <= h_med <= 135.0
+        )
+
         # 1. large_obstacle: high-vis safety cone OR bulky solid dark upright 3D object (backpack)
         if orange_frac >= 0.16 or (
-            v_ratio < 0.58 and v_p20_ratio < 0.44 and h_over_w >= 0.55 and area >= 1100.0
+            v_ratio < 0.58 and v_p20_ratio < 0.44 and h_over_w >= 0.62 and area >= 1100.0
         ):
             kind = "large_obstacle"
             conf = 0.85 + min(0.13, max(0.0, (0.48 - v_p20_ratio) * 0.35) + (0.08 if orange_frac >= 0.16 else 0.0))
         # 2. wet_hazard: dark cool bluish-slate reflective smooth flat meltwater puddle
         elif (
             v_ratio < 0.88
-            and b_minus_r >= 7.0
+            and is_cool_puddle
             and warm_frac < 0.14
-            and h_over_w <= 0.72
+            and h_over_w <= 0.62
             and area >= 600.0
-            and (interior_lap_energy < 160.0 or specular_frac >= 0.03)
+            and (interior_lap_energy < 160.0 or specular_frac >= 0.02)
         ):
             kind = "wet_hazard"
-            conf = 0.82 + min(0.15, min(0.10, b_minus_r / 120.0) + (0.05 if specular_frac >= 0.03 else 0.0))
+            conf = 0.82 + min(0.15, min(0.10, b_minus_r / 80.0) + (0.05 if specular_frac >= 0.02 else 0.0))
         # 3. dry_trash: crumpled paper, coffee grounds/crumbs, cup, bottle, leaflets
         else:
             kind = "dry_trash"
