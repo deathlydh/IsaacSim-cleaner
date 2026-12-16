@@ -53,6 +53,7 @@ class TestSevenDemoScenarios(unittest.TestCase):
         self.assertEqual(DEMO_SCENARIOS[0].scenario_id, "winter_snow_clear")
 
     def test_01_winter_snow_clear(self) -> None:
+        self.assertEqual(DEMO_SCENARIOS[0].recommended_zones, ("E1",))
         res = self.mm.trigger_demo_scenario("winter_snow_clear", wait_for_completion=True)
         self.assertTrue(res["ok"])
         m = res["mission"]
@@ -61,6 +62,8 @@ class TestSevenDemoScenarios(unittest.TestCase):
         self.assertIn(m["status"], ("completed_success", "completed_with_warnings"))
         self.assertGreater(m["snow_cleared_m3"], 0.0)
         self.assertGreater(m["cleaned_cells"], 0)
+        self.assertGreaterEqual(m["coverage_pct"], 95.0)
+        self.assertIn(len(self.mm._active_stripe_plan), (13, 14))
         incidents = self.db.list_incidents(mission_id=m["id"])
         self.assertTrue(any(i["kind"] in ("dry_snow", "wet_snow") for i in incidents))
 

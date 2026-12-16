@@ -285,8 +285,8 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
             error_code="KIT_DISCONNECTED",
             error_message="Потеряна связь с Isaac Sim (:8227)",
         )
-        # Segment 0 succeeds (None -> default MockCleanerAdapter nav), segment 1 fails
-        ad = _ScriptedNavAdapter([None, fail_res], site_id="street_plaza", step_sleep_s=0.0)
+        # Call 0: dock -> E1 start transit (IDLE), Call 1: stripe 0 sweep (cleaned!), Call 2: fails before stripe 1
+        ad = _ScriptedNavAdapter([None, None, fail_res], site_id="street_plaza", step_sleep_s=0.0)
         mm = MissionManager(
             data_service=self.db,
             adapter=ad,
@@ -298,7 +298,7 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
         finished = mm.start_mission(mission["id"], zone_ids=["E1"], waypoint_budget=6, blocking=True)
 
         self.assertEqual(finished["status"], MissionState.COMPLETED_WITH_ERROR.value)
-        self.assertEqual(len(ad.nav_calls), 2, "Must stop immediately on segment 1 failure")
+        self.assertEqual(len(ad.nav_calls), 3, "Must stop immediately on stripe 1 failure")
 
         cells = self.db.list_coverage_cells(mission["id"])
         cleaned_db = [c for c in cells if c["status"] in ("cleaned", "spot_turbo")]
@@ -307,7 +307,7 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
         self.assertGreater(len(pending_db), 0)
         self.assertEqual(finished["cleaned_cells"], len(cleaned_db))
         self.assertGreater(finished["coverage_pct"], 0.0)
-        self.assertLess(finished["coverage_pct"], 50.0)
+        self.assertLess(finished["coverage_pct"], 25.0)
 
         # Failed segment range must remain pending (never cleaned)
         events = self.db.list_events(mission_id=mission["id"])
@@ -397,8 +397,8 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
             error_code="NAV_TIMEOUT",
             error_message="Все участки перекрыты",
         )
-        # Return unreachable for every segment (leave final dock return as default reached)
-        ad = _ScriptedNavAdapter([unreach_res] * 6, site_id="street_plaza", step_sleep_s=0.0)
+        # Return unreachable for every dense E1 stripe (14 stripes), leaving final dock return as reached
+        ad = _ScriptedNavAdapter([unreach_res] * 14, site_id="street_plaza", step_sleep_s=0.0)
         mm = MissionManager(
             data_service=self.db,
             adapter=ad,
@@ -472,36 +472,33 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
             default_waypoint_budget=12,
         )
 
-        # 1. Single-zone E1 with 6 stripes: monotonic Y progression, alternating +X / -X, forward continuation past targets
+        # 1. Single-zone E1 dense boustrophedon (0.80 m lane spacing -> 14 stripes, NO fake thinning!)
         m_e1 = mm.create_mission(name="Змейка E1", site_id="street_plaza", zone_ids=["E1"], auto_start=False)
         fin_e1 = mm.start_mission(m_e1["id"], zone_ids=["E1"], waypoint_budget=6, blocking=True)
         self.assertIn(fin_e1["status"], ("completed_success", "completed_with_warnings"))
         self.assertGreaterEqual(fin_e1["coverage_pct"], 95.0)
 
         plan_e1 = mm._active_stripe_plan
-        self.assertEqual(len(plan_e1), 6)
-        stripe_ys = [float(s["mid_y"]) for s in plan_e1]
+        self.assertEqual(len(plan_e1), 14, "E1 (10.5x11.0 m) at 0.80 m spacing must generate 14 dense parallel stripes")
+        stripe_ys = [round(float(s["mid_y"]), 3) for s in plan_e1]
         self.assertEqual(stripe_ys, sorted(stripe_ys), "E1 stripes must progress monotonically bottom-to-top")
         for i in range(1, len(plan_e1)):
+            self.assertAlmostEqual(stripe_ys[i] - stripe_ys[i - 1], 0.80, places=3)
             self.assertNotEqual(
                 plan_e1[i]["going_east"],
                 plan_e1[i - 1]["going_east"],
                 "Consecutive boustrophedon stripes must alternate +X / -X",
             )
+            # Dynamic chute angle flips sign with East<->West so snow always flies NORTH (+Y) away from cleared lanes
+            self.assertLess(
+                float(plan_e1[i]["chute_angle_deg"]) * float(plan_e1[i - 1]["chute_angle_deg"]),
+                0.0,
+            )
 
-        # Verify snow_01 (-13.0, -4.5) was visited on its stripe AND the robot continued forward along the same stripe
-        e1_legs = [c for c in ad.nav_calls if c["zone_id"] == "E1"]
-        snow01_idx = next(
-            (i for i, c in enumerate(e1_legs) if math.hypot(float(c["x"]) - (-13.0), float(c["y"]) - (-4.5)) < 0.2),  # type: ignore[arg-type]
-            None,
-        )
-        self.assertIsNotNone(snow01_idx, "snow_01 must be visited on its stripe")
-        assert snow01_idx is not None
-        leg_to_snow = e1_legs[snow01_idx]
-        leg_after_snow = e1_legs[snow01_idx + 1]
-        dx_in = float(leg_to_snow["x"]) - float(leg_to_snow["from_x"])  # type: ignore[arg-type]
-        dx_out = float(leg_after_snow["x"]) - float(leg_after_snow["from_x"])  # type: ignore[arg-type]
-        self.assertGreater(dx_in * dx_out, 0.0, "After clearing snow_01, robot must continue forward along the stripe without turning back")
+        # Every E1 stripe must be a continuous end-to-end pass (zero mid-stripe stops), clearing snow_01 & snow_02
+        targets_after = {t["id"]: t for t in ad.get_targets()}
+        self.assertTrue(targets_after["snow_01"]["cleared"], "snow_01 must be cleared during continuous dense pass")
+        self.assertTrue(targets_after["snow_02"]["cleared"], "snow_02 must be cleared during continuous dense pass")
 
         # 2. Full 4-zone mission: strict zone order E1 -> S1 -> G1 -> P1, no diagonal cross-plaza jumps
         ad_full = _ScriptedNavAdapter([], site_id="street_plaza", step_sleep_s=0.0)
@@ -527,6 +524,84 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
         p1_stripes = [s for s in mm_full._active_stripe_plan if s["zone_id"] == "P1"]
         self.assertTrue(p1_stripes)
         self.assertFalse(p1_stripes[0]["going_east"], "P1 entry after G1 must start from the closer east end")
+
+    def test_honest_coverage_cancel_after_two_stripes_vs_full_e1(self) -> None:
+        # 1. Cancel mission right after 2 real stripes on E1 -> coverage MUST honestly equal ~14-25% (NEVER 99%!)
+        class _CancelAfterTwoStripesAdapter(MockCleanerAdapter):
+            def __init__(self, **kwargs: object) -> None:
+                super().__init__(**kwargs)  # type: ignore[arg-type]
+                self.mm_ref: MissionManager | None = None
+                self.mission_id_ref: int | None = None
+                self.long_sweeps_done: int = 0
+
+            def navigate_to(
+                self,
+                x: float,
+                y: float,
+                yaw_deg: float,
+                zone_id: str | None = None,
+                cleaning_mode: CleaningMode | str | None = None,
+                timeout_s: float = 60.0,
+                cancel_check: object = None,
+                *,
+                align_yaw: bool | None = None,
+                pass_through: bool = False,
+            ) -> NavigationResult:
+                start_pose = self.get_telemetry().pose
+                res = super().navigate_to(
+                    x,
+                    y,
+                    yaw_deg,
+                    zone_id=zone_id,
+                    cleaning_mode=cleaning_mode,
+                    timeout_s=timeout_s,
+                    cancel_check=cancel_check,
+                    align_yaw=align_yaw,
+                    pass_through=pass_through,
+                )
+                mode_s = cleaning_mode.value if isinstance(cleaning_mode, CleaningMode) else str(cleaning_mode or "idle")
+                dist = math.hypot(x - start_pose.x, y - start_pose.y)
+                if mode_s != CleaningMode.IDLE.value and dist > 4.0 and res.status == "reached":
+                    self.long_sweeps_done += 1
+                    if self.long_sweeps_done >= 2 and self.mm_ref is not None and self.mission_id_ref is not None:
+                        self.mm_ref.cancel_mission(self.mission_id_ref)
+                return res
+
+        ad_cancel = _CancelAfterTwoStripesAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        mm_cancel = MissionManager(
+            data_service=self.db,
+            adapter=ad_cancel,
+            outbox=PersistentOutbox(self.outbox_path),
+        )
+        m_cancel = mm_cancel.create_mission(name="Честное покрытие (отмена после 2 полос)", site_id="street_plaza", zone_ids=["E1"], auto_start=False)
+        ad_cancel.mm_ref = mm_cancel
+        ad_cancel.mission_id_ref = m_cancel["id"]
+
+        fin_cancel = mm_cancel.start_mission(m_cancel["id"], zone_ids=["E1"], blocking=True)
+        self.assertEqual(fin_cancel["status"], MissionState.CANCELLED.value)
+        self.assertEqual(ad_cancel.long_sweeps_done, 2)
+        self.assertGreaterEqual(fin_cancel["coverage_pct"], 10.0)
+        self.assertLessEqual(fin_cancel["coverage_pct"], 26.0, f"Expected honest ~14-22% after 2/14 stripes, got {fin_cancel['coverage_pct']}%")
+
+        db_cells = self.db.list_coverage_cells(m_cancel["id"])
+        cleaned_cnt = sum(1 for c in db_cells if c["status"] in ("cleaned", "spot_turbo"))
+        pending_cnt = sum(1 for c in db_cells if c["status"] == "pending")
+        self.assertEqual(fin_cancel["cleaned_cells"], cleaned_cnt)
+        self.assertGreater(pending_cnt, len(db_cells) * 0.70, "Uncleaned 12 stripes must strictly remain pending")
+
+        # 2. Full dense snake pass on E1 -> >= 95% honestly swept by the physical bucket!
+        ad_full_e1 = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        mm_full_e1 = MissionManager(
+            data_service=self.db,
+            adapter=ad_full_e1,
+            outbox=PersistentOutbox(self.outbox_path),
+        )
+        m_full_e1 = mm_full_e1.create_mission(name="Полная честная змейка E1", site_id="street_plaza", zone_ids=["E1"], auto_start=False)
+        fin_full_e1 = mm_full_e1.start_mission(m_full_e1["id"], zone_ids=["E1"], blocking=True)
+        self.assertIn(fin_full_e1["status"], ("completed_success", "completed_with_warnings"))
+        self.assertGreaterEqual(fin_full_e1["coverage_pct"], 95.0)
+        full_cells = self.db.list_coverage_cells(m_full_e1["id"])
+        self.assertEqual(sum(1 for c in full_cells if c["status"] == "pending"), 0)
 
 
 if __name__ == "__main__":

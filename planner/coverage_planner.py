@@ -1,9 +1,10 @@
 """Coverage Path Planner (CPP) for CleanBot S1.
 
-Generates boustrophedon (snake) + perimeter edge coverage grids across enabled
-zones ordered by priority, excluding static obstacles with robot clearance,
-computing optimal winter snow discharge chute angles toward snow dump zones /
-curb edges, and preserving exact resume indices across dock service cycles.
+Generates dense boustrophedon (snake) coverage grids and continuous obstacle-split
+stripes across enabled zones ordered by priority, excluding static obstacles with
+robot clearance, computing optimal winter snow discharge chute angles strictly away
+from already-cleaned lanes (toward uncleaned shoulders / snow dump zones), and
+preserving exact resume indices across dock service cycles.
 """
 from __future__ import annotations
 
@@ -22,10 +23,22 @@ DEFAULT_CELL_SIZES_M: dict[str, float] = {
     "indoor_vacuum": 0.60,
 }
 
+DEFAULT_LANE_SPACING_M: dict[str, float] = {
+    "snow_plow_auger": 0.80,  # 0.92 m clearing width -> ~13% overlap (zero uncleaned strips)
+    "indoor_vacuum": 0.65,    # 0.76 m clearing width -> ~14.5% overlap
+}
+
+DEFAULT_CLEARING_WIDTH_M: dict[str, float] = {
+    "snow_plow_auger": 0.92,
+    "indoor_vacuum": 0.76,
+}
+
 DEFAULT_CLEARANCE_M: dict[str, float] = {
     "snow_plow_auger": 0.48,
     "indoor_vacuum": 0.42,
 }
+
+HONEST_SWEEP_RADIUS_FACTOR: float = 0.58
 
 
 def load_site_config(site_id: str) -> dict[str, Any]:
@@ -86,7 +99,7 @@ class CoverageCell:
 
 
 class CoveragePlanner:
-    """Boustrophedon + perimeter coverage planner with winter chute targeting."""
+    """Dense boustrophedon coverage planner with obstacle splitting and smart winter chute targeting."""
 
     def __init__(
         self,
@@ -107,11 +120,15 @@ class CoveragePlanner:
                 self.robot_config.get("default_attachment_type", "snow_plow_auger"),
             )
         )
+        self.clearing_width_m: float = self._resolve_clearing_width_m()
         self.cell_size_m: float = self._resolve_cell_size_m()
+        self.lane_spacing_m: float = self._resolve_lane_spacing_m()
+        self.honest_sweep_radius_m: float = round(self.clearing_width_m * HONEST_SWEEP_RADIUS_FACTOR, 4)
         self.obstacle_clearance_m: float = self._resolve_clearance_m()
         self.chute_range_deg: tuple[float, float] = self._resolve_chute_range_deg()
         self.avg_snow_depth_m: float = self._estimate_avg_snow_depth_m()
         self.cells: list[CoverageCell] = []
+        self.stripes: list[dict[str, Any]] = []
         self._cell_by_index: dict[int, CoverageCell] = {}
 
     @staticmethod
@@ -120,25 +137,39 @@ class CoveragePlanner:
             return json.loads(ROBOT_CONFIG_PATH.read_text(encoding="utf-8"))
         return {}
 
-    def _resolve_cell_size_m(self) -> float:
+    def _attachment_cfg(self) -> dict[str, Any]:
         attachments = (
             self.robot_config.get("modules", {}).get("attachments", {})
             if isinstance(self.robot_config, dict)
             else {}
         )
         att_cfg = attachments.get(self.attachment_type, {})
-        if isinstance(att_cfg, dict) and "coverage_cell_m" in att_cfg:
+        return att_cfg if isinstance(att_cfg, dict) else {}
+
+    def _resolve_clearing_width_m(self) -> float:
+        att_cfg = self._attachment_cfg()
+        if "clearing_width_m" in att_cfg:
+            return float(att_cfg["clearing_width_m"])
+        return float(DEFAULT_CLEARING_WIDTH_M.get(self.attachment_type, 0.92))
+
+    def _resolve_cell_size_m(self) -> float:
+        att_cfg = self._attachment_cfg()
+        if "coverage_cell_m" in att_cfg:
             return float(att_cfg["coverage_cell_m"])
         return float(DEFAULT_CELL_SIZES_M.get(self.attachment_type, 0.75))
 
+    def _resolve_lane_spacing_m(self) -> float:
+        att_cfg = self._attachment_cfg()
+        if "lane_spacing_m" in att_cfg:
+            return float(att_cfg["lane_spacing_m"])
+        if self.attachment_type in DEFAULT_LANE_SPACING_M:
+            return float(DEFAULT_LANE_SPACING_M[self.attachment_type])
+        overlap = float(att_cfg.get("overlap_ratio", 0.14))
+        return round(self.clearing_width_m * (1.0 - overlap), 2)
+
     def _resolve_clearance_m(self) -> float:
-        attachments = (
-            self.robot_config.get("modules", {}).get("attachments", {})
-            if isinstance(self.robot_config, dict)
-            else {}
-        )
-        att_cfg = attachments.get(self.attachment_type, {})
-        if isinstance(att_cfg, dict) and "clearing_width_m" in att_cfg:
+        att_cfg = self._attachment_cfg()
+        if "clearing_width_m" in att_cfg:
             # Half attachment width plus a small safety buffer
             return round(float(att_cfg["clearing_width_m"]) * 0.5 + 0.04, 3)
         return float(DEFAULT_CLEARANCE_M.get(self.attachment_type, 0.48))
@@ -196,66 +227,124 @@ class CoveragePlanner:
         )
         return zones
 
+    def _zone_rect_map(self) -> dict[str, tuple[float, float, float, float]]:
+        out: dict[str, tuple[float, float, float, float]] = {}
+        for z in self.site_config.get("zones", []):
+            rect = z.get("rect_m")
+            if rect and len(rect) == 4:
+                out[str(z["id"])] = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+        return out
+
+    def _split_sorted_row_runs(self, sorted_items: list[Any]) -> list[list[Any]]:
+        """Split a single-gy row (sorted by gx asc) into contiguous obstacle-free runs."""
+        if not sorted_items:
+            return []
+        runs: list[list[Any]] = [[sorted_items[0]]]
+        for item in sorted_items[1:]:
+            prev = runs[-1][-1]
+            if isinstance(item, CoverageCell):
+                gx_prev, gx_cur = prev.gx, item.gx
+                mx, my = 0.5 * (prev.x + item.x), 0.5 * (prev.y + item.y)
+            else:
+                gx_prev, gx_cur = int(prev[0]), int(item[0])
+                mx, my = 0.5 * (float(prev[2]) + float(item[2])), 0.5 * (float(prev[3]) + float(item[3]))
+            if (gx_cur - gx_prev) > 1 or self._collides_static_obstacle(mx, my):
+                runs.append([item])
+            else:
+                runs[-1].append(item)
+        return runs
+
     def _order_zone_cells(
         self,
         grid_coords: list[tuple[int, int, float, float]],
     ) -> list[tuple[int, int, float, float]]:
-        """Order zone cells as a continuous perimeter edge pass followed by boustrophedon snake."""
+        """Order zone cells strictly row-by-row as a dense boustrophedon snake (alternating +X / -X)."""
         if not grid_coords:
             return []
 
-        gx_vals = sorted({c[0] for c in grid_coords})
-        gy_vals = sorted({c[1] for c in grid_coords})
-        min_gx, max_gx = gx_vals[0], gx_vals[-1]
-        min_gy, max_gy = gy_vals[0], gy_vals[-1]
-
-        coord_map: dict[tuple[int, int], tuple[int, int, float, float]] = {
-            (c[0], c[1]): c for c in grid_coords
-        }
+        rows_by_gy: dict[int, list[tuple[int, int, float, float]]] = {}
+        for item in grid_coords:
+            rows_by_gy.setdefault(item[1], []).append(item)
 
         ordered: list[tuple[int, int, float, float]] = []
-        visited: set[tuple[int, int]] = set()
-
-        def _visit(key: tuple[int, int]) -> None:
-            if key in coord_map and key not in visited:
-                visited.add(key)
-                ordered.append(coord_map[key])
-
-        # 1. Perimeter edge pass (counter-clockwise loop around zone boundary)
-        # Bottom edge: left -> right
-        for gx in gx_vals:
-            _visit((gx, min_gy))
-        # Right edge: bottom -> top
-        for gy in gy_vals:
-            _visit((max_gx, gy))
-        # Top edge: right -> left
-        for gx in reversed(gx_vals):
-            _visit((gx, max_gy))
-        # Left edge: top -> bottom
-        for gy in reversed(gy_vals):
-            _visit((min_gx, gy))
-
-        # 2. Interior boustrophedon (snake) rows alternating +X and -X
-        interior_gys = [gy for gy in gy_vals if min_gy < gy < max_gy]
-        for row_idx, gy in enumerate(interior_gys):
-            row_gxs = [gx for gx in gx_vals if (gx, gy) in coord_map and (gx, gy) not in visited]
+        for row_idx, gy in enumerate(sorted(rows_by_gy.keys())):
+            row_sorted = sorted(rows_by_gy[gy], key=lambda c: c[0])
+            runs = self._split_sorted_row_runs(row_sorted)
             if row_idx % 2 == 1:
-                row_gxs.reverse()
-            for gx in row_gxs:
-                _visit((gx, gy))
-
-        # Fallback: any remaining cells (e.g., if zone had irregular cutouts)
-        if len(visited) < len(coord_map):
-            for gy in gy_vals:
-                for gx in gx_vals:
-                    _visit((gx, gy))
-
+                for run in reversed(runs):
+                    ordered.extend(reversed(run))
+            else:
+                for run in runs:
+                    ordered.extend(run)
         return ordered
 
-    def compute_chute_angle_deg(self, x: float, y: float, yaw_deg: float) -> float:
-        """Compute snow discharge chute angle in [-75, 75] aimed toward nearest dump zone or curb."""
+    def compute_chute_angle_deg(
+        self,
+        x: float,
+        y: float,
+        yaw_deg: float,
+        *,
+        y_progress_dir: int | None = None,
+        is_final_row: bool = False,
+        zone_rect: tuple[float, float, float, float] | None = None,
+    ) -> float:
+        """Compute snow discharge chute angle in [-75, 75].
+
+        When ``y_progress_dir`` (+1 south->north or -1 north->south) is provided, the
+        chute is guaranteed to throw strictly toward the uncleaned side / progress
+        direction (or an outer snow dump zone on that allowed side), NEVER back onto
+        already-cleared previous boustrophedon lanes.
+        """
         lo, hi = self.chute_range_deg
+        max_mag = min(abs(lo), abs(hi))
         dump_zones = self.site_config.get("snow_dump_zones", [])
+
+        if y_progress_dir in (-1, 1):
+            prog = 1 if y_progress_dir > 0 else -1
+            # Target world side perpendicular to horizontal snake lane: +90 deg (+Y) or -90 deg (-Y)
+            target_side_world_deg = 90.0 if prog > 0 else -90.0
+            side_rel = _wrap_angle_deg(target_side_world_deg - yaw_deg)
+            side_sign = 1.0 if side_rel >= 0.0 else -1.0
+
+            # Default safe forward-sideways throw angle away from cleared lanes
+            base_mag = min(max_mag, 68.0 if is_final_row else 62.0)
+
+            # Check if there is a snow dump zone strictly on the ALLOWED (uncleaned/outward) side
+            best_dump: tuple[float, float] | None = None
+            best_dump_dist = float("inf")
+            for dz in dump_zones:
+                rect = dz.get("rect_m")
+                if not rect or len(rect) != 4:
+                    continue
+                dx0, dy0, dx1, dy1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+                cx = _clamp(x, dx0, dx1)
+                cy = _clamp(y, dy0, dy1)
+                if (cy - y) * prog <= 0.25:
+                    continue
+                dist = math.hypot(cx - x, cy - y)
+                if dist < best_dump_dist:
+                    best_dump_dist = dist
+                    best_dump = (cx, cy)
+
+            if best_dump is not None and (is_final_row or best_dump_dist <= 5.5):
+                world_bearing = math.degrees(math.atan2(best_dump[1] - y, best_dump[0] - x))
+                rel_deg = _wrap_angle_deg(world_bearing - yaw_deg)
+                # Keep angle strictly on the allowed side with healthy lateral throw (>= 55 deg)
+                if rel_deg * side_sign > 0.0:
+                    mag = _clamp(abs(rel_deg), 55.0, max_mag)
+                    candidate = side_sign * mag
+                else:
+                    candidate = side_sign * base_mag
+            else:
+                candidate = side_sign * base_mag
+
+            # Final invariant guard: world throw Y-component must strictly match y_progress_dir
+            world_throw_y = math.sin(math.radians(yaw_deg + candidate))
+            if world_throw_y * prog <= 0.15:
+                candidate = side_sign * min(max_mag, 65.0)
+            return round(_clamp(candidate, lo, hi), 2)
+
+        # Legacy / standalone 3-arg call: aim toward nearest snow dump zone or outer curb edge
         best_target: tuple[float, float] | None = None
         best_dist = float("inf")
 
@@ -306,12 +395,33 @@ class CoveragePlanner:
 
         return round(_clamp(rel_deg, lo, hi), 2)
 
+    def recommend_chute_angle(
+        self,
+        x: float,
+        y: float,
+        yaw_deg: float,
+        *,
+        y_progress_dir: int | None = None,
+        is_final_row: bool = False,
+        zone_rect: tuple[float, float, float, float] | None = None,
+    ) -> float:
+        """Recommended discharge chute angle for a boustrophedon stripe (alias of compute_chute_angle_deg)."""
+        return self.compute_chute_angle_deg(
+            x,
+            y,
+            yaw_deg,
+            y_progress_dir=y_progress_dir,
+            is_final_row=is_final_row,
+            zone_rect=zone_rect,
+        )
+
     def plan(self) -> list[CoverageCell]:
-        """Build ordered CoverageCell list for all enabled zones."""
+        """Build ordered CoverageCell list across all enabled zones with exact lane_spacing_m rows."""
         bounds = self.site_config.get("bounds_m", {})
         origin_x = float(bounds.get("x_min", -20.0))
         origin_y = float(bounds.get("y_min", -14.0))
-        cs = self.cell_size_m
+        dx = self.cell_size_m
+        dy = self.lane_spacing_m
 
         planned: list[CoverageCell] = []
         used_grid: set[tuple[int, int]] = set()
@@ -323,20 +433,21 @@ class CoveragePlanner:
                 continue
             x0, y0, x1, y1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
             zone_id = str(zone["id"])
+            zone_rect = (x0, y0, x1, y1)
 
-            gx_start = math.floor((x0 - origin_x) / cs)
-            gx_end = math.ceil((x1 - origin_x) / cs)
-            gy_start = math.floor((y0 - origin_y) / cs)
-            gy_end = math.ceil((y1 - origin_y) / cs)
+            gx_start = math.floor((x0 - origin_x) / dx)
+            gx_end = math.ceil((x1 - origin_x) / dx)
+            gy_start = math.floor((y0 - origin_y) / dy)
+            gy_end = math.ceil((y1 - origin_y) / dy)
 
             valid_coords: list[tuple[int, int, float, float]] = []
             for gy in range(gy_start, gy_end + 1):
-                cy = origin_y + (gy + 0.5) * cs
-                if cy < y0 or cy > y1:
+                cy = origin_y + (gy + 0.5) * dy
+                if cy < y0 - 1e-6 or cy > y1 + 1e-6:
                     continue
                 for gx in range(gx_start, gx_end + 1):
-                    cx = origin_x + (gx + 0.5) * cs
-                    if cx < x0 or cx > x1:
+                    cx = origin_x + (gx + 0.5) * dx
+                    if cx < x0 - 1e-6 or cx > x1 + 1e-6:
                         continue
                     if (gx, gy) in used_grid:
                         continue
@@ -345,19 +456,27 @@ class CoveragePlanner:
                     valid_coords.append((gx, gy, round(cx, 3), round(cy, 3)))
 
             ordered = self._order_zone_cells(valid_coords)
-            for idx_in_zone, (gx, gy, cx, cy) in enumerate(ordered):
-                used_grid.add((gx, gy))
-                if idx_in_zone + 1 < len(ordered):
-                    nx, ny = ordered[idx_in_zone + 1][2], ordered[idx_in_zone + 1][3]
-                    yaw_deg = math.degrees(math.atan2(ny - cy, nx - cx))
-                elif idx_in_zone > 0:
-                    px, py = ordered[idx_in_zone - 1][2], ordered[idx_in_zone - 1][3]
-                    yaw_deg = math.degrees(math.atan2(cy - py, cx - px))
-                else:
-                    yaw_deg = 0.0
+            if not ordered:
+                continue
 
+            unique_gys = sorted({c[1] for c in ordered})
+            gy_to_rank = {gy_val: rank for rank, gy_val in enumerate(unique_gys)}
+            max_rank = len(unique_gys) - 1
+
+            for gx, gy, cx, cy in ordered:
+                used_grid.add((gx, gy))
+                row_rank = gy_to_rank[gy]
+                going_east = (row_rank % 2) == 0
+                yaw_deg = 0.0 if going_east else 180.0
                 chute_angle = (
-                    self.compute_chute_angle_deg(cx, cy, yaw_deg)
+                    self.compute_chute_angle_deg(
+                        cx,
+                        cy,
+                        yaw_deg,
+                        y_progress_dir=1,
+                        is_final_row=(row_rank == max_rank),
+                        zone_rect=zone_rect,
+                    )
                     if self.attachment_type == "snow_plow_auger"
                     else 0.0
                 )
@@ -378,7 +497,179 @@ class CoveragePlanner:
 
         self.cells = planned
         self._cell_by_index = {c.cell_index: c for c in planned}
+        self.stripes = self.build_stripe_plan(start_xy=None, reorder_cells=False)
         return self.cells
+
+    def build_stripe_plan(
+        self,
+        start_xy: tuple[float, float] | None = None,
+        *,
+        reorder_cells: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Build full dense boustrophedon stripes (0.80 m snow / 0.65 m vacuum) with obstacle splitting.
+
+        Every free contiguous run of each lane row becomes one continuous straight stripe from
+        zone edge to zone edge (automatically split wherever a static obstacle intersects a row).
+        When ``reorder_cells=True``, ``self.cells`` is re-indexed to match exact stripe traversal order.
+        """
+        if not self.cells:
+            return []
+
+        zone_rects = self._zone_rect_map()
+
+        # Preserve exact priority zone order from self.cells
+        zone_order: list[str] = []
+        cells_by_zone: dict[str, list[CoverageCell]] = {}
+        for cell in self.cells:
+            if cell.zone_id not in cells_by_zone:
+                zone_order.append(cell.zone_id)
+                cells_by_zone[cell.zone_id] = []
+            cells_by_zone[cell.zone_id].append(cell)
+
+        plan: list[dict[str, Any]] = []
+        reordered_cells: list[CoverageCell] = []
+        cur_x = float(start_xy[0]) if start_xy is not None else None
+        cur_y = float(start_xy[1]) if start_xy is not None else None
+
+        for zid in zone_order:
+            z_cells = cells_by_zone[zid]
+            rows_by_gy: dict[int, list[CoverageCell]] = {}
+            for c in z_cells:
+                rows_by_gy.setdefault(c.gy, []).append(c)
+            for gy_k in rows_by_gy:
+                rows_by_gy[gy_k].sort(key=lambda c: c.gx)
+
+            gys = sorted(rows_by_gy.keys())
+            if not gys:
+                continue
+
+            y_bot = float(rows_by_gy[gys[0]][0].y)
+            y_top = float(rows_by_gy[gys[-1]][0].y)
+            if cur_y is not None and abs(cur_y - y_top) + 0.5 < abs(cur_y - y_bot):
+                ordered_gys = list(reversed(gys))
+                y_progress_dir = -1
+            else:
+                ordered_gys = list(gys)
+                y_progress_dir = 1
+
+            # Voronoi Y-band intervals per row so every zone target belongs to its nearest stripe
+            row_ys = [float(rows_by_gy[gy_k][0].y) for gy_k in ordered_gys]
+            sorted_idx_by_y = sorted(range(len(ordered_gys)), key=lambda idx_r: row_ys[idx_r])
+            y_bounds_by_row: dict[int, tuple[float, float]] = {}
+            for rank, idx_r in enumerate(sorted_idx_by_y):
+                y_lo = -1e9 if rank == 0 else 0.5 * (row_ys[sorted_idx_by_y[rank - 1]] + row_ys[idx_r])
+                y_hi = 1e9 if rank == len(ordered_gys) - 1 else 0.5 * (row_ys[idx_r] + row_ys[sorted_idx_by_y[rank + 1]])
+                y_bounds_by_row[idx_r] = (y_lo, y_hi)
+
+            zone_rect = zone_rects.get(zid)
+            total_rows = len(ordered_gys)
+            stripe_in_zone = 0
+            going_east = True
+
+            for row_idx, gy in enumerate(ordered_gys):
+                runs = self._split_sorted_row_runs(rows_by_gy[gy])
+                if not runs:
+                    continue
+
+                if row_idx == 0:
+                    if cur_x is not None:
+                        going_east = abs(cur_x - float(runs[0][0].x)) <= abs(cur_x - float(runs[-1][-1].x))
+                    else:
+                        going_east = True
+                else:
+                    going_east = not going_east
+
+                ordered_runs: list[list[CoverageCell]] = (
+                    [list(r) for r in runs]
+                    if going_east
+                    else [list(reversed(r)) for r in reversed(runs)]
+                )
+                heading_deg = 0.0 if going_east else 180.0
+                is_final_row = row_idx == (total_rows - 1)
+                y_lo, y_hi = y_bounds_by_row[row_idx]
+
+                for run_idx, run in enumerate(ordered_runs):
+                    start_cell = run[0]
+                    end_cell = run[-1]
+                    mid_cell = run[len(run) // 2]
+                    chute_deg = (
+                        self.compute_chute_angle_deg(
+                            float(mid_cell.x),
+                            float(mid_cell.y),
+                            heading_deg,
+                            y_progress_dir=y_progress_dir,
+                            is_final_row=is_final_row,
+                            zone_rect=zone_rect,
+                        )
+                        if self.attachment_type == "snow_plow_auger"
+                        else 0.0
+                    )
+                    for c in run:
+                        c.chute_angle_deg = chute_deg
+
+                    stripe_dict: dict[str, Any] = {
+                        "zone_id": zid,
+                        "stripe_index": stripe_in_zone,
+                        "row_index": row_idx,
+                        "total_rows": total_rows,
+                        "run_index": run_idx,
+                        "gy": gy,
+                        "y": float(mid_cell.y),
+                        "start_x": float(start_cell.x),
+                        "start_y": float(start_cell.y),
+                        "end_x": float(end_cell.x),
+                        "end_y": float(end_cell.y),
+                        "mid_x": float(mid_cell.x),
+                        "mid_y": float(mid_cell.y),
+                        "start_cell": start_cell,
+                        "mid_cell": mid_cell,
+                        "end_cell": end_cell,
+                        "y_band_lo": y_lo,
+                        "y_band_hi": y_hi,
+                        "going_east": going_east,
+                        "y_progress_dir": y_progress_dir,
+                        "is_final_row": is_final_row,
+                        "heading_deg": heading_deg,
+                        "chute_angle_deg": chute_deg,
+                        "cells": run,
+                    }
+                    if reorder_cells:
+                        c0 = len(reordered_cells)
+                        for c in run:
+                            c.cell_index = len(reordered_cells)
+                            reordered_cells.append(c)
+                        c1 = len(reordered_cells) - 1
+                        stripe_dict["start_idx"] = c0
+                        stripe_dict["end_idx"] = c1
+                        stripe_dict["cell_indices"] = list(range(c0, c1 + 1))
+                    else:
+                        idxs = [c.cell_index for c in run]
+                        stripe_dict["start_idx"] = min(idxs)
+                        stripe_dict["end_idx"] = max(idxs)
+                        stripe_dict["cell_indices"] = idxs
+
+                    plan.append(stripe_dict)
+                    stripe_in_zone += 1
+                    cur_x = float(end_cell.x)
+                    cur_y = float(end_cell.y)
+
+        if reorder_cells and len(reordered_cells) == len(self.cells):
+            self.cells = reordered_cells
+            self._cell_by_index = {c.cell_index: c for c in self.cells}
+
+        self.stripes = plan
+        return plan
+
+    def plan_stripes(
+        self,
+        start_xy: tuple[float, float] | None = None,
+        *,
+        reorder_cells: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Ensure cells are planned and return dense boustrophedon stripes."""
+        if not self.cells:
+            self.plan()
+        return self.build_stripe_plan(start_xy=start_xy, reorder_cells=reorder_cells)
 
     def get_next_pending_index(self) -> int | None:
         """Return the exact index of the first still-pending cell, or None if finished."""
@@ -405,7 +696,7 @@ class CoveragePlanner:
             for c in self.cells
             if c.status in ("skipped_obstacle", "ice_flagged") or c.status.startswith("skipped")
         )
-        cell_area = self.cell_size_m * self.cell_size_m
+        cell_area = self.cell_size_m * self.lane_spacing_m
         total_area_m2 = total_cells * cell_area
         cleaned_area_m2 = cleaned_cells * cell_area
         coverage_pct = (100.0 * cleaned_cells / total_cells) if total_cells > 0 else 0.0

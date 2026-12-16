@@ -27,6 +27,7 @@ export const OverviewView: React.FC = () => {
     activeAttachment,
     activeLighting,
     mapData,
+    zones,
     incidents,
     events,
     setActiveView,
@@ -39,8 +40,17 @@ export const OverviewView: React.FC = () => {
   } = useApp();
 
   const [busyCmd, setBusyCmd] = useState<string | null>(null);
+  const [missionScope, setMissionScope] = useState<'single' | 'all'>('single');
 
   const isWinter = activeAttachment === 'snow_plow_auger';
+  const isStreetPlaza = activeSiteId === 'street_plaza';
+  const primaryZoneId = isStreetPlaza ? 'E1' : 'V1';
+  const allSiteZoneIds =
+    zones.length > 0
+      ? zones.map((z) => z.id)
+      : isStreetPlaza
+        ? ['E1', 'S1', 'G1', 'P1']
+        : ['V1', 'A1', 'K1', 'C1'];
   const missionId = telemetry.mission_id;
   const state = telemetry.mission_state;
   const isIdle = ['idle', 'created', 'awaiting_manual_start', 'cancelled', 'completed_success', 'completed_with_warnings', 'completed_with_error'].includes(state);
@@ -88,26 +98,61 @@ export const OverviewView: React.FC = () => {
 
         <div className="flex items-center gap-2 flex-wrap">
           {isIdle ? (
-            <button
-              type="button"
-              disabled={busyCmd !== null}
-              onClick={() => {
-                if (missionId && (state === 'created' || state === 'awaiting_manual_start')) {
-                  void runCmd('start', () => api.startMission(missionId), 'Миссия запущена');
-                } else {
-                  setBusyCmd('start');
-                  void startQuickMission().finally(() => setBusyCmd(null));
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow-glowEmerald transition-all"
-            >
-              {busyCmd === 'start' ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Play className="w-3.5 h-3.5 fill-current" />
-              )}
-              <span>Запустить уборку</span>
-            </button>
+            <>
+              <div
+                className="inline-flex items-center rounded-xl bg-[#0A1120] border border-slate-700/90 p-0.5"
+                role="group"
+                aria-label="Выбор объёма уборки"
+              >
+                <button
+                  type="button"
+                  onClick={() => setMissionScope('single')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all whitespace-nowrap ${
+                    missionScope === 'single'
+                      ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/50 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  {isStreetPlaza ? 'Зона E1 (быстрая 100% змейка)' : 'Зона V1 (быстро)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMissionScope('all')}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition-all whitespace-nowrap ${
+                    missionScope === 'all'
+                      ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/50 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                  }`}
+                >
+                  {isStreetPlaza ? 'Вся площадь (4 зоны)' : 'Весь холл'}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                disabled={busyCmd !== null}
+                onClick={() => {
+                  if (missionId && (state === 'created' || state === 'awaiting_manual_start')) {
+                    void runCmd('start', () => api.startMission(missionId), 'Миссия запущена');
+                  } else {
+                    setBusyCmd('start');
+                    const selectedZoneIds =
+                      missionScope === 'single' ? [primaryZoneId] : allSiteZoneIds;
+                    void startQuickMission({ zoneIds: selectedZoneIds }).finally(() =>
+                      setBusyCmd(null)
+                    );
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold shadow-glowEmerald transition-all"
+              >
+                {busyCmd === 'start' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                )}
+                <span>Запустить уборку</span>
+              </button>
+            </>
           ) : isPaused ? (
             <button
               type="button"

@@ -13,7 +13,7 @@ import math
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +44,47 @@ from mission._fallbacks import (
 
 def _wrap_angle_deg(angle: float) -> float:
     return (float(angle) + 180.0) % 360.0 - 180.0
+
+
+def _point_to_segment_distance(
+    px: float,
+    py: float,
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+) -> float:
+    dx = bx - ax
+    dy = by - ay
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 <= 1e-9:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len2))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _simplify_waypoints(
+    waypoints: list[tuple[float, float]],
+    *,
+    collinear_tol_m: float = 0.08,
+    min_spacing_m: float = 0.25,
+) -> list[tuple[float, float]]:
+    """Remove redundant collinear or micro-spaced intermediate A* waypoints."""
+    if len(waypoints) <= 2:
+        return list(waypoints)
+    out: list[tuple[float, float]] = [waypoints[0]]
+    for i in range(1, len(waypoints) - 1):
+        prev = out[-1]
+        cur = waypoints[i]
+        nxt = waypoints[i + 1]
+        if math.hypot(cur[0] - prev[0], cur[1] - prev[1]) < min_spacing_m:
+            continue
+        if _point_to_segment_distance(cur[0], cur[1], prev[0], prev[1], nxt[0], nxt[1]) < collinear_tol_m:
+            continue
+        out.append(cur)
+    if math.hypot(waypoints[-1][0] - out[-1][0], waypoints[-1][1] - out[-1][1]) >= 1e-3 or len(out) == 1:
+        out.append(waypoints[-1])
+    return out
 
 
 LOCKED_KIT_COMMANDS = (
@@ -240,6 +281,8 @@ class SimCleanerAdapter(CleanerHAL):
         self._cleaned_area_m2 = 0.0
         self._coverage_pct = 0.0
         self._active_path: list[list[float]] = []
+        self._swept_path: list[tuple[float, float]] = []
+        self._on_swept_progress: Callable[[str], None] | None = None
 
         # Live 360-degree LiDAR, obstacle supervisor, and pedestrian state from Kit :8227
         self._avoider = ObstacleAvoider(self._site_cfg)
@@ -375,6 +418,56 @@ class SimCleanerAdapter(CleanerHAL):
             dyn.append({"x": self._obstacle_xy[0], "y": self._obstacle_xy[1], "radius_m": 0.55})
         return dyn
 
+    def _record_swept_segment_unlocked(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        sample_step_m: float = 0.20,
+    ) -> int:
+        """Record real traversed bucket trajectory points (~0.20 m spacing) for honest coverage."""
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < 1e-4:
+            return 0
+        added = 0
+        step = max(0.05, float(sample_step_m))
+        if not self._swept_path or math.hypot(x0 - self._swept_path[-1][0], y0 - self._swept_path[-1][1]) >= step * 0.75:
+            self._swept_path.append((round(x0, 3), round(y0, 3)))
+            added += 1
+        ux = (x1 - x0) / dist
+        uy = (y1 - y0) / dist
+        s = step
+        while s < dist:
+            px = round(x0 + ux * s, 3)
+            py = round(y0 + uy * s, 3)
+            if math.hypot(px - self._swept_path[-1][0], py - self._swept_path[-1][1]) >= step * 0.75:
+                self._swept_path.append((px, py))
+                added += 1
+            s += step
+        end_pt = (round(x1, 3), round(y1, 3))
+        if math.hypot(end_pt[0] - self._swept_path[-1][0], end_pt[1] - self._swept_path[-1][1]) >= step * 0.5:
+            self._swept_path.append(end_pt)
+            added += 1
+        return added
+
+    def set_swept_callback(self, callback: Callable[[str], None] | None) -> None:
+        """Register optional live callback fired as the active cleaning bucket moves in 3D."""
+        with self._lock:
+            self._on_swept_progress = callback
+
+    def consume_swept_path(self) -> list[tuple[float, float]]:
+        """Atomically return and clear real (x, y) bucket path samples accumulated during active cleaning."""
+        with self._lock:
+            pts = list(self._swept_path)
+            self._swept_path.clear()
+            return pts
+
+    def get_swept_path(self) -> list[tuple[float, float]]:
+        """Non-destructive copy of currently buffered active bucket path samples."""
+        with self._lock:
+            return list(self._swept_path)
+
     def get_pedestrian_state(self) -> dict[str, Any]:
         with self._lock:
             return {
@@ -469,6 +562,7 @@ class SimCleanerAdapter(CleanerHAL):
             self._dock_xy = (float(dock.get("x", self._pose.x)), float(dock.get("y", self._pose.y)))
             self._docked = True
             self._active_path = []
+            self._swept_path.clear()
             self._last_lidar_points = []
             self._obstacle_detected = False
             self._obstacle_distance_m = None
@@ -692,14 +786,16 @@ class SimCleanerAdapter(CleanerHAL):
         cancel_check: Any = None,
         *,
         align_yaw: bool | None = None,
+        pass_through: bool = False,
     ) -> NavigationResult:
         """Closed-loop 3D navigation via Kit `drive_to_pose` + continuous `get_state` polling.
 
-        Never teleports in 1 call: follows A* waypoints smoothly with ``yaw_deg=None`` on
+        Never teleports in 1 call: follows simplified A* waypoints smoothly with ``yaw_deg=None`` on
         intermediate/coverage points (aligning final yaw only when parking at the dock station
-        or when ``align_yaw=True``), while checking ``cancel_check``, E-STOP, live 360-degree
-        LiDAR / pedestrian obstacles, real-time resource consumption, and clearing snow/debris
-        targets as the robot physically reaches them in 3D.
+        or when ``align_yaw=True``), supports optional ``pass_through=True`` for fluid lane turns,
+        records real ~0.20 m swept bucket trajectory samples for honest coverage accounting, while
+        checking ``cancel_check``, E-STOP, live 360-degree LiDAR / pedestrian obstacles, real-time
+        resource consumption, and clearing snow/debris targets as the robot physically reaches them.
         """
         t0 = time.monotonic()
         cleared_ids: list[str] = []
@@ -726,11 +822,15 @@ class SimCleanerAdapter(CleanerHAL):
                 self._cleaning_mode = cleaning_mode.value if isinstance(cleaning_mode, CleaningMode) else str(cleaning_mode)
 
             self._refresh_state_from_kit_unlocked()
-            waypoints = self._avoider.plan_path(
-                (self._pose.x, self._pose.y),
-                goal_xy,
-                dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+            waypoints = _simplify_waypoints(
+                self._avoider.plan_path(
+                    (self._pose.x, self._pose.y),
+                    goal_xy,
+                    dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                )
             )
+            if not waypoints:
+                waypoints = [(self._pose.x, self._pose.y), goal_xy]
             self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
             self._docked = False
             self._obstacle_wait_elapsed_s = 0.0
@@ -739,15 +839,18 @@ class SimCleanerAdapter(CleanerHAL):
             cruise_v = self.get_mode_speed_mps(self._cleaning_mode)
             is_dock_goal = math.hypot(goal_xy[0] - self._dock_xy[0], goal_xy[1] - self._dock_xy[1]) <= 0.75
             should_align_final_yaw = bool(is_dock_goal if align_yaw is None else align_yaw)
+            use_pass_through = bool(pass_through and (not is_dock_goal) and (not should_align_final_yaw))
             if is_dock_goal and math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) > 1.8:
                 dock_cfg = self._site_cfg.get("dock_station", {})
                 if "approach_x" in dock_cfg and "approach_y" in dock_cfg:
                     app_xy = (float(dock_cfg["approach_x"]), float(dock_cfg["approach_y"]))
                     if math.hypot(self._pose.x - app_xy[0], self._pose.y - app_xy[1]) > 0.65:
-                        w_to_app = self._avoider.plan_path(
-                            (self._pose.x, self._pose.y),
-                            app_xy,
-                            dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                        w_to_app = _simplify_waypoints(
+                            self._avoider.plan_path(
+                                (self._pose.x, self._pose.y),
+                                app_xy,
+                                dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                            )
                         )
                         waypoints = list(w_to_app) + [goal_xy]
                         self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
@@ -756,11 +859,13 @@ class SimCleanerAdapter(CleanerHAL):
         reroute_count = 0
         max_reroutes = 4
         poll_sleep = max(0.005, float(self.cfg.nav_poll_interval_s))
+        swept_since_cb = 0.0
 
         while wp_idx < len(waypoints):
             wx, wy = float(waypoints[wp_idx][0]), float(waypoints[wp_idx][1])
             is_final = wp_idx == len(waypoints) - 1
             wp_yaw: float | None = goal_yaw if (is_final and should_align_final_yaw) else None
+            wp_pass_through = bool(use_pass_through or (pass_through and not is_final))
 
             with self._lock:
                 if self._estop_active:
@@ -787,8 +892,14 @@ class SimCleanerAdapter(CleanerHAL):
                     "y": wy,
                     "yaw_deg": wp_yaw,
                     "max_speed_mps": cruise_v,
-                    "pos_tol_m": 0.38 if (is_final and is_dock_goal) else (0.22 if (is_final and should_align_final_yaw) else 0.30),
+                    "pos_tol_m": (
+                        0.38
+                        if (is_final and is_dock_goal)
+                        else (0.22 if (is_final and should_align_final_yaw) else (0.34 if wp_pass_through else 0.30))
+                    ),
                 }
+                if wp_pass_through:
+                    drive_params["pass_through"] = True
                 resp = self.kit.send_command("drive_to_pose", drive_params)
                 if not resp.get("ok"):
                     self.stop()
@@ -838,6 +949,10 @@ class SimCleanerAdapter(CleanerHAL):
                         error_code="NAV_TIMEOUT",
                         error_message=f"Таймаут навигации ({timeout_s:.1f} с) до ({wx:.2f}, {wy:.2f})",
                     )
+
+                fire_cb: Callable[[str], None] | None = None
+                fire_mode = self._cleaning_mode
+                leg_done = False
 
                 with self._lock:
                     if self._estop_active:
@@ -904,8 +1019,24 @@ class SimCleanerAdapter(CleanerHAL):
                         if math.hypot(self._pose.x - cx, self._pose.y - cy) <= 1.8:
                             self._res.dump_blade_snow()
 
+                    drive_status = str(st.get("drive_status") or "")
+                    active_sweeping = bool(
+                        (not self._estop_active)
+                        and self._cleaning_mode != CleaningMode.IDLE.value
+                        and (mods.attachment_active or moved_m >= 0.02)
+                    )
+
+                    # Record real swept bucket trajectory (~0.20 m samples) during active cleaning
+                    if active_sweeping and moved_m >= 0.015:
+                        self._record_swept_segment_unlocked(prev_x, prev_y, self._pose.x, self._pose.y)
+                        swept_since_cb += moved_m
+                        if swept_since_cb >= 0.45 and self._on_swept_progress is not None:
+                            swept_since_cb = 0.0
+                            fire_cb = self._on_swept_progress
+                            fire_mode = self._cleaning_mode
+
                     # Real-time target clearing as the robot physically drives over snow/trash targets
-                    if mods.attachment_active:
+                    if active_sweeping:
                         for t in self._targets:
                             if t.get("cleared"):
                                 continue
@@ -916,7 +1047,14 @@ class SimCleanerAdapter(CleanerHAL):
                                 continue
                             if self._attachment_type == AttachmentType.INDOOR_VACUUM.value and tkind != "dry_trash":
                                 continue
-                            td = math.hypot(self._pose.x - float(t["x"]), self._pose.y - float(t["y"]))
+                            td = _point_to_segment_distance(
+                                float(t["x"]),
+                                float(t["y"]),
+                                prev_x,
+                                prev_y,
+                                self._pose.x,
+                                self._pose.y,
+                            )
                             if td <= max(0.95, float(t.get("radius_m", 0.9)) + 0.35):
                                 t["cleared"] = True
                                 cleared_ids.append(str(t["id"]))
@@ -954,72 +1092,98 @@ class SimCleanerAdapter(CleanerHAL):
                             error_message=f"Требуется возврат на станцию: {dock_reason}",
                         )
 
-                    # Waypoint arrival check (tol <= 0.25 m; skip yaw check when wp_yaw is None)
+                    # Waypoint arrival check (skip yaw check when wp_yaw is None)
                     dist_wp = math.hypot(wx - self._pose.x, wy - self._pose.y)
-                    drive_status = str(st.get("drive_status") or "")
+                    arrive_tol = 0.34 if wp_pass_through else 0.25
                     yaw_ok = (wp_yaw is None) or (abs(_wrap_angle_deg(wp_yaw - self._pose.yaw_deg)) <= 15.0) or (drive_status == "reached")
-                    if drive_status == "reached" or (dist_wp <= 0.25 and yaw_ok):
+                    if drive_status == "reached" or (dist_wp <= arrive_tol and yaw_ok):
                         self._obstacle_wait_elapsed_s = 0.0
                         self._rerouting = False
-                        break
-
-                    # Safety supervisor: forward LiDAR / pedestrian stop, wait, and A* reroute
-                    eff_obs_dist = (
-                        self._obstacle_distance_m
-                        if (self._obstacle_detected and self._obstacle_distance_m is not None and self._obstacle_distance_m < self._safety.stop_distance_m)
-                        else None
-                    )
-                    sup = self._safety.evaluate(
-                        obstacle_distance_m=eff_obs_dist,
-                        wait_elapsed_s=self._obstacle_wait_elapsed_s,
-                        sensor_occlusion_pct=res_snap.sensor_occlusion_pct,
-                        estop_active=self._estop_active,
-                    )
-                    if sup["action"] == "stop_wait" or drive_status == "obstacle_waiting":
-                        if not paused_for_obstacle:
-                            self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
-                            self._vx = 0.0
-                            self._wz = 0.0
-                            self._sync_deck_to_kit_unlocked(force=True)
-                            paused_for_obstacle = True
-                        self._obstacle_wait_elapsed_s += dt_step
-                    elif sup["action"] == "reroute" and reroute_count < max_reroutes:
-                        reroute_count += 1
-                        rerouted = True
-                        self._rerouting = True
-                        self._obstacle_wait_elapsed_s = 0.0
-                        paused_for_obstacle = False
-                        waypoints = self._avoider.plan_path(
-                            (self._pose.x, self._pose.y),
-                            goal_xy,
-                            dynamic_obstacles=self._dynamic_obstacles_unlocked(),
-                        )
-                        self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
-                        wp_idx = 1 if len(waypoints) > 1 else 0
-                        replanned_this_leg = True
-                        break
+                        leg_done = True
                     else:
-                        self._obstacle_wait_elapsed_s = 0.0
-                        if paused_for_obstacle:
+                        # Safety supervisor: forward LiDAR / pedestrian stop, wait, and A* reroute
+                        eff_obs_dist = (
+                            self._obstacle_distance_m
+                            if (self._obstacle_detected and self._obstacle_distance_m is not None and self._obstacle_distance_m < self._safety.stop_distance_m)
+                            else None
+                        )
+                        sup = self._safety.evaluate(
+                            obstacle_distance_m=eff_obs_dist,
+                            wait_elapsed_s=self._obstacle_wait_elapsed_s,
+                            sensor_occlusion_pct=res_snap.sensor_occlusion_pct,
+                            estop_active=self._estop_active,
+                        )
+                        if sup["action"] == "stop_wait" or drive_status == "obstacle_waiting":
+                            if not paused_for_obstacle:
+                                self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+                                self._vx = 0.0
+                                self._wz = 0.0
+                                self._sync_deck_to_kit_unlocked(force=True)
+                                paused_for_obstacle = True
+                            self._obstacle_wait_elapsed_s += dt_step
+                        elif sup["action"] == "reroute" and reroute_count < max_reroutes:
+                            reroute_count += 1
+                            rerouted = True
+                            self._rerouting = True
+                            self._obstacle_wait_elapsed_s = 0.0
                             paused_for_obstacle = False
-                            self.kit.send_command("drive_to_pose", drive_params)
+                            waypoints = _simplify_waypoints(
+                                self._avoider.plan_path(
+                                    (self._pose.x, self._pose.y),
+                                    goal_xy,
+                                    dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                                )
+                            )
+                            if not waypoints:
+                                waypoints = [(self._pose.x, self._pose.y), goal_xy]
+                            self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
+                            wp_idx = 1 if len(waypoints) > 1 else 0
+                            replanned_this_leg = True
+                            leg_done = True
+                        else:
+                            self._obstacle_wait_elapsed_s = 0.0
+                            if paused_for_obstacle:
+                                paused_for_obstacle = False
+                                self.kit.send_command("drive_to_pose", drive_params)
+
+                if fire_cb is not None:
+                    try:
+                        fire_cb(fire_mode)
+                    except Exception:
+                        pass
+
+                if leg_done:
+                    break
 
                 time.sleep(poll_sleep)
 
             if not replanned_this_leg:
                 wp_idx += 1
 
+        final_cb: Callable[[str], None] | None = None
+        final_mode = self._cleaning_mode
         with self._lock:
-            self.stop()
+            if not use_pass_through:
+                self.stop()
             self._active_path = []
             self._docked = math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) <= 0.65
-            return NavigationResult(
+            if self._swept_path and self._on_swept_progress is not None:
+                final_cb = self._on_swept_progress
+                final_mode = self._cleaning_mode
+            nav_out = NavigationResult(
                 status="blocked_rerouted" if rerouted else "reached",
                 final_pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 duration_s=round(time.monotonic() - t0, 3),
                 rerouted=rerouted,
                 cleared_target_ids=cleared_ids,
             )
+
+        if final_cb is not None:
+            try:
+                final_cb(final_mode)
+            except Exception:
+                pass
+        return nav_out
 
     def stop(self) -> None:
         with self._lock:
