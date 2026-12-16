@@ -385,50 +385,113 @@ class TestStreetPlazaAndCampusHallScenes(unittest.TestCase):
             self.assertGreaterEqual(float(cobble_rgh.GetAttribute("inputs:bias").Get()[0]), 0.75)
             self.assertLessEqual(float(cobble_srf.GetAttribute("inputs:ior").Get()), 1.20)
 
-            # Verify continuous clearable 3D SnowBlanket (~200-280 tiles, NO CollisionAPI, clean DOCK_WINTER & obstacles)
-            blanket = stage.GetPrimAtPath("/World/SnowBlanket")
-            self.assertTrue(blanket and blanket.IsValid(), "Missing /World/SnowBlanket scope")
-            self.assertFalse(blanket.HasAPI(UsdPhysics.CollisionAPI))
-            tiles = list(blanket.GetChildren())
-            self.assertGreaterEqual(len(tiles), 200, f"Expected >=200 SnowBlanket tiles, got {len(tiles)}")
-            self.assertLessEqual(len(tiles), 280, f"Expected <=280 SnowBlanket tiles, got {len(tiles)}")
-            covered_zones: set[str] = set()
+            # Verify seamless 161x113 3D SnowHeightfield (/World/SnowField/Surface) & NO legacy SnowBlanket tiles
+            self.assertFalse(stage.GetPrimAtPath("/World/SnowBlanket").IsValid(), "Legacy /World/SnowBlanket tiles must be removed")
+            snow_scope = stage.GetPrimAtPath("/World/SnowField")
+            self.assertTrue(snow_scope and snow_scope.IsValid(), "Missing /World/SnowField scope")
+            self.assertFalse(snow_scope.HasAPI(UsdPhysics.CollisionAPI))
+            surf_prim = stage.GetPrimAtPath("/World/SnowField/Surface")
+            self.assertTrue(surf_prim and surf_prim.IsValid(), "Missing /World/SnowField/Surface heightfield mesh")
+            self.assertEqual(surf_prim.GetTypeName(), "Mesh")
+            self.assertFalse(surf_prim.HasAPI(UsdPhysics.CollisionAPI), "/World/SnowField/Surface must NOT have CollisionAPI")
+            self.assertEqual(int(surf_prim.GetAttribute("cleaner:nx").Get()), 161)
+            self.assertEqual(int(surf_prim.GetAttribute("cleaner:ny").Get()), 113)
+            self.assertAlmostEqual(float(surf_prim.GetAttribute("cleaner:stepM").Get()), 0.25, places=4)
+            self.assertAlmostEqual(float(surf_prim.GetAttribute("cleaner:xMin").Get()), -20.0, places=3)
+            self.assertAlmostEqual(float(surf_prim.GetAttribute("cleaner:yMin").Get()), -14.0, places=3)
+
+            sf_mesh = UsdGeom.Mesh(surf_prim)
+            self.assertEqual(sf_mesh.GetSubdivisionSchemeAttr().Get(), "none")
+            sf_pts = np.asarray(sf_mesh.GetPointsAttr().Get(), dtype=np.float32)
+            sf_nrm = np.asarray(sf_mesh.GetNormalsAttr().Get(), dtype=np.float32)
+            sf_uvs = np.asarray(UsdGeom.PrimvarsAPI(sf_mesh).GetPrimvar("st").Get(), dtype=np.float32)
+            sf_cnt = np.asarray(sf_mesh.GetFaceVertexCountsAttr().Get(), dtype=np.int32)
+            self.assertEqual(sf_pts.shape, (161 * 113, 3))
+            self.assertEqual(sf_nrm.shape, (161 * 113, 3))
+            self.assertEqual(sf_mesh.GetNormalsInterpolation(), UsdGeom.Tokens.vertex)
+            self.assertEqual(sf_uvs.shape, (161 * 113, 2))
+            self.assertEqual(UsdGeom.PrimvarsAPI(sf_mesh).GetPrimvar("st").GetInterpolation(), UsdGeom.Tokens.vertex)
+            self.assertEqual(len(sf_cnt), 160 * 112)
+            self.assertTrue(np.all(sf_cnt == 4))
+            self.assertAlmostEqual(float(sf_uvs[:, 0].max()), 12.0, places=2)
+            self.assertAlmostEqual(float(sf_uvs[:, 1].max()), 8.4, places=2)
+
+            X = sf_pts[:, 0].reshape(113, 161)
+            Y = sf_pts[:, 1].reshape(113, 161)
+            H = sf_pts[:, 2].reshape(113, 161)
+            # Every cleaning zone E1, S1, G1, P1 must be broadly covered in seamless snow (0.08..0.15 m base)
+            for z in site["zones"]:
+                x0, y0, x1, y1 = [float(v) for v in z["rect_m"]]
+                zm = (X >= x0) & (X <= x1) & (Y >= y0) & (Y <= y1)
+                snow_frac = float(np.count_nonzero(H[zm] > 0.02)) / max(1, int(np.count_nonzero(zm)))
+                self.assertGreaterEqual(snow_frac, 0.85, f"Zone {z['id']} snow heightfield coverage unexpectedly low")
+                med_h = float(np.median(H[zm]))
+                self.assertGreaterEqual(med_h, 0.08, f"Zone {z['id']} median snow height < 0.08 m")
+                self.assertLessEqual(med_h, 0.16, f"Zone {z['id']} median snow height > 0.16 m")
+
+            # DOCK_WINTER (r <= 3.0), approach (r <= 1.8), static obstacles, ice_patch, traffic_cone must be clear (H <= 0.0)
             dock_x, dock_y = float(dock["x"]), float(dock["y"])
             app_x, app_y = float(dock["approach_x"]), float(dock["approach_y"])
-            cone_tgt = next(t for t in site["default_targets"] if t["kind"] == "large_obstacle")
-            for tile in tiles:
-                self.assertEqual(tile.GetTypeName(), "Mesh")
-                self.assertFalse(tile.HasAPI(UsdPhysics.CollisionAPI), f"SnowBlanket tile must NOT have CollisionAPI: {tile.GetPath()}")
-                covered_zones.add(str(tile.GetAttribute("cleaner:zoneId").Get()))
-                h_m = float(tile.GetAttribute("cleaner:heightM").Get())
-                self.assertGreaterEqual(h_m, 0.06)
-                self.assertLessEqual(h_m, 0.09)
-                cxy = tile.GetAttribute("cleaner:centerXY").Get()
-                tx, ty = float(cxy[0]), float(cxy[1])
-                self.assertGreaterEqual(math.hypot(tx - dock_x, ty - dock_y), 3.0, "SnowBlanket must leave DOCK_WINTER clear")
-                self.assertGreaterEqual(math.hypot(tx - app_x, ty - app_y), 1.8, "SnowBlanket must leave DOCK_WINTER approach clear")
-                self.assertGreaterEqual(
-                    math.hypot(tx - float(cone_tgt["x"]), ty - float(cone_tgt["y"])),
-                    float(cone_tgt["radius_m"]) + 0.60,
-                    "SnowBlanket must avoid traffic cone",
-                )
-                for obs in site["static_obstacles"]:
-                    ox, oy = float(obs["x"]), float(obs["y"])
-                    self.assertFalse(
-                        abs(tx - ox) < float(obs["w"]) * 0.5 and abs(ty - oy) < float(obs["h"]) * 0.5,
-                        f"SnowBlanket tile {tile.GetPath()} overlaps obstacle {obs['id']}",
-                    )
-            self.assertEqual(covered_zones, {"E1", "S1", "G1", "P1"})
-            snow_mat_alb = stage.GetPrimAtPath("/World/Materials/snow_blanket/AlbedoTex")
-            self.assertTrue(snow_mat_alb and snow_mat_alb.IsValid())
-            self.assertGreaterEqual(float(snow_mat_alb.GetAttribute("inputs:scale").Get()[0]), 1.05)
+            self.assertLessEqual(float(H[np.hypot(X - dock_x, Y - dock_y) <= 3.0].max()), 0.0, "SnowField must leave DOCK_WINTER clear")
+            self.assertLessEqual(float(H[np.hypot(X - app_x, Y - app_y) <= 1.8].max()), 0.0, "SnowField must leave DOCK_WINTER approach clear")
+            for obs in site["static_obstacles"]:
+                ox, oy, ow, oh = float(obs["x"]), float(obs["y"]), float(obs["w"]), float(obs["h"])
+                om = (np.abs(X - ox) <= ow * 0.5) & (np.abs(Y - oy) <= oh * 0.5)
+                if np.any(om):
+                    self.assertLessEqual(float(H[om].max()), 0.0, f"SnowField must be clear under obstacle {obs['id']}")
+            for tgt in site["default_targets"]:
+                if tgt["kind"] in ("ice_patch", "large_obstacle"):
+                    tm = np.hypot(X - float(tgt["x"]), Y - float(tgt["y"])) <= float(tgt["radius_m"])
+                    self.assertLessEqual(float(H[tm].max()), 0.0, f"SnowField must keep {tgt['id']} ({tgt['kind']}) exposed")
 
-            # Verify Pedestrian01 parked on entrance sidewalk [-1.2, 12.6, 0.0], cleanly outside P1 (y_max=11.4)
+            # Ballistic Snow Ejecta PointInstancer (/World/SnowField/EjectaParticles, 72 clumps, hidden underground)
+            ej_prim = stage.GetPrimAtPath("/World/SnowField/EjectaParticles")
+            self.assertTrue(ej_prim and ej_prim.IsValid(), "Missing /World/SnowField/EjectaParticles PointInstancer")
+            self.assertEqual(ej_prim.GetTypeName(), "PointInstancer")
+            self.assertFalse(ej_prim.HasAPI(UsdPhysics.CollisionAPI))
+            ej_inst = UsdGeom.PointInstancer(ej_prim)
+            ej_pos = np.asarray(ej_inst.GetPositionsAttr().Get(), dtype=np.float32)
+            self.assertEqual(ej_pos.shape, (72, 3))
+            self.assertLessEqual(float(ej_pos[:, 2].max()), -4.0)
+            self.assertEqual(UsdGeom.Imageable(ej_prim).ComputeVisibility(), UsdGeom.Tokens.invisible)
+            self.assertTrue(UsdGeom.PrimvarsAPI(ej_prim).GetPrimvar("doNotCastShadows").Get())
+            self.assertGreaterEqual(len(ej_inst.GetPrototypesRel().GetTargets()), 1)
+
+            dry_snow_alb = stage.GetPrimAtPath("/World/Materials/dry_snow/AlbedoTex")
+            self.assertTrue(dry_snow_alb and dry_snow_alb.IsValid())
+            self.assertGreaterEqual(float(dry_snow_alb.GetAttribute("inputs:scale").Get()[0]), 1.05)
+
+            # Verify Pedestrian01 parked on flat cobblestone z=0.0 outside P1 (y>11.4), EntranceLanding, bench_s3 & DUMP_NORTH
             ped_tr, ped_rot, *_ = UsdGeom.XformCommonAPI(ped).GetXformVectors(0)
-            self.assertAlmostEqual(float(ped_tr[0]), STREET_PLAZA_PED_PARK_POS[0], places=3)
-            self.assertAlmostEqual(float(ped_tr[1]), STREET_PLAZA_PED_PARK_POS[1], places=3)
-            self.assertGreater(float(ped_tr[1]), 11.4, "Parked Pedestrian01 must be outside P1 alley roadway")
+            px, py, pz = float(ped_tr[0]), float(ped_tr[1]), float(ped_tr[2])
+            self.assertAlmostEqual(px, STREET_PLAZA_PED_PARK_POS[0], places=3)
+            self.assertAlmostEqual(py, STREET_PLAZA_PED_PARK_POS[1], places=3)
+            self.assertAlmostEqual(pz, 0.0, places=4)
+            self.assertGreater(py, 11.4, "Parked Pedestrian01 must be outside P1 alley roadway")
             self.assertAlmostEqual(float(ped_rot[2]), STREET_PLAZA_PED_PARK_YAW_DEG, places=1)
+            # Clear of SnowField right under boots
+            self.assertLessEqual(float(H[np.hypot(X - px, Y - py) <= 0.55].max()), 0.0)
+            # Strictly outside EntranceLanding, EntranceStep, bench_s3, and DUMP_NORTH snow banks
+            bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+            for block_path in (
+                "/World/Environment/EntranceLanding",
+                "/World/Environment/EntranceStep",
+                "/World/Obstacles/bench_s3",
+                "/World/SnowDumps/DUMP_NORTH/SnowBank",
+                "/World/SnowDumps/DUMP_NORTH/FlankBank_0",
+                "/World/SnowDumps/DUMP_NORTH/FlankBank_1",
+            ):
+                b_prim = stage.GetPrimAtPath(block_path)
+                self.assertTrue(b_prim and b_prim.IsValid(), f"Missing structure {block_path}")
+                rng = bbox_cache.ComputeWorldBound(b_prim).ComputeAlignedRange()
+                mn, mx = rng.GetMin(), rng.GetMax()
+                dx_b = max(0.0, float(mn[0]) - px, px - float(mx[0]))
+                dy_b = max(0.0, float(mn[1]) - py, py - float(mx[1]))
+                self.assertGreaterEqual(
+                    math.hypot(dx_b, dy_b),
+                    0.45,
+                    f"Parked Pedestrian01 ({px}, {py}) too close to or overlapping {block_path}",
+                )
         else:
             lset.SetVariantSelection("day")
             dome_day = UsdLux.DomeLight(stage.GetPrimAtPath("/World/Lights/AtriumDome")).GetIntensityAttr().Get()
@@ -569,11 +632,13 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
             r_ces = send_tcp_command({"cmd": "clear_safe_stop"}, port=port)
             self.assertTrue(r_ces["ok"] and not r_ces["estop_active"])
 
-            # 14. reset_snow_blanket restores snow blanket tiles & targets on session layer
+            # 14. reset_snow_blanket restores snow heightfield & targets on session layer
             r_rst = send_tcp_command({"cmd": "reset_snow_blanket"}, port=port)
             self.assertTrue(r_rst["ok"])
-            self.assertGreaterEqual(r_rst["tiles_restored"], 200)
+            self.assertGreater(r_rst["tiles_restored"], 10000)
             self.assertEqual(r_rst["snow_blanket"]["cleared"], 0)
+            self.assertEqual(r_rst["snow_blanket"]["snow_cut_m3"], 0.0)
+            self.assertEqual(r_rst["snow_blanket"]["piles_m3"], 0.0)
             self.assertEqual(
                 UsdGeom.Imageable(stage.GetPrimAtPath("/World/Targets/snow_03")).ComputeVisibility(),
                 UsdGeom.Tokens.inherited,
@@ -589,63 +654,131 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         finally:
             ctrl.stop_tcp_server()
 
-    def test_live_snow_blanket_clearing_and_reset_snow_blanket(self) -> None:
-        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+    def test_heightfield_snow_physics_piles_berms_ejecta_and_strict_interlock(self) -> None:
+        Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
         stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
         ctrl = LiveCleanerController(stage=stage, root=ROOT)
+        surf_mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/World/SnowField/Surface"))
+        ej_prim = stage.GetPrimAtPath("/World/SnowField/EjectaParticles")
+        ej_img = UsdGeom.Imageable(ej_prim)
+        ej_inst = UsdGeom.PointInstancer(ej_prim)
 
         st0 = ctrl.handle_command({"cmd": "get_state"})
         self.assertIn("snow_blanket", st0)
-        total_tiles = int(st0["snow_blanket"]["total"])
-        self.assertGreaterEqual(total_tiles, 200)
-        self.assertLessEqual(total_tiles, 280)
+        total_verts = int(st0["snow_blanket"]["total"])
+        self.assertGreater(total_verts, 10000)
         self.assertEqual(st0["snow_blanket"]["cleared"], 0)
         self.assertEqual(st0["snow_blanket"]["pct"], 0.0)
+        self.assertEqual(st0["snow_blanket"]["snow_cut_m3"], 0.0)
+        self.assertEqual(st0["snow_blanket"]["piles_m3"], 0.0)
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+        H0_copy = ctrl._snow_H0.copy()
 
-        # Place robot inside snow-covered zone E1
-        ctrl.teleport_to_pose(stage, -15.5, -4.5, 0.0)
-
-        # 1. Stationary with snow_blower requested -> interlock OFF -> must NOT clear tiles
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
+        # 1. Stationary with snow_blower active=True -> interlock OFF -> ZERO cut, ZERO piles, Ejecta hidden
+        ctrl.teleport_to_pose(stage, -15.5, -4.0, 0.0)
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True, "chute_angle_deg": 55.0})
         for _ in range(4):
             ctrl.step(0.10, stage=stage)
-        self.assertEqual(ctrl.handle_command({"cmd": "get_state"})["snow_blanket"]["cleared"], 0)
+        self.assertTrue(np.array_equal(ctrl._snow_H, H0_copy))
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
 
-        # 2. Moving with idle mode -> attachment_active False -> must NOT clear tiles
+        # 2. STRICT INTERLOCK: turning in place (vx=0.0, wz=1.0) -> ZERO cut, ZERO piles, Ejecta MUST stay invisible!
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 1.0})
+        for _ in range(8):
+            ctrl.step(0.08, stage=stage)
+        st_spin = ctrl.handle_command({"cmd": "get_state"})["snow_blanket"]
+        self.assertEqual(st_spin["cleared"], 0)
+        self.assertEqual(st_spin["snow_cut_m3"], 0.0)
+        self.assertEqual(st_spin["piles_m3"], 0.0)
+        self.assertTrue(np.array_equal(ctrl._snow_H, H0_copy))
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+
+        # 3. Forward driving with idle mode -> attachment_active False -> ZERO cut, Ejecta hidden
+        ctrl.teleport_to_pose(stage, -16.0, -4.0, 0.0)
         ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "idle", "active": False})
         ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.2, "wz": 0.0})
-        for _ in range(4):
+        for _ in range(5):
             ctrl.step(0.10, stage=stage)
-        self.assertEqual(ctrl.handle_command({"cmd": "get_state"})["snow_blanket"]["cleared"], 0)
+        self.assertTrue(np.array_equal(ctrl._snow_H, H0_copy))
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
 
-        # 3. Moving with snow_blower active -> interlock True -> clears tiles under blade (x_blade = x + 0.75, r = 1.05)
-        ctrl.teleport_to_pose(stage, -16.0, -4.5, 0.0)
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
-        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.25, "wz": 0.0})
-        for _ in range(24):
-            ctrl.step(0.10, stage=stage)
+        # 4. Forward snow_blower (vx > 0.3, chute_angle_deg = +60 deg):
+        #    - cuts track down to -0.025 m under front bucket
+        #    - grows real 3D snow pile at chute landing point (H_after > H_before + 0.02, piles_m3 > 0)
+        #    - animates visible 72-particle ballistic EjectaParticles stream
+        ctrl.teleport_to_pose(stage, -16.0, -4.0, 0.0)
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True, "chute_angle_deg": 60.0})
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.15, "wz": 0.0})
+        # Mid-drive robot pose ~(-14.5, -4.0, yaw=0) -> chute landing at (-14.5 + 3.2*cos60, -4.0 + 3.2*sin60) = (-12.9, -1.23)
+        ix_l = int(round((-12.9 - ctrl._snow_x_min) / ctrl._snow_step_m))
+        iy_l = int(round((-1.23 - ctrl._snow_y_min) / ctrl._snow_step_m))
+        h_land_before = float(ctrl._snow_H[iy_l, ix_l])
 
-        st_mid = ctrl.handle_command({"cmd": "get_state"})
-        cleared_mid = int(st_mid["snow_blanket"]["cleared"])
-        self.assertGreaterEqual(cleared_mid, 3, "Expected active front blade to carve multiple SnowBlanket tiles")
-        self.assertGreater(float(st_mid["snow_blanket"]["pct"]), 0.0)
-        self.assertLess(cleared_mid, total_tiles)
+        for _ in range(28):
+            ctrl.step(0.08, stage=stage)
 
-        # Verify cleared tiles are invisible on session layer while distant tiles remain visible
-        cleared_paths = [t["path"] for t in ctrl._snow_tiles if t["cleared"]]
-        uncleared_paths = [t["path"] for t in ctrl._snow_tiles if not t["cleared"]]
-        self.assertGreater(len(cleared_paths), 0)
-        self.assertGreater(len(uncleared_paths), 0)
-        self.assertEqual(
-            UsdGeom.Imageable(stage.GetPrimAtPath(cleared_paths[0])).ComputeVisibility(),
-            UsdGeom.Tokens.invisible,
+        st_blow = ctrl.handle_command({"cmd": "get_state"})["snow_blanket"]
+        self.assertGreater(st_blow["cleared"], 20)
+        self.assertGreater(st_blow["pct"], 0.0)
+        self.assertGreater(st_blow["snow_cut_m3"], 0.1)
+        self.assertGreater(st_blow["piles_m3"], 0.1)
+
+        # Track cut cleanly down to -0.025 m beneath cobblestone
+        ix_t = int(round((-14.5 - ctrl._snow_x_min) / ctrl._snow_step_m))
+        iy_t = int(round((-4.0 - ctrl._snow_y_min) / ctrl._snow_step_m))
+        self.assertLessEqual(float(ctrl._snow_H[iy_t, ix_t]), -0.02)
+
+        # Real 3D snow pile visibly grew at chute throw landing coordinates!
+        h_land_after = float(ctrl._snow_H[iy_l, ix_l])
+        self.assertGreater(
+            h_land_after,
+            h_land_before + 0.02,
+            f"Expected real 3D snow pile growth > +0.02 m at landing point, got {h_land_before:.4f} -> {h_land_after:.4f}",
         )
-        self.assertEqual(
-            UsdGeom.Imageable(stage.GetPrimAtPath(uncleared_paths[0])).ComputeVisibility(),
-            UsdGeom.Tokens.inherited,
-        )
 
-        # Also clear a target, then invoke reset_snow_blanket -> BOTH snow blanket AND targets become visible again!
+        # Verify USD session-layer mesh points actually reflect the cut track AND grown 3D pile
+        usd_pts = np.asarray(surf_mesh.GetPointsAttr().Get(), dtype=np.float32)
+        usd_H = usd_pts[:, 2].reshape(113, 161)
+        self.assertLessEqual(float(usd_H[iy_t, ix_t]), -0.02)
+        self.assertGreater(float(usd_H[iy_l, ix_l]), h_land_before + 0.02)
+
+        # Verify ballistic EjectaParticles visible, parabolic arc & valid clump scales [0.028..0.062]
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
+        ej_pos = np.asarray(ej_inst.GetPositionsAttr().Get(), dtype=np.float32)
+        ej_sc = np.asarray(ej_inst.GetScalesAttr().Get(), dtype=np.float32)
+        self.assertEqual(ej_pos.shape, (72, 3))
+        self.assertGreater(float(ej_pos[:, 2].max()), 1.0, "Ballistic snow arc must rise well above chute nozzle")
+        self.assertGreaterEqual(float(ej_sc[:, 0].min()), 0.027)
+        self.assertLessEqual(float(ej_sc[:, 0].max()), 0.063)
+
+        # Verify ChuteNozzle prim is respected via XformCache when present (post-merge Yarbo robot)
+        nozzle_path = "/World/Robot/CleaningAttachment/DischargeChute/ChuteNozzle"
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            nz = UsdGeom.Xform.Define(stage, nozzle_path)
+            UsdGeom.XformCommonAPI(nz).SetTranslate(Gf.Vec3d(0.14, 0.0, 0.56))
+        nz_world = ctrl._compute_chute_nozzle_world_xyz(stage)
+        self.assertGreater(nz_world[2], 0.90)
+        ctrl.step(0.08, stage=stage)
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
+
+        # Immediately hides EjectaParticles when switching to turn-in-place, stop, indoor_vacuum, or safe_stop
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 1.0})
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.15, "wz": 0.0})
+        ctrl.step(0.08, stage=stage)
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
+        ctrl.handle_command({"cmd": "set_attachment", "attachment_type": "indoor_vacuum"})
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+        ctrl.handle_command({"cmd": "set_attachment", "attachment_type": "snow_plow_auger"})
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "turbo", "active": True})
+        for _ in range(3):
+            ctrl.step(0.08, stage=stage)
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
+        ctrl.handle_command({"cmd": "safe_stop"})
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+        ctrl.handle_command({"cmd": "clear_safe_stop"})
+
+        # 5. Reset restores H == H0 identically (controller + USD mesh) and restores cleared targets!
         ctrl.handle_command({"cmd": "clear_target", "target_id": "snow_01"})
         self.assertEqual(
             UsdGeom.Imageable(stage.GetPrimAtPath("/World/Targets/snow_01")).ComputeVisibility(),
@@ -653,94 +786,58 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         )
         r_rst = ctrl.handle_command({"cmd": "reset_snow_blanket"})
         self.assertTrue(r_rst["ok"])
-        self.assertEqual(r_rst["tiles_restored"], total_tiles)
+        self.assertEqual(r_rst["tiles_restored"], total_verts)
         self.assertEqual(r_rst["targets_restored"], 11)
-        self.assertEqual(r_rst["snow_blanket"], {"total": total_tiles, "cleared": 0, "pct": 0.0})
-        self.assertEqual(r_rst["targets"]["cleared"], 0)
         self.assertEqual(
-            UsdGeom.Imageable(stage.GetPrimAtPath(cleared_paths[0])).ComputeVisibility(),
-            UsdGeom.Tokens.inherited,
+            r_rst["snow_blanket"],
+            {"total": total_verts, "cleared": 0, "pct": 0.0, "snow_cut_m3": 0.0, "piles_m3": 0.0},
         )
+        self.assertTrue(np.allclose(ctrl._snow_H, H0_copy, atol=1e-6))
+        usd_H_rst = np.asarray(surf_mesh.GetPointsAttr().Get(), dtype=np.float32)[:, 2].reshape(113, 161)
+        self.assertTrue(np.allclose(usd_H_rst, H0_copy, atol=1e-5))
         self.assertEqual(
             UsdGeom.Imageable(stage.GetPrimAtPath("/World/Targets/snow_01")).ComputeVisibility(),
             UsdGeom.Tokens.inherited,
         )
 
-    def test_snow_throw_plume_strict_interlock_and_mode_gating(self) -> None:
-        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
-        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
-        ctrl = LiveCleanerController(stage=stage, root=ROOT)
-
-        # 1. Safe when SnowThrowPlume prim is absent (pre-merge older robot asset): must never raise!
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
-        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.1, "wz": 0.0})
-        ctrl.step(0.10, stage=stage)
-        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 0.0})
-        ctrl.step(0.10, stage=stage)
-
-        # 2. Author SnowThrowPlume prim on session layer (mirroring Yarbo robot redesign) and verify strict gating
-        plume_path = "/World/Robot/CleaningAttachment/DischargeChute/SnowThrowPlume"
-        with Usd.EditContext(stage, stage.GetSessionLayer()):
-            plume_xf = UsdGeom.Xform.Define(stage, plume_path)
-            UsdGeom.Imageable(plume_xf).MakeInvisible()
-        plume_img = UsdGeom.Imageable(stage.GetPrimAtPath(plume_path))
-
-        # Stationary + snow_blower -> interlock OFF -> MUST remain invisible
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
-        ctrl.step(0.10, stage=stage)
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
-
-        # Moving + snow_blower -> VISIBLE
+        # 6. snow_plow mode carves clean track AND builds real lateral snow berms alongside edges (no airborne ejecta!)
+        ctrl.teleport_to_pose(stage, -16.0, -1.0, 0.0)
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_plow", "active": True, "chute_angle_deg": 0.0})
         ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.15, "wz": 0.0})
-        ctrl.step(0.10, stage=stage)
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
+        ix_b = int(round((-14.5 - ctrl._snow_x_min) / ctrl._snow_step_m))
+        iy_c = int(round((-1.0 - ctrl._snow_y_min) / ctrl._snow_step_m))
+        iy_bl = int(round((-1.0 + 0.78 - ctrl._snow_y_min) / ctrl._snow_step_m))
+        iy_br = int(round((-1.0 - 0.78 - ctrl._snow_y_min) / ctrl._snow_step_m))
+        h_bl_0, h_br_0 = float(ctrl._snow_H[iy_bl, ix_b]), float(ctrl._snow_H[iy_br, ix_b])
 
-        # Moving + turbo -> VISIBLE
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "turbo", "active": True})
-        ctrl.step(0.10, stage=stage)
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
+        for _ in range(25):
+            ctrl.step(0.08, stage=stage)
 
-        # Moving + snow_plow -> MUST be invisible (no blower plume in plow-only mode)
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_plow", "active": True})
-        ctrl.step(0.10, stage=stage)
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+        self.assertLessEqual(float(ctrl._snow_H[iy_c, ix_b]), -0.02, "snow_plow center track must be cleanly cut")
+        self.assertGreater(float(ctrl._snow_H[iy_bl, ix_b]), h_bl_0 + 0.02, "snow_plow must build left lateral berm")
+        self.assertGreater(float(ctrl._snow_H[iy_br, ix_b]), h_br_0 + 0.02, "snow_plow must build right lateral berm")
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible, "snow_plow must NOT show airborne ejecta")
+        self.assertGreater(ctrl.handle_command({"cmd": "get_state"})["snow_blanket"]["piles_m3"], 0.05)
 
-        # Moving + idle -> MUST be invisible
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "idle", "active": False})
-        ctrl.step(0.10, stage=stage)
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
-
-        # Moving + snow_blower -> VISIBLE, then base stops -> IMMEDIATELY invisible by interlock!
+        # 7. Driving over already-cleared ground (>0.25s with no snow cut) hides EjectaParticles automatically
         ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
-        ctrl.step(0.10, stage=stage)
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
-        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 0.0})
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
-
-        # Moving + indoor_vacuum -> MUST be invisible even if active
-        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 1.15, "wz": 0.0})
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
-        ctrl.handle_command({"cmd": "set_attachment", "attachment_type": "indoor_vacuum"})
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
-
-        # Restore snow_plow_auger + turbo -> VISIBLE, then safe_stop -> IMMEDIATELY invisible
-        ctrl.handle_command({"cmd": "set_attachment", "attachment_type": "snow_plow_auger"})
-        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "turbo", "active": True})
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.inherited)
-        ctrl.handle_command({"cmd": "safe_stop"})
-        self.assertEqual(plume_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
+        ctrl.teleport_to_pose(stage, -17.2, -10.8, 0.0)  # DOCK_WINTER bare cobblestone
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.50, "wz": 0.0})
+        for _ in range(5):
+            ctrl.step(0.10, stage=stage)
+        self.assertEqual(ej_img.ComputeVisibility(), UsdGeom.Tokens.invisible)
 
     def test_pedestrian_parked_outside_p1_and_returns_on_stop(self) -> None:
         _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
         stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
         ctrl = LiveCleanerController(stage=stage, root=ROOT)
 
-        # 1. Initially parked at [-1.2, 12.6, 0.0] (outside P1 y_max=11.4, far from snow_09 at [-9.5, 7.8])
+        # 1. Initially parked at [-7.2, 12.2, 0.0] (outside P1 y_max=11.4, EntranceLanding, bench_s3 & snow_09)
         st0 = ctrl.handle_command({"cmd": "get_state"})
         self.assertFalse(st0["pedestrian"]["running"])
         self.assertAlmostEqual(st0["pedestrian"]["position"][0], STREET_PLAZA_PED_PARK_POS[0], places=3)
         self.assertAlmostEqual(st0["pedestrian"]["position"][1], STREET_PLAZA_PED_PARK_POS[1], places=3)
+        self.assertAlmostEqual(st0["pedestrian"]["position"][2], 0.0, places=3)
         self.assertGreater(st0["pedestrian"]["position"][1], 11.4)
 
         # Robot approaching snow_09 (-9.5, 7.8) must NOT be blocked by parked pedestrian!
@@ -756,7 +853,7 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         ctrl.step(0.5, stage=stage)
         self.assertGreater(ctrl._ped_pos[0], -8.0)
 
-        # 3. stop_pedestrian_patrol returns actor cleanly to exact parking [-1.2, 12.6, 0.0]
+        # 3. stop_pedestrian_patrol returns actor cleanly to exact parking [-7.2, 12.2, 0.0]
         r_stop = ctrl.handle_command({"cmd": "stop_pedestrian_patrol"})
         self.assertTrue(r_stop["ok"] and not r_stop["running"])
         self.assertEqual(r_stop["phase"], "parked")
@@ -765,6 +862,7 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         ped_tr, ped_rot, *_ = UsdGeom.XformCommonAPI(stage.GetPrimAtPath("/World/Actors/Pedestrian01")).GetXformVectors(0)
         self.assertAlmostEqual(float(ped_tr[0]), STREET_PLAZA_PED_PARK_POS[0], places=3)
         self.assertAlmostEqual(float(ped_tr[1]), STREET_PLAZA_PED_PARK_POS[1], places=3)
+        self.assertAlmostEqual(float(ped_tr[2]), 0.0, places=3)
         self.assertAlmostEqual(float(ped_rot[2]), STREET_PLAZA_PED_PARK_YAW_DEG, places=1)
 
     def test_fast_4wd_limits_smooth_75deg_turn_and_yaw_none(self) -> None:
@@ -828,6 +926,38 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         self.assertEqual(ctrl._drive_status, "reached")
         self.assertAlmostEqual(ctrl.wz, 0.0, places=4)
         self.assertLessEqual(math.hypot(ctrl.pose[0] - (-12.0), ctrl.pose[1] - (-4.5)), 0.25)
+
+        # 5. Smooth Pure Pursuit hysteresis (near <0.9m pivots >50 deg, exits <25 deg) & pass_through=True
+        ctrl.teleport_to_pose(stage, -14.0, -4.5, 0.0)
+        gx_near = -14.0 + 0.70 * math.cos(math.radians(65.0))
+        gy_near = -4.5 + 0.70 * math.sin(math.radians(65.0))
+        ctrl.handle_command({"cmd": "drive_to_pose", "x": gx_near, "y": gy_near, "yaw_deg": None, "max_speed_mps": 1.25})
+        ctrl.step(0.05, stage=stage)
+        self.assertAlmostEqual(ctrl.vx, 0.0, places=4, msg="Near-goal error 65 deg (>50 deg) enters in-place pivot")
+        self.assertTrue(ctrl._drive_pivoting)
+        # Keep stepping until hysteresis exits (<25 deg) and robot finishes cleanly
+        for _ in range(40):
+            ctrl.step(0.08, stage=stage)
+            if ctrl._drive_status == "reached":
+                break
+        self.assertEqual(ctrl._drive_status, "reached")
+
+        # pass_through=True glides through intermediate snake waypoint without braking to 0.0
+        ctrl.teleport_to_pose(stage, -16.0, -4.5, 0.0)
+        r_pt = ctrl.handle_command(
+            {"cmd": "drive_to_pose", "x": -13.0, "y": -4.5, "yaw_deg": None, "max_speed_mps": 1.25, "pass_through": True}
+        )
+        self.assertTrue(r_pt["ok"] and r_pt["pass_through"])
+        for _ in range(60):
+            ctrl.step(0.08, stage=stage)
+            if ctrl._drive_status == "reached":
+                break
+        self.assertEqual(ctrl._drive_status, "reached")
+        self.assertGreater(ctrl.vx, 0.30, "pass_through=True must keep forward cruise speed without braking to 0")
+        # If no follow-up waypoint arrives, brief coast window safely decays speed back to 0
+        for _ in range(5):
+            ctrl.step(0.08, stage=stage)
+        self.assertAlmostEqual(ctrl.vx, 0.0, places=4)
 
     def test_camera_http_server_dual_channels_and_health(self) -> None:
         srv = CleanerCameraHttpServer(host="127.0.0.1", port=0, fps=10.0)

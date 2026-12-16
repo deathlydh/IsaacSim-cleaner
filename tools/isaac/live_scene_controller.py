@@ -65,7 +65,7 @@ DEFAULT_HTTP_PORT = 8765
 
 VALID_LIGHTING_PRESETS = ("day", "dusk", "night")
 VALID_SITES = ("street_plaza", "campus_hall")
-STREET_PLAZA_PED_PARK_POS: tuple[float, float, float] = (-1.2, 12.6, 0.0)
+STREET_PLAZA_PED_PARK_POS: tuple[float, float, float] = (-7.2, 12.2, 0.0)
 STREET_PLAZA_PED_PARK_YAW_DEG: float = -90.0
 LOCKED_COMMANDS = (
     "ping",
@@ -585,10 +585,24 @@ class LiveCleanerController:
     SKID_STEER_HALF_TRACK_M: float = 0.56
     MAX_VX_MPS: float = 1.85
     MAX_WZ_RPS: float = 2.40
-    TURN_IN_PLACE_ERR_DEG: float = 75.0
+    TURN_IN_PLACE_ERR_DEG: float = 72.0
+    TURN_IN_PLACE_NEAR_ERR_DEG: float = 50.0
+    TURN_IN_PLACE_NEAR_DIST_M: float = 0.90
+    TURN_IN_PLACE_EXIT_DEG: float = 25.0
     MAX_WHEEL_JOINT_VEL_DEG_S: float = 1800.0
-    BLADE_FORWARD_OFFSET_M: float = 0.75
-    BLADE_CLEAR_RADIUS_M: float = 1.05
+    SNOW_CUT_MIN_VX_MPS: float = 0.08
+    SNOW_BUCKET_X_MIN_M: float = 0.45
+    SNOW_BUCKET_X_MAX_M: float = 1.08
+    SNOW_BUCKET_HALF_WIDTH_M: float = 0.49
+    SNOW_BUCKET_SHOULDER_WIDTH_M: float = 0.25
+    SNOW_THROW_DIST_M: float = 3.20
+    SNOW_THROW_SIGMA_M: float = 0.65
+    SNOW_THROW_FLUFF_FACTOR: float = 1.35
+    SNOW_PILE_MAX_Z_M: float = 0.55
+    SNOW_EJECTA_TAIL_S: float = 0.25
+    SNOW_FLUSH_INTERVAL_S: float = 0.11
+    CHUTE_MOUNT_LOCAL_XYZ: tuple[float, float, float] = (0.68, -0.22, 0.48)
+    CHUTE_NOZZLE_OFFSET_LOCAL_XYZ: tuple[float, float, float] = (0.12, 0.0, 0.52)
     LIDAR_NUM_RAYS: int = 90
     LIDAR_MIN_RANGE_M: float = 0.25
     LIDAR_MAX_RANGE_M: float = 20.0
@@ -636,7 +650,6 @@ class LiveCleanerController:
         self.cleaning_mode: str = "idle"
         self.cleaning_requested_active: bool = False
         self._last_attachment_active: bool = False
-        self._last_plume_visible: bool | None = None
         self.chute_angle_deg: float = 35.0
         self.led_color: str = "blue"
         self.estop_active: bool = False
@@ -645,16 +658,45 @@ class LiveCleanerController:
         self._wheel_angle_left_deg: float = 0.0
         self._wheel_angle_right_deg: float = 0.0
 
-        # Indexed clearable 3D snow blanket tiles (`/World/SnowBlanket/*`)
-        self._snow_tiles: list[dict[str, Any]] = []
-        self._snow_cleared_count: int = 0
+        # Deformable 3D Snow Heightfield (`/World/SnowField/Surface`) & Ballistic Ejecta Particles
+        self._snow_nx: int = 0
+        self._snow_ny: int = 0
+        self._snow_step_m: float = 0.25
+        self._snow_x_min: float = -20.0
+        self._snow_y_min: float = -14.0
+        self._snow_cleared_z: float = -0.025
+        self._snow_X: np.ndarray | None = None
+        self._snow_Y: np.ndarray | None = None
+        self._snow_H0: np.ndarray | None = None
+        self._snow_H: np.ndarray | None = None
+        self._snow_initial_mask: np.ndarray | None = None
+        self._snow_initial_count: int = 0
+        self._snow_points_buf: np.ndarray | None = None
+        self._snow_normals_buf: np.ndarray | None = None
+        self._snow_no_deposit_mask: np.ndarray | None = None
+        self._snow_cut_m3: float = 0.0
+        self._piles_m3: float = 0.0
+        self._snow_dirty: bool = False
+        self._snow_dirty_bbox: tuple[int, int, int, int] | None = None
+        self._snow_flush_interval_s: float = self.SNOW_FLUSH_INTERVAL_S
+        self._snow_flush_accum_s: float = 0.0
+        self._last_snow_cut_elapsed_s: float = 999.0
+        self._ejecta_count: int = 72
+        self._ejecta_visible: bool = False
+        self._ejecta_phase_s: float = 0.0
+        self._ejecta_last_land_xyz: tuple[float, float, float] | None = None
+        self._init_ejecta_seeds(self._ejecta_count)
 
-        # Closed-loop drive_to_pose controller state (no instant teleportation)
+        # Closed-loop Pure Pursuit `drive_to_pose` controller state (no instant teleportation)
         self._drive_goal: tuple[float, float, float | None] | None = None
         self._drive_status: str = "idle"  # idle|driving|reached|obstacle_waiting|manual|estop
         self._drive_max_speed_mps: float = 1.25
         self._drive_pos_tol_m: float = 0.22
         self._drive_yaw_tol_deg: float = 10.0
+        self._drive_pass_through: bool = False
+        self._drive_pivoting: bool = False
+        self._pass_through_coast_s: float = 0.0
+        self._pass_through_coast_vx: float = 0.0
         self._drive_prev_heading_err: float | None = None
 
         # 360-degree 90-ray LiDAR cache
@@ -694,6 +736,45 @@ class LiveCleanerController:
         if stage is not None:
             self._sync_from_stage(stage)
 
+    def _init_ejecta_seeds(self, count: int) -> None:
+        n = max(1, int(count))
+        rng = np.random.default_rng(202604)
+        self._ejecta_count = n
+        self._ejecta_u0 = (np.arange(n, dtype=np.float32) + rng.uniform(-0.35, 0.35, size=n).astype(np.float32)) / float(n)
+        self._ejecta_u0 = np.mod(self._ejecta_u0, 1.0)
+        self._ejecta_speed_mul = rng.uniform(0.90, 1.12, size=n).astype(np.float32)
+        self._ejecta_lat_seed = rng.normal(0.0, 0.45, size=n).astype(np.float32)
+        self._ejecta_lat_seed = np.clip(self._ejecta_lat_seed, -1.0, 1.0)
+        self._ejecta_vert_seed = rng.normal(0.0, 0.40, size=n).astype(np.float32)
+        self._ejecta_vert_seed = np.clip(self._ejecta_vert_seed, -0.85, 0.85)
+        self._ejecta_lon_seed = rng.uniform(-0.5, 0.5, size=n).astype(np.float32)
+        self._ejecta_size_seed = rng.uniform(0.0, 1.0, size=n).astype(np.float32)
+        self._ejecta_tumble_axis = rng.normal(0.0, 1.0, size=(n, 3)).astype(np.float32)
+        norms = np.maximum(1e-6, np.linalg.norm(self._ejecta_tumble_axis, axis=1, keepdims=True))
+        self._ejecta_tumble_axis /= norms
+        self._ejecta_tumble_rate = rng.uniform(4.0, 10.0, size=n).astype(np.float32)
+
+    def _clear_snow_field_buffers(self) -> None:
+        self._snow_nx = 0
+        self._snow_ny = 0
+        self._snow_X = None
+        self._snow_Y = None
+        self._snow_H0 = None
+        self._snow_H = None
+        self._snow_initial_mask = None
+        self._snow_initial_count = 0
+        self._snow_points_buf = None
+        self._snow_normals_buf = None
+        self._snow_no_deposit_mask = None
+        self._snow_cut_m3 = 0.0
+        self._piles_m3 = 0.0
+        self._snow_dirty = False
+        self._snow_dirty_bbox = None
+        self._snow_flush_accum_s = 0.0
+        self._last_snow_cut_elapsed_s = 999.0
+        self._ejecta_visible = False
+        self._ejecta_last_land_xyz = None
+
     def set_site_switch_callback(self, callback: Callable[[str], Any] | None) -> None:
         with self._lock:
             self._site_switch_callback = callback
@@ -704,6 +785,10 @@ class LiveCleanerController:
             self._switching_stage = True
             self._drive_goal = None
             self._drive_status = "idle"
+            self._drive_pass_through = False
+            self._drive_pivoting = False
+            self._pass_through_coast_s = 0.0
+            self._pass_through_coast_vx = 0.0
             self._cmd_vx = 0.0
             self._cmd_wz = 0.0
             self.vx = 0.0
@@ -711,9 +796,7 @@ class LiveCleanerController:
             self._prev_physx_pose = None
             self._ped_running = False
             self._ped_sampler = None
-            self._snow_tiles = []
-            self._snow_cleared_count = 0
-            self._last_plume_visible = None
+            self._clear_snow_field_buffers()
             self._explicit_stage = None
 
     def end_stage_switch(self, new_stage: Any | None = None) -> None:
@@ -744,14 +827,16 @@ class LiveCleanerController:
             self._prev_physx_pose = None
             self._drive_goal = None
             self._drive_status = "idle"
+            self._drive_pass_through = False
+            self._drive_pivoting = False
+            self._pass_through_coast_s = 0.0
+            self._pass_through_coast_vx = 0.0
             self._cmd_vx = 0.0
             self._cmd_wz = 0.0
             self.vx = 0.0
             self.wz = 0.0
             self._last_lidar_pose = None
-            self._snow_tiles = []
-            self._snow_cleared_count = 0
-            self._last_plume_visible = None
+            self._clear_snow_field_buffers()
             if stage is not None:
                 self._sync_from_stage(stage)
 
@@ -849,99 +934,557 @@ class LiveCleanerController:
             self._ped_pos = list(STREET_PLAZA_PED_PARK_POS)
             self._ped_yaw_deg = STREET_PLAZA_PED_PARK_YAW_DEG
 
-        self._index_snow_blanket(stage)
+        self._load_snow_heightfield(stage)
         self._apply_cleaning_deck_visuals(stage, attachment_active=self._compute_module_status()["attachment_active"])
 
-    def _index_snow_blanket(self, stage: Any) -> int:
-        """Index all `/World/SnowBlanket/*` tile prim paths, world `(x, y)` centers, and cleared status."""
-        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
-        tiles: list[dict[str, Any]] = []
-        cleared_cnt = 0
-        blanket = stage.GetPrimAtPath("/World/SnowBlanket") if stage is not None else None
-        if blanket and blanket.IsValid():
-            for child in blanket.GetChildren():
-                cx: float | None = None
-                cy: float | None = None
-                cxy_attr = child.GetAttribute("cleaner:centerXY")
-                if cxy_attr and cxy_attr.Get() is not None:
-                    v = cxy_attr.Get()
-                    cx, cy = float(v[0]), float(v[1])
-                else:
-                    try:
-                        tr, *_ = UsdGeom.XformCommonAPI(child).GetXformVectors(0)
-                        cx, cy = float(tr[0]), float(tr[1])
-                    except Exception:
-                        try:
-                            mat = UsdGeom.Xformable(child).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
-                            tr = mat.ExtractTranslation()
-                            cx, cy = float(tr[0]), float(tr[1])
-                        except Exception:
-                            continue
-                c_attr = child.GetAttribute("cleaner:cleared")
-                is_cleared = bool(c_attr.Get()) if c_attr and c_attr.Get() is not None else False
-                if not is_cleared:
-                    try:
-                        if UsdGeom.Imageable(child).ComputeVisibility() == UsdGeom.Tokens.invisible:
-                            is_cleared = True
-                    except Exception:
-                        pass
-                if is_cleared:
-                    cleared_cnt += 1
-                tiles.append(
-                    {
-                        "path": str(child.GetPath()),
-                        "x": float(cx),
-                        "y": float(cy),
-                        "cleared": bool(is_cleared),
-                    }
-                )
-        self._snow_tiles = tiles
-        self._snow_cleared_count = cleared_cnt
-        return len(tiles)
+    # ------------------------------------------------------------------
+    # Deformable 3D Snow Heightfield (`/World/SnowField/Surface`) &
+    # Ballistic Ejecta Particles (`/World/SnowField/EjectaParticles`)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _compute_full_heightfield_normals(height_grid: np.ndarray, step_m: float) -> np.ndarray:
+        dH_dy, dH_dx = np.gradient(height_grid.astype(np.float32, copy=False), float(step_m))
+        inv_len = 1.0 / np.sqrt(dH_dx * dH_dx + dH_dy * dH_dy + 1.0)
+        normals = np.empty((height_grid.shape[0], height_grid.shape[1], 3), dtype=np.float32)
+        normals[:, :, 0] = -dH_dx * inv_len
+        normals[:, :, 1] = -dH_dy * inv_len
+        normals[:, :, 2] = inv_len
+        return normals
+
+    def _load_snow_heightfield(self, stage: Any) -> int:
+        """Load `/World/SnowField/Surface` heightfield & `/World/SnowField/EjectaParticles` metadata."""
+        _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
+        self._clear_snow_field_buffers()
+        if stage is None:
+            return 0
+        surf_prim = stage.GetPrimAtPath("/World/SnowField/Surface")
+        if not surf_prim or not surf_prim.IsValid():
+            return 0
+        mesh = UsdGeom.Mesh(surf_prim)
+        pts_attr = mesh.GetPointsAttr().Get()
+        if pts_attr is None:
+            return 0
+        pts_np = np.asarray(pts_attr, dtype=np.float32)
+        nx_attr = surf_prim.GetAttribute("cleaner:nx")
+        ny_attr = surf_prim.GetAttribute("cleaner:ny")
+        step_attr = surf_prim.GetAttribute("cleaner:stepM")
+        xmin_attr = surf_prim.GetAttribute("cleaner:xMin")
+        ymin_attr = surf_prim.GetAttribute("cleaner:yMin")
+        cz_attr = surf_prim.GetAttribute("cleaner:clearedZ")
+        nx = int(nx_attr.Get()) if (nx_attr and nx_attr.Get() is not None) else 161
+        ny = int(ny_attr.Get()) if (ny_attr and ny_attr.Get() is not None) else 113
+        if pts_np.shape != (nx * ny, 3):
+            return 0
+        step_m = float(step_attr.Get()) if (step_attr and step_attr.Get() is not None) else 0.25
+        x_min = float(xmin_attr.Get()) if (xmin_attr and xmin_attr.Get() is not None) else float(pts_np[0, 0])
+        y_min = float(ymin_attr.Get()) if (ymin_attr and ymin_attr.Get() is not None) else float(pts_np[0, 1])
+        cleared_z = float(cz_attr.Get()) if (cz_attr and cz_attr.Get() is not None) else -0.025
+
+        grid3 = pts_np.reshape(ny, nx, 3)
+        self._snow_nx = nx
+        self._snow_ny = ny
+        self._snow_step_m = step_m
+        self._snow_x_min = x_min
+        self._snow_y_min = y_min
+        self._snow_cleared_z = cleared_z
+        self._snow_X = np.ascontiguousarray(grid3[:, :, 0], dtype=np.float32)
+        self._snow_Y = np.ascontiguousarray(grid3[:, :, 1], dtype=np.float32)
+        self._snow_H0 = np.ascontiguousarray(grid3[:, :, 2], dtype=np.float32)
+        self._snow_H = self._snow_H0.copy()
+        self._snow_initial_mask = self._snow_H0 > 0.02
+        self._snow_initial_count = int(np.count_nonzero(self._snow_initial_mask))
+        self._snow_points_buf = np.ascontiguousarray(pts_np.copy(), dtype=np.float32)
+
+        nrm_attr = mesh.GetNormalsAttr().Get()
+        if nrm_attr is not None and len(nrm_attr) == nx * ny:
+            self._snow_normals_buf = np.array(nrm_attr, dtype=np.float32, copy=True).reshape(ny, nx, 3)
+        else:
+            self._snow_normals_buf = self._compute_full_heightfield_normals(self._snow_H, step_m)
+
+        # Build no-deposit mask protecting DOCK_WINTER, EntranceLanding/EntranceStep, parked Pedestrian01, and outer rim
+        X, Y = self._snow_X, self._snow_Y
+        no_dep = (X < -19.25) | (X > 19.25) | (Y < -13.25) | (Y > 13.25)
+        site_cfg = self._load_site_cfg(self.site_id)
+        dock = site_cfg.get("dock_station", {})
+        if "x" in dock and "y" in dock:
+            dx, dy = float(dock["x"]), float(dock["y"])
+            no_dep |= np.hypot(X - dx, Y - dy) <= 3.15
+            ax = float(dock.get("approach_x", dx + 2.4))
+            ay = float(dock.get("approach_y", dy))
+            no_dep |= np.hypot(X - ax, Y - ay) <= 1.95
+        # Protect campus entrance portico landing & steps (`x in [-4.4, 2.0], y >= 12.2`) and parked pedestrian
+        no_dep |= (X >= -4.4) & (X <= 2.0) & (Y >= 12.2)
+        no_dep |= np.hypot(X - self._ped_park_pos[0], Y - self._ped_park_pos[1]) <= 0.95
+        self._snow_no_deposit_mask = no_dep
+
+        # Sync EjectaParticles count if present
+        ej_prim = stage.GetPrimAtPath("/World/SnowField/EjectaParticles")
+        if ej_prim and ej_prim.IsValid():
+            cnt_attr = ej_prim.GetAttribute("cleaner:particleCount")
+            if cnt_attr and cnt_attr.Get():
+                c_val = int(cnt_attr.Get())
+                if c_val != self._ejecta_count:
+                    self._init_ejecta_seeds(c_val)
+            self._hide_ejecta_particles(stage, force=True)
+
+        return self._snow_initial_count
 
     def _snow_blanket_summary(self) -> dict[str, Any]:
-        total = len(self._snow_tiles)
-        cleared = int(self._snow_cleared_count)
-        pct = round((100.0 * cleared / total), 2) if total > 0 else 0.0
-        return {"total": total, "cleared": cleared, "pct": pct}
+        total = int(self._snow_initial_count)
+        if self._snow_H is not None and self._snow_initial_mask is not None and total > 0:
+            cleared = int(np.count_nonzero(self._snow_initial_mask & (self._snow_H <= 0.01)))
+            pct = round((100.0 * cleared / total), 2)
+        else:
+            cleared = 0
+            pct = 0.0
+        return {
+            "total": total,
+            "cleared": cleared,
+            "pct": pct,
+            "snow_cut_m3": round(float(self._snow_cut_m3), 4),
+            "piles_m3": round(float(self._piles_m3), 4),
+        }
 
-    def _clear_snow_blanket_under_blade(self, stage: Any) -> int:
-        """Hide visible `/World/SnowBlanket/*` tiles swept by CleanBot's front plow/auger blade."""
+    def _mark_snow_dirty(self, iy0: int, iy1: int, ix0: int, ix1: int) -> None:
+        self._snow_dirty = True
+        if self._snow_dirty_bbox is None:
+            self._snow_dirty_bbox = (iy0, iy1, ix0, ix1)
+        else:
+            b0, b1, c0, c1 = self._snow_dirty_bbox
+            self._snow_dirty_bbox = (min(b0, iy0), max(b1, iy1), min(c0, ix0), max(c1, ix1))
+
+    def _relax_snow_pile_region(self, iy0: int, iy1: int, ix0: int, ix1: int, *, iterations: int = 2) -> None:
+        """Vectorized local angle-of-repose relaxation so deposited snow forms smooth natural mounds."""
+        if self._snow_H is None:
+            return
+        H = self._snow_H
+        ny, nx = self._snow_ny, self._snow_nx
+        r0 = max(1, iy0)
+        r1 = min(ny - 2, iy1)
+        c0 = max(1, ix0)
+        c1 = min(nx - 2, ix1)
+        if r0 > r1 or c0 > c1:
+            return
+        max_diff = 0.72 * self._snow_step_m  # ~36 deg natural angle of repose
+        no_dep = self._snow_no_deposit_mask
+        for _ in range(iterations):
+            sub = H[r0 : r1 + 1, c0 : c1 + 1]
+            up = H[r0 + 1 : r1 + 2, c0 : c1 + 1]
+            dn = H[r0 - 1 : r1, c0 : c1 + 1]
+            rt = H[r0 : r1 + 1, c0 + 1 : c1 + 2]
+            lt = H[r0 : r1 + 1, c0 - 1 : c1]
+            nb_avg = 0.25 * (up + dn + rt + lt)
+            # Gentle repose transfer when steeper than max_diff
+            excess = np.maximum(0.0, sub - nb_avg - max_diff)
+            delta = 0.22 * excess
+            # Very mild smoothing on raised piles (>0.16 m) for sculpted rounded crests
+            smooth_delta = np.where(sub > 0.16, 0.05 * (nb_avg - sub), 0.0)
+            updated = np.clip(sub - delta + smooth_delta, self._snow_cleared_z, self.SNOW_PILE_MAX_Z_M)
+            preserve = sub < 0.0
+            if no_dep is not None:
+                preserve = preserve | no_dep[r0 : r1 + 1, c0 : c1 + 1]
+            updated = np.where(preserve, sub, updated)
+            H[r0 : r1 + 1, c0 : c1 + 1] = updated
+        self._mark_snow_dirty(max(0, r0 - 1), min(ny - 1, r1 + 1), max(0, c0 - 1), min(nx - 1, c1 + 1))
+
+    def _deposit_snow_gaussian(
+        self,
+        cx: float,
+        cy: float,
+        volume_m3: float,
+        sigma_m: float,
+        *,
+        max_z_m: float = 0.55,
+        keep_clear_track: tuple[float, float, float, float, float] | None = None,
+    ) -> tuple[float, float]:
+        """Deposit real 3D snow volume around `(cx, cy)` as a smooth Gaussian mound; returns `(added_m3, h_center)`."""
+        if self._snow_H is None or self._snow_X is None or self._snow_Y is None or volume_m3 <= 0.0:
+            return (0.0, 0.05)
+        step = self._snow_step_m
+        nx, ny = self._snow_nx, self._snow_ny
+        x_min, y_min = self._snow_x_min, self._snow_y_min
+        r_dep = max(0.9, 3.0 * float(sigma_m))
+
+        ix0 = max(0, int(math.floor((cx - r_dep - x_min) / step)))
+        ix1 = min(nx - 1, int(math.ceil((cx + r_dep - x_min) / step)))
+        iy0 = max(0, int(math.floor((cy - r_dep - y_min) / step)))
+        iy1 = min(ny - 1, int(math.ceil((cy + r_dep - y_min) / step)))
+        if ix0 > ix1 or iy0 > iy1:
+            return (0.0, 0.05)
+
+        sub_X = self._snow_X[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        sub_Y = self._snow_Y[iy0 : iy1 + 1, ix0 : ix1 + 1]
+        sub_H = self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1]
+
+        r2 = (sub_X - float(cx)) ** 2 + (sub_Y - float(cy)) ** 2
+        K = np.exp(-r2 / (2.0 * float(sigma_m) * float(sigma_m))).astype(np.float32)
+        if self._snow_no_deposit_mask is not None:
+            K = np.where(self._snow_no_deposit_mask[iy0 : iy1 + 1, ix0 : ix1 + 1], 0.0, K)
+        if keep_clear_track is not None:
+            trx, try_, tcos, tsin, thw = keep_clear_track
+            tdx = sub_X - trx
+            tdy = sub_Y - try_
+            ty_loc = -tdx * tsin + tdy * tcos
+            K = np.where(np.abs(ty_loc) <= thw, 0.0, K)
+        K_sum = float(np.sum(K))
+        if K_sum <= 1e-6:
+            return (0.0, 0.05)
+
+        dz_scale = float(volume_m3) / (K_sum * step * step)
+        dz = K * dz_scale
+        h_before_pos = np.maximum(0.0, sub_H)
+        # If depositing onto bare cleared cobblestone (H < 0), smoothly emerge above z=0
+        eff_base = np.where(sub_H < 0.0, np.maximum(sub_H, np.minimum(0.0, sub_H + 2.5 * dz)), sub_H)
+        h_after = np.minimum(float(max_z_m), eff_base + dz).astype(np.float32)
+        self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1] = h_after
+        self._mark_snow_dirty(iy0, iy1, ix0, ix1)
+        self._relax_snow_pile_region(iy0, iy1, ix0, ix1, iterations=2)
+
+        h_after_pos = np.maximum(0.0, self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1])
+        added_m3 = float(np.sum(np.maximum(0.0, h_after_pos - h_before_pos))) * (step * step)
+
+        c_ix = max(0, min(nx - 1, int(round((cx - x_min) / step))))
+        c_iy = max(0, min(ny - 1, int(round((cy - y_min) / step))))
+        h_center = float(self._snow_H[c_iy, c_ix])
+        return (added_m3, max(0.05, h_center))
+
+    def _compute_chute_nozzle_world_xyz(self, stage: Any) -> tuple[float, float, float]:
+        """Return world `(x, y, z)` of `ChuteNozzle` via XformCache, or exact kinematic fallback."""
         _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
-        if self.site_id != "street_plaza" or stage is None:
-            return 0
-        if not self._snow_tiles:
-            blanket = stage.GetPrimAtPath("/World/SnowBlanket")
-            if blanket and blanket.IsValid():
-                self._index_snow_blanket(stage)
-            if not self._snow_tiles:
-                return 0
+        if stage is not None:
+            nozzle_prim = stage.GetPrimAtPath(f"{self.robot_path}/CleaningAttachment/DischargeChute/ChuteNozzle")
+            if nozzle_prim and nozzle_prim.IsValid():
+                try:
+                    xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+                    tr = xform_cache.GetLocalToWorldTransform(nozzle_prim).ExtractTranslation()
+                    return (float(tr[0]), float(tr[1]), float(tr[2]))
+                except Exception:
+                    pass
+        rx, ry, yaw_deg = self.pose[0], self.pose[1], self.pose[2]
+        yaw_rad = math.radians(yaw_deg)
+        ca = math.radians(self.chute_angle_deg)
+        mx, my, mz = self.CHUTE_MOUNT_LOCAL_XYZ
+        ox, oy, oz = self.CHUTE_NOZZLE_OFFSET_LOCAL_XYZ
+        lx = mx + ox * math.cos(ca) - oy * math.sin(ca)
+        ly = my + ox * math.sin(ca) + oy * math.cos(ca)
+        lz = mz + oz
+        wx = rx + lx * math.cos(yaw_rad) - ly * math.sin(yaw_rad)
+        wy = ry + lx * math.sin(yaw_rad) + ly * math.cos(yaw_rad)
+        return (wx, wy, lz)
 
-        yaw_rad = math.radians(self.pose[2])
-        x_blade = self.pose[0] + self.BLADE_FORWARD_OFFSET_M * math.cos(yaw_rad)
-        y_blade = self.pose[1] + self.BLADE_FORWARD_OFFSET_M * math.sin(yaw_rad)
-        r2 = self.BLADE_CLEAR_RADIUS_M * self.BLADE_CLEAR_RADIUS_M
-
-        hits = [
-            tile
-            for tile in self._snow_tiles
-            if (not tile["cleared"])
-            and ((tile["x"] - x_blade) ** 2 + (tile["y"] - y_blade) ** 2) <= r2
-        ]
-        if not hits:
-            return 0
-
+    def _hide_ejecta_particles(self, stage: Any, *, force: bool = False) -> None:
+        if not self._ejecta_visible and not force:
+            return
+        self._ejecta_visible = False
+        if stage is None:
+            return
+        _Gf, _Sdf, Usd, UsdGeom, _UsdLux, _UsdPhysics, _UsdShade, _UsdSkel, _UsdUtils, Vt = import_pxr()
+        ej_prim = stage.GetPrimAtPath("/World/SnowField/EjectaParticles")
+        if not ej_prim or not ej_prim.IsValid():
+            return
+        inst = UsdGeom.PointInstancer(ej_prim)
+        parked = np.zeros((self._ejecta_count, 3), dtype=np.float32)
+        parked[:, 2] = -5.0
         with Usd.EditContext(stage, self._session_layer(stage)):
-            for tile in hits:
-                prim = stage.GetPrimAtPath(tile["path"])
-                if prim and prim.IsValid():
-                    UsdGeom.Imageable(prim).MakeInvisible()
-                    c_attr = prim.GetAttribute("cleaner:cleared")
-                    if c_attr:
-                        c_attr.Set(True)
-                tile["cleared"] = True
-                self._snow_cleared_count += 1
-        return len(hits)
+            UsdGeom.Imageable(ej_prim).MakeInvisible()
+            inst.GetPositionsAttr().Set(Vt.Vec3fArray.FromNumpy(parked))
+
+    def _update_ejecta_particles(
+        self,
+        stage: Any,
+        dt: float,
+        nozzle_xyz: tuple[float, float, float],
+        land_xyz: tuple[float, float, float],
+    ) -> None:
+        if stage is None:
+            return
+        Gf, _Sdf, Usd, UsdGeom, _UsdLux, _UsdPhysics, _UsdShade, _UsdSkel, _UsdUtils, Vt = import_pxr()
+        ej_prim = stage.GetPrimAtPath("/World/SnowField/EjectaParticles")
+        if not ej_prim or not ej_prim.IsValid():
+            return
+
+        jet_freq = 2.35 if self.cleaning_mode == "turbo" else 1.85
+        self._ejecta_phase_s = (self._ejecta_phase_s + max(0.0, float(dt)) * jet_freq) % 1000.0
+        u = np.mod(self._ejecta_u0 + self._ejecta_phase_s * self._ejecta_speed_mul, 1.0).astype(np.float32)
+
+        p0 = np.asarray(nozzle_xyz, dtype=np.float32)
+        p1 = np.asarray(land_xyz, dtype=np.float32)
+        pos = p0[None, :] * (1.0 - u[:, None]) + p1[None, :] * u[:, None]
+
+        # Parabolic ballistic arc with +0.85 m apex above the chord
+        arc_z = (4.0 * 0.85 * u * (1.0 - u)).astype(np.float32)
+        pos[:, 2] += arc_z
+
+        # Turbulent fan spread widening from chute nozzle (u=0) toward landing mound (u=1)
+        dx_h = float(p1[0] - p0[0])
+        dy_h = float(p1[1] - p0[1])
+        h_len = math.hypot(dx_h, dy_h) or 1.0
+        fwd_x, fwd_y = dx_h / h_len, dy_h / h_len
+        side_x, side_y = -fwd_y, fwd_x
+        spread = (0.03 + 0.34 * (u ** 1.25)).astype(np.float32)
+        lat = spread * self._ejecta_lat_seed
+        lon = 0.14 * spread * self._ejecta_lon_seed
+        vert = 0.50 * spread * self._ejecta_vert_seed
+        pos[:, 0] += side_x * lat + fwd_x * lon
+        pos[:, 1] += side_y * lat + fwd_y * lon
+        pos[:, 2] = np.maximum(0.02, pos[:, 2] + vert)
+
+        # Clump scales in [0.028, 0.062] m (larger as the snow jet disperses)
+        r_clump = np.clip(0.028 + 0.024 * (u ** 0.75) + 0.010 * self._ejecta_size_seed, 0.028, 0.062).astype(np.float32)
+        scales = np.empty((self._ejecta_count, 3), dtype=np.float32)
+        scales[:, 0] = r_clump
+        scales[:, 1] = r_clump * 0.92
+        scales[:, 2] = r_clump * 0.86
+
+        # Tumbling clump orientations
+        ang = (u * self._ejecta_tumble_rate).astype(np.float32)
+        half = 0.5 * ang
+        c_h = np.cos(half)
+        s_h = np.sin(half)
+        quats = [
+            Gf.Quath(
+                float(c_h[i]),
+                float(self._ejecta_tumble_axis[i, 0] * s_h[i]),
+                float(self._ejecta_tumble_axis[i, 1] * s_h[i]),
+                float(self._ejecta_tumble_axis[i, 2] * s_h[i]),
+            )
+            for i in range(self._ejecta_count)
+        ]
+
+        bmin = pos.min(axis=0) - 0.12
+        bmax = pos.max(axis=0) + 0.12
+        inst = UsdGeom.PointInstancer(ej_prim)
+        with Usd.EditContext(stage, self._session_layer(stage)):
+            UsdGeom.Imageable(ej_prim).MakeVisible()
+            inst.GetPositionsAttr().Set(Vt.Vec3fArray.FromNumpy(pos))
+            inst.GetScalesAttr().Set(Vt.Vec3fArray.FromNumpy(scales))
+            inst.GetOrientationsAttr().Set(Vt.QuathArray(quats))
+            inst.GetExtentAttr().Set(
+                Vt.Vec3fArray([
+                    Gf.Vec3f(float(bmin[0]), float(bmin[1]), float(bmin[2])),
+                    Gf.Vec3f(float(bmax[0]), float(bmax[1]), float(bmax[2])),
+                ])
+            )
+        self._ejecta_visible = True
+
+    def _flush_snow_heightfield_to_usd(self, stage: Any, *, full_normals: bool = False) -> bool:
+        """Vectorized batched flush of modified heightfield points & local normals to USD session layer."""
+        if stage is None or self._snow_H is None or self._snow_points_buf is None or self._snow_normals_buf is None:
+            return False
+        if not self._snow_dirty and not full_normals:
+            return False
+        Gf, _Sdf, Usd, UsdGeom, _UsdLux, _UsdPhysics, _UsdShade, _UsdSkel, _UsdUtils, Vt = import_pxr()
+        surf_prim = stage.GetPrimAtPath("/World/SnowField/Surface")
+        if not surf_prim or not surf_prim.IsValid():
+            return False
+
+        H = self._snow_H
+        nx, ny, step = self._snow_nx, self._snow_ny, self._snow_step_m
+        self._snow_points_buf[:, 2] = H.ravel()
+
+        if full_normals or self._snow_dirty_bbox is None:
+            self._snow_normals_buf = self._compute_full_heightfield_normals(H, step)
+        else:
+            iy0, iy1, ix0, ix1 = self._snow_dirty_bbox
+            r0 = max(0, iy0 - 1)
+            r1 = min(ny - 1, iy1 + 1)
+            c0 = max(0, ix0 - 1)
+            c1 = min(nx - 1, ix1 + 1)
+
+            cols = np.arange(c0, c1 + 1, dtype=np.int32)
+            c_left = np.maximum(0, cols - 1)
+            c_right = np.minimum(nx - 1, cols + 1)
+            dx_span = np.maximum(1e-5, (c_right - c_left) * step).astype(np.float32)[None, :]
+            dH_dx = (H[r0 : r1 + 1, c_right] - H[r0 : r1 + 1, c_left]) / dx_span
+
+            rows = np.arange(r0, r1 + 1, dtype=np.int32)
+            r_down = np.maximum(0, rows - 1)
+            r_up = np.minimum(ny - 1, rows + 1)
+            dy_span = np.maximum(1e-5, (r_up - r_down) * step).astype(np.float32)[:, None]
+            dH_dy = (H[r_up, c0 : c1 + 1] - H[r_down, c0 : c1 + 1]) / dy_span
+
+            inv_len = 1.0 / np.sqrt(dH_dx * dH_dx + dH_dy * dH_dy + 1.0)
+            n_sub = self._snow_normals_buf[r0 : r1 + 1, c0 : c1 + 1]
+            n_sub[:, :, 0] = -dH_dx * inv_len
+            n_sub[:, :, 1] = -dH_dy * inv_len
+            n_sub[:, :, 2] = inv_len
+
+        mesh = UsdGeom.Mesh(surf_prim)
+        z_min = float(np.min(H))
+        z_max = max(0.60, float(np.max(H)))
+        x_max = self._snow_x_min + (nx - 1) * step
+        y_max = self._snow_y_min + (ny - 1) * step
+        with Usd.EditContext(stage, self._session_layer(stage)):
+            mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(self._snow_points_buf))
+            mesh.GetNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(self._snow_normals_buf.reshape(-1, 3)))
+            mesh.GetExtentAttr().Set(
+                Vt.Vec3fArray([
+                    Gf.Vec3f(float(self._snow_x_min), float(self._snow_y_min), z_min),
+                    Gf.Vec3f(float(x_max), float(y_max), z_max),
+                ])
+            )
+        self._snow_dirty = False
+        self._snow_dirty_bbox = None
+        self._snow_flush_accum_s = 0.0
+        return True
+
+    def _step_snow_heightfield_and_ejecta(self, stage: Any, dt: float, *, att_active: bool) -> float:
+        """Carve snow track under front bucket, deposit real 3D snow piles / berms, and animate ejecta stream.
+
+        Strict forward-motion interlock: snow is cut and thrown ONLY when `att_active == True`
+        AND the robot is moving forward (`self.vx > 0.08 m/s`). Turning in place (`vx <= 0.08`)
+        or standing still cuts 0 snow, grows 0 piles, and immediately hides `EjectaParticles`.
+        """
+        if self.site_id != "street_plaza" or stage is None:
+            self._hide_ejecta_particles(stage)
+            return 0.0
+        if self._snow_H is None:
+            if stage.GetPrimAtPath("/World/SnowField/Surface").IsValid():
+                self._load_snow_heightfield(stage)
+            if self._snow_H is None:
+                self._hide_ejecta_particles(stage)
+                return 0.0
+
+        forward_clearing = bool(
+            att_active
+            and self.attachment_type == "snow_plow_auger"
+            and self.cleaning_mode in ("snow_plow", "snow_blower", "turbo")
+            and self.vx > self.SNOW_CUT_MIN_VX_MPS
+        )
+        if not forward_clearing:
+            self._last_snow_cut_elapsed_s = 999.0
+            self._hide_ejecta_particles(stage)
+            if self._snow_dirty:
+                self._flush_snow_heightfield_to_usd(stage)
+            return 0.0
+
+        rx, ry, yaw_deg = self.pose[0], self.pose[1], self.pose[2]
+        yaw_rad = math.radians(yaw_deg)
+        cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
+        step = self._snow_step_m
+        nx, ny = self._snow_nx, self._snow_ny
+        x_min, y_min = self._snow_x_min, self._snow_y_min
+        cleared_z = self._snow_cleared_z
+
+        # Local grid sub-window covering front bucket [0.45..1.08] x [-0.74..0.74]
+        bx = rx + 0.765 * cos_y
+        by = ry + 0.765 * sin_y
+        r_win = 1.25
+        ix0 = max(0, int(math.floor((bx - r_win - x_min) / step)))
+        ix1 = min(nx - 1, int(math.ceil((bx + r_win - x_min) / step)))
+        iy0 = max(0, int(math.floor((by - r_win - y_min) / step)))
+        iy1 = min(ny - 1, int(math.ceil((by + r_win - y_min) / step)))
+
+        dV = 0.0
+        if ix0 <= ix1 and iy0 <= iy1:
+            sub_X = self._snow_X[iy0 : iy1 + 1, ix0 : ix1 + 1]
+            sub_Y = self._snow_Y[iy0 : iy1 + 1, ix0 : ix1 + 1]
+            sub_H = self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1]
+
+            dx = sub_X - rx
+            dy = sub_Y - ry
+            x_loc = dx * cos_y + dy * sin_y
+            y_loc = -dx * sin_y + dy * cos_y
+            abs_y = np.abs(y_loc)
+
+            in_x = (x_loc >= self.SNOW_BUCKET_X_MIN_M) & (x_loc <= self.SNOW_BUCKET_X_MAX_M)
+            has_snow = sub_H > 0.0
+            hw = self.SNOW_BUCKET_HALF_WIDTH_M
+            sh_w = self.SNOW_BUCKET_SHOULDER_WIDTH_M
+            center_mask = in_x & (abs_y <= hw) & has_snow
+            shoulder_mask = in_x & (abs_y > hw) & (abs_y <= (hw + sh_w)) & has_snow
+
+            if np.any(center_mask) or np.any(shoulder_mask):
+                h_old_pos = np.maximum(0.0, sub_H)
+                h_updated = sub_H.copy()
+                h_updated[center_mask] = cleared_z
+                if np.any(shoulder_mask):
+                    u_sh = (abs_y[shoulder_mask] - hw) / max(1e-4, sh_w)
+                    s_sh = u_sh * u_sh * (3.0 - 2.0 * u_sh)
+                    h_sh = cleared_z + s_sh * (sub_H[shoulder_mask] - cleared_z)
+                    h_updated[shoulder_mask] = np.minimum(sub_H[shoulder_mask], h_sh)
+                h_new_pos = np.maximum(0.0, h_updated)
+                dV = float(np.sum(np.maximum(0.0, h_old_pos - h_new_pos))) * (step * step)
+                self._snow_H[iy0 : iy1 + 1, ix0 : ix1 + 1] = h_updated
+                self._mark_snow_dirty(iy0, iy1, ix0, ix1)
+                self._snow_cut_m3 += dV
+
+        # Compute landing coordinates for snow_blower / turbo
+        throw_ang = yaw_rad + math.radians(self.chute_angle_deg)
+        x_land = max(-19.2, min(19.2, rx + self.SNOW_THROW_DIST_M * math.cos(throw_ang)))
+        y_land = max(-13.2, min(13.2, ry + self.SNOW_THROW_DIST_M * math.sin(throw_ang)))
+        # Keep landing center off EntranceLanding & DOCK_WINTER pad
+        if -4.5 <= x_land <= 2.1 and y_land > 12.0:
+            y_land = 11.95
+        site_cfg = self._load_site_cfg(self.site_id)
+        dock = site_cfg.get("dock_station", {})
+        if "x" in dock and "y" in dock:
+            ddx = x_land - float(dock["x"])
+            ddy = y_land - float(dock["y"])
+            ddist = math.hypot(ddx, ddy)
+            if ddist < 3.25:
+                scale_push = 3.45 / max(0.05, ddist)
+                x_land = max(-19.2, min(19.2, float(dock["x"]) + ddx * scale_push))
+                y_land = max(-13.2, min(13.2, float(dock["y"]) + ddy * scale_push))
+
+        if dV > 1e-4:
+            self._last_snow_cut_elapsed_s = 0.0
+            if self.cleaning_mode in ("snow_blower", "turbo"):
+                added_m3, h_land = self._deposit_snow_gaussian(
+                    x_land,
+                    y_land,
+                    dV * self.SNOW_THROW_FLUFF_FACTOR,
+                    self.SNOW_THROW_SIGMA_M,
+                    max_z_m=self.SNOW_PILE_MAX_Z_M,
+                )
+                self._piles_m3 += added_m3
+                self._ejecta_last_land_xyz = (x_land, y_land, max(0.05, h_land))
+            elif self.cleaning_mode == "snow_plow":
+                # Push cut snow into real lateral berms alongside the plow track (y_local ~ ±0.78 m)
+                total_berm_vol = dV * 1.30
+                if abs(self.chute_angle_deg) > 10.0:
+                    pref_sign = 1.0 if self.chute_angle_deg > 0.0 else -1.0
+                    sides = ((pref_sign * 0.78, 0.70), (-pref_sign * 0.78, 0.30))
+                else:
+                    sides = ((0.78, 0.50), (-0.78, 0.50))
+                track_guard = (rx, ry, cos_y, sin_y, self.SNOW_BUCKET_HALF_WIDTH_M + 0.03)
+                for y_side, frac in sides:
+                    bx_side = max(-19.2, min(19.2, rx + 0.65 * cos_y - y_side * sin_y))
+                    by_side = max(-13.2, min(13.2, ry + 0.65 * sin_y + y_side * cos_y))
+                    added_side, _ = self._deposit_snow_gaussian(
+                        bx_side,
+                        by_side,
+                        total_berm_vol * frac,
+                        0.24,
+                        max_z_m=0.48,
+                        keep_clear_track=track_guard,
+                    )
+                    self._piles_m3 += added_side
+        else:
+            self._last_snow_cut_elapsed_s += max(0.0, float(dt))
+
+        # Animate or hide ballistic snow ejecta particles
+        show_ejecta = bool(
+            self.cleaning_mode in ("snow_blower", "turbo")
+            and self._last_snow_cut_elapsed_s <= self.SNOW_EJECTA_TAIL_S
+        )
+        if show_ejecta:
+            nozzle_xyz = self._compute_chute_nozzle_world_xyz(stage)
+            if self._ejecta_last_land_xyz is not None:
+                land_xyz = self._ejecta_last_land_xyz
+            else:
+                c_ix = max(0, min(nx - 1, int(round((x_land - x_min) / step))))
+                c_iy = max(0, min(ny - 1, int(round((y_land - y_min) / step))))
+                land_xyz = (x_land, y_land, max(0.05, float(self._snow_H[c_iy, c_ix])))
+            self._update_ejecta_particles(stage, dt, nozzle_xyz, land_xyz)
+        else:
+            self._hide_ejecta_particles(stage)
+
+        # Batched ~9 Hz USD heightfield flush (only when dirty!)
+        self._snow_flush_accum_s += max(0.0, float(dt))
+        if self._snow_dirty and self._snow_flush_accum_s >= self._snow_flush_interval_s:
+            self._flush_snow_heightfield_to_usd(stage)
+        return dV
 
     def _session_layer(self, stage: Any) -> Any:
         return stage.GetSessionLayer() or stage.GetRootLayer()
@@ -1063,6 +1606,10 @@ class LiveCleanerController:
         with self._lock:
             self._drive_goal = None
             self._drive_status = "idle"
+            self._drive_pass_through = False
+            self._drive_pivoting = False
+            self._pass_through_coast_s = 0.0
+            self._pass_through_coast_vx = 0.0
             self._cmd_vx = 0.0
             self._cmd_wz = 0.0
             self.vx = 0.0
@@ -1071,6 +1618,7 @@ class LiveCleanerController:
             if stage is not None:
                 self._apply_wheel_drives(stage, 0.0, 0.0)
                 self._apply_robot_pose_kinematic(stage, x, y, yaw_deg)
+                self._hide_ejecta_particles(stage)
             else:
                 self.pose = [round(float(x), 4), round(float(y), 4), round(_wrap_angle_deg(yaw_deg), 2)]
 
@@ -1086,23 +1634,6 @@ class LiveCleanerController:
                 ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
                 op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
                 op.Set(float(self.chute_angle_deg))
-
-            # 3D SnowThrowPlume visibility: strictly ON only when snow_blower/turbo AND base moving (interlock)
-            plume = stage.GetPrimAtPath(f"{att_path}/DischargeChute/SnowThrowPlume")
-            show_plume = bool(
-                eff_active
-                and self.attachment_type == "snow_plow_auger"
-                and self.cleaning_mode in ("snow_blower", "turbo")
-            )
-            if plume and plume.IsValid():
-                plume_img = UsdGeom.Imageable(plume)
-                if show_plume:
-                    plume_img.MakeVisible()
-                else:
-                    plume_img.MakeInvisible()
-                self._last_plume_visible = show_plume
-            else:
-                self._last_plume_visible = None
 
             # Raise/lower PlowBlade strictly gated by hardware interlock (attachment_active)
             blade = stage.GetPrimAtPath(f"{att_path}/PlowBlade")
@@ -1128,6 +1659,17 @@ class LiveCleanerController:
                     ops = [op for op in xf.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeRotateZ]
                     op = ops[0] if ops else xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble)
                     op.Set(float((sign * self._brush_angle_deg) % 360.0))
+
+        # Immediately extinguish ballistic ejecta if forward-motion snow blower interlock is broken
+        can_eject = bool(
+            eff_active
+            and self.attachment_type == "snow_plow_auger"
+            and self.cleaning_mode in ("snow_blower", "turbo")
+            and self.vx > self.SNOW_CUT_MIN_VX_MPS
+        )
+        if not can_eject:
+            self._last_snow_cut_elapsed_s = 999.0
+            self._hide_ejecta_particles(stage)
 
     # ------------------------------------------------------------------
     # 360-Degree 90-Ray LiDAR (PhysX raycast in Kit + geometric fallback)
@@ -1450,54 +1992,75 @@ class LiveCleanerController:
             # 3. Refresh 360-degree 90-ray LiDAR scan
             scan = self.compute_lidar_scan(st)
 
-            # 4. Closed-loop P/PD controller for `drive_to_pose` (or direct velocity control)
+            # 4. Smooth Pure Pursuit controller for `drive_to_pose` (or direct velocity control)
             if self.estop_active:
                 self._cmd_vx = 0.0
                 self._cmd_wz = 0.0
                 self.vx = 0.0
                 self.wz = 0.0
                 self._drive_goal = None
+                self._drive_pass_through = False
+                self._drive_pivoting = False
+                self._pass_through_coast_s = 0.0
+                self._pass_through_coast_vx = 0.0
                 self._drive_status = "estop"
                 self._apply_wheel_drives(st, 0.0, 0.0, use_skid_steer_scale=physx_active)
             elif self._drive_goal is not None:
+                self._pass_through_coast_s = 0.0
                 gx, gy, gyaw_opt = self._drive_goal
                 dx = gx - self.pose[0]
                 dy = gy - self.pose[1]
                 dist = math.hypot(dx, dy)
                 vx_cmd = 0.0
                 wz_cmd = 0.0
+                eff_pos_tol = max(self._drive_pos_tol_m, 0.42) if self._drive_pass_through else self._drive_pos_tol_m
 
-                if dist > self._drive_pos_tol_m:
+                if dist > eff_pos_tol:
                     target_yaw = math.degrees(math.atan2(dy, dx))
                     err_deg = _wrap_angle_deg(target_yaw - self.pose[2])
                     err_rad = math.radians(err_deg)
-                    d_err = (
-                        0.0
-                        if (self._drive_prev_heading_err is None or dt <= 0.0)
-                        else (err_rad - self._drive_prev_heading_err) / max(dt, 0.01)
-                    )
                     self._drive_prev_heading_err = err_rad
-                    wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.35 * err_rad + 0.14 * d_err))
-                    # Prevent close-range limit-cycle orbiting around waypoints in 1.0x real-time 4WD skid-steer:
-                    # keep wide sweeping arcs (<= 75 deg) far from goal, but pivot cleanly if misaligned within 1.25 m.
-                    eff_turn_deg = 28.0 if dist < 1.25 else self.TURN_IN_PLACE_ERR_DEG
-                    if abs(err_deg) > eff_turn_deg:
-                        # Turn in place for sharp heading errors (> 75 deg far, > 28 deg near goal)
+
+                    # Pivot-in-place ONLY on sharp heading divergence (>72 deg far, >50 deg within 0.9 m)
+                    # with soft hysteresis exiting back into smooth Pure Pursuit once |err_deg| < 25 deg
+                    pivot_enter_deg = (
+                        self.TURN_IN_PLACE_NEAR_ERR_DEG
+                        if dist < self.TURN_IN_PLACE_NEAR_DIST_M
+                        else self.TURN_IN_PLACE_ERR_DEG
+                    )
+                    if self._drive_pivoting:
+                        if abs(err_deg) < self.TURN_IN_PLACE_EXIT_DEG:
+                            self._drive_pivoting = False
+                    elif abs(err_deg) > pivot_enter_deg:
+                        self._drive_pivoting = True
+
+                    if self._drive_pivoting:
                         vx_cmd = 0.0
+                        wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.20 * err_rad))
                         if abs(wz_cmd) < 0.45:
                             wz_cmd = math.copysign(0.45, err_rad)
                     else:
-                        # Smoothly arc toward waypoint while driving forward with proportional close-range braking
-                        align = max(0.25, math.cos(err_rad))
-                        approach_v = (
-                            min(self._drive_max_speed_mps, max(0.14, 1.05 * dist))
-                            if dist < 1.25
-                            else self._drive_max_speed_mps
+                        # Smooth Pure Pursuit curvature steering (zero jerky stops or waypoint waltzing)
+                        lookahead_m = max(0.75, min(1.80, dist))
+                        curvature = 2.0 * math.sin(err_rad) / lookahead_m
+                        align = max(0.30, math.cos(err_rad))
+                        if self._drive_pass_through:
+                            approach_v = self._drive_max_speed_mps
+                        else:
+                            approach_v = (
+                                min(self._drive_max_speed_mps, max(0.18, 1.15 * dist))
+                                if dist < 1.15
+                                else self._drive_max_speed_mps
+                            )
+                        vx_cmd = max(0.14, min(self._drive_max_speed_mps, approach_v * align))
+                        kp_yaw = 0.90
+                        wz_cmd = max(
+                            -self.MAX_WZ_RPS,
+                            min(self.MAX_WZ_RPS, vx_cmd * curvature + kp_yaw * err_rad),
                         )
-                        vx_cmd = max(0.14, approach_v * align)
-                        vx_cmd = min(self._drive_max_speed_mps, vx_cmd)
-                        if not physx_active and dt > 0.0:
+                        if not physx_active and dt > 0.0 and not self._drive_pass_through:
                             vx_cmd = min(vx_cmd, dist / dt)
+
                     if not physx_active and dt > 0.0:
                         max_step_wz = abs(err_rad) / dt
                         if abs(wz_cmd) > max_step_wz:
@@ -1513,8 +2076,17 @@ class LiveCleanerController:
                     else:
                         self._drive_status = "driving"
                 else:
-                    # Within position tolerance: finish immediately if yaw_deg is None, else align final yaw
-                    if gyaw_opt is None:
+                    self._drive_pivoting = False
+                    # Within position tolerance: smooth pass-through, immediate finish (yaw=None), or final yaw align
+                    if self._drive_pass_through and gyaw_opt is None:
+                        self._drive_goal = None
+                        self._drive_status = "reached"
+                        coast_v = min(self._drive_max_speed_mps, max(0.35, self.vx * 0.85))
+                        vx_cmd = coast_v
+                        wz_cmd = 0.0
+                        self._pass_through_coast_s = 0.22
+                        self._pass_through_coast_vx = coast_v
+                    elif gyaw_opt is None:
                         self._drive_goal = None
                         self._drive_status = "reached"
                         vx_cmd = 0.0
@@ -1557,7 +2129,13 @@ class LiveCleanerController:
                         self._apply_robot_pose_kinematic(st, nx, ny, nyaw)
                         self._apply_wheel_visuals_kinematic(st, dt, vx_cmd, wz_cmd)
             else:
-                # Direct velocity command mode (teleop / idle)
+                # Direct velocity command mode (teleop / idle / brief pass-through coast grace window)
+                if self._pass_through_coast_s > 0.0:
+                    self._pass_through_coast_s = max(0.0, self._pass_through_coast_s - dt)
+                    if self._pass_through_coast_s <= 0.0:
+                        self._pass_through_coast_vx = 0.0
+                        self._cmd_vx = 0.0
+                        self._cmd_wz = 0.0
                 if not physx_active:
                     self.vx = self._cmd_vx
                     self.wz = self._cmd_wz
@@ -1574,7 +2152,7 @@ class LiveCleanerController:
                 else:
                     self._apply_wheel_drives(st, self._cmd_vx, self._cmd_wz, use_skid_steer_scale=True)
 
-            # 5. Strict 3-Module Hardware Interlock: spin auger/brushes & clear snow blanket ONLY when active!
+            # 5. Strict 3-Module Hardware Interlock: spin auger/brushes & physical snow heightfield + ejecta!
             modules = self._compute_module_status()
             att_active = bool(modules["attachment_active"])
             if att_active:
@@ -1587,12 +2165,16 @@ class LiveCleanerController:
                         rpm = 145.0 if self.cleaning_mode in ("vacuum_turbo", "turbo") else 95.0
                         self._brush_angle_deg = (self._brush_angle_deg + rpm * 6.0 * dt) % 360.0
                 self._apply_cleaning_deck_visuals(st, attachment_active=True)
-                if self.site_id == "street_plaza":
-                    self._clear_snow_blanket_under_blade(st)
-            elif self._last_attachment_active or self._last_plume_visible is True:
-                # Immediately lift blade, freeze auger/brushes, and extinguish SnowThrowPlume when DriveBase stops!
+            elif self._last_attachment_active:
+                # Immediately lift blade and freeze auger/brushes when DriveBase stops!
                 self._apply_cleaning_deck_visuals(st, attachment_active=False)
             self._last_attachment_active = att_active
+
+            # Physical snow cutting, 3D pile/berm growth, ballistic ejecta stream, and batched USD flush
+            if self.site_id == "street_plaza":
+                self._step_snow_heightfield_and_ejecta(st, dt, att_active=att_active)
+            elif self._ejecta_visible:
+                self._hide_ejecta_particles(st)
 
     # ------------------------------------------------------------------
     # Thread-Safe Main-Thread Command Queue (Kit) & Dispatcher
@@ -1766,6 +2348,10 @@ class LiveCleanerController:
                 vx = float(params.get("vx", 0.0))
                 wz = float(params.get("wz", 0.0))
                 self._drive_goal = None
+                self._drive_pass_through = False
+                self._drive_pivoting = False
+                self._pass_through_coast_s = 0.0
+                self._pass_through_coast_vx = 0.0
                 if self.estop_active:
                     self._cmd_vx, self._cmd_wz = 0.0, 0.0
                     self.vx, self.wz = 0.0, 0.0
@@ -1802,25 +2388,34 @@ class LiveCleanerController:
                 max_speed = max(0.15, min(self.MAX_VX_MPS, float(params.get("max_speed_mps", 1.25))))
                 pos_tol = max(0.05, min(0.45, float(params.get("pos_tol_m", 0.22))))
                 yaw_tol = max(2.0, min(45.0, float(params.get("yaw_tol_deg", 10.0))))
+                pass_through = bool(params.get("pass_through", False))
 
+                self._pass_through_coast_s = 0.0
+                self._pass_through_coast_vx = 0.0
+                eff_pos_tol = max(pos_tol, 0.42) if pass_through else pos_tol
                 dist = math.hypot(x - self.pose[0], y - self.pose[1])
                 yaw_ok = yaw_opt is None or abs(_wrap_angle_deg(yaw_opt - self.pose[2])) <= yaw_tol
-                if dist <= pos_tol and yaw_ok:
+                if dist <= eff_pos_tol and (pass_through or yaw_ok):
                     self._drive_goal = None
-                    self._cmd_vx = 0.0
-                    self._cmd_wz = 0.0
-                    self.vx = 0.0
-                    self.wz = 0.0
+                    self._drive_pass_through = pass_through
+                    self._drive_pivoting = False
                     self._drive_status = "reached"
-                    if stage is not None:
-                        self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
-                        self._apply_cleaning_deck_visuals(stage, attachment_active=False)
-                        self._last_attachment_active = False
+                    if not pass_through:
+                        self._cmd_vx = 0.0
+                        self._cmd_wz = 0.0
+                        self.vx = 0.0
+                        self.wz = 0.0
+                        if stage is not None:
+                            self._apply_wheel_drives(stage, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
+                            self._apply_cleaning_deck_visuals(stage, attachment_active=False)
+                            self._last_attachment_active = False
                 else:
                     self._drive_goal = (x, y, yaw_opt)
                     self._drive_max_speed_mps = max_speed
                     self._drive_pos_tol_m = pos_tol
                     self._drive_yaw_tol_deg = yaw_tol
+                    self._drive_pass_through = pass_through
+                    self._drive_pivoting = False
                     self._drive_prev_heading_err = None
                     self._drive_status = "driving"
                 return {
@@ -1828,6 +2423,7 @@ class LiveCleanerController:
                     "cmd": cmd,
                     "drive_status": self._drive_status,
                     "max_speed_mps": round(max_speed, 3),
+                    "pass_through": pass_through,
                     "goal": {"x": x, "y": y, "yaw_deg": yaw_opt},
                     "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]},
                 }
@@ -1851,6 +2447,10 @@ class LiveCleanerController:
                 self.attachment_type = default_att
                 self._drive_goal = None
                 self._drive_status = "idle"
+                self._drive_pass_through = False
+                self._drive_pivoting = False
+                self._pass_through_coast_s = 0.0
+                self._pass_through_coast_vx = 0.0
                 self._cmd_vx = 0.0
                 self._cmd_wz = 0.0
                 self.vx = 0.0
@@ -2016,23 +2616,23 @@ class LiveCleanerController:
             if cmd == "reset_snow_blanket":
                 if stage is None:
                     return {"ok": False, "cmd": cmd, "error": "no_stage"}
-                tiles_restored = 0
+                vertices_restored = 0
                 targets_restored = 0
-                with Usd.EditContext(stage, self._session_layer(stage)):
-                    blanket = stage.GetPrimAtPath("/World/SnowBlanket")
-                    if blanket and blanket.IsValid():
-                        if not self._snow_tiles:
-                            self._index_snow_blanket(stage)
-                        for child in blanket.GetChildren():
-                            UsdGeom.Imageable(child).MakeVisible()
-                            c_attr = child.GetAttribute("cleaner:cleared")
-                            if c_attr:
-                                c_attr.Set(False)
-                            tiles_restored += 1
-                    for tile in self._snow_tiles:
-                        tile["cleared"] = False
-                    self._snow_cleared_count = 0
+                if self._snow_H0 is None and stage.GetPrimAtPath("/World/SnowField/Surface").IsValid():
+                    self._load_snow_heightfield(stage)
+                if self._snow_H0 is not None:
+                    self._snow_H = self._snow_H0.copy()
+                    self._snow_cut_m3 = 0.0
+                    self._piles_m3 = 0.0
+                    self._last_snow_cut_elapsed_s = 999.0
+                    self._ejecta_last_land_xyz = None
+                    self._snow_dirty = True
+                    self._snow_dirty_bbox = None
+                    self._flush_snow_heightfield_to_usd(stage, full_normals=True)
+                    vertices_restored = int(self._snow_initial_count)
+                self._hide_ejecta_particles(stage, force=True)
 
+                with Usd.EditContext(stage, self._session_layer(stage)):
                     t_root = stage.GetPrimAtPath("/World/Targets")
                     if t_root and t_root.IsValid():
                         for child in t_root.GetChildren():
@@ -2045,7 +2645,8 @@ class LiveCleanerController:
                 return {
                     "ok": True,
                     "cmd": cmd,
-                    "tiles_restored": tiles_restored,
+                    "tiles_restored": vertices_restored,
+                    "vertices_restored": vertices_restored,
                     "targets_restored": targets_restored,
                     "snow_blanket": self._snow_blanket_summary(),
                     "targets": self._target_summary(stage),
@@ -2134,6 +2735,10 @@ class LiveCleanerController:
                 self.estop_active = True
                 self._drive_goal = None
                 self._drive_status = "estop"
+                self._drive_pass_through = False
+                self._drive_pivoting = False
+                self._pass_through_coast_s = 0.0
+                self._pass_through_coast_vx = 0.0
                 self._cmd_vx = 0.0
                 self._cmd_wz = 0.0
                 self.vx = 0.0
