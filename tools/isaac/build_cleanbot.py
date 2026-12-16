@@ -242,12 +242,12 @@ def author_cleanbot_into_stage(
         emissive_color=LED_COLOR_PALETTE["amber"][1],
     )
 
-    # Dedicated CPU PhysX tire friction material for stable 4WD skid-steer traction without lateral lockup
+    # Dedicated CPU PhysX tire friction material tuned for brisk 1.85 m/s drive & 2.20 rad/s skid-steer without tipping
     tire_phys_mat = UsdShade.Material.Define(stage, f"{mats_scope}/WheelTirePhysicsMat")
     tire_phys_api = UsdPhysics.MaterialAPI.Apply(tire_phys_mat.GetPrim())
-    tire_phys_api.CreateStaticFrictionAttr(0.78)
-    tire_phys_api.CreateDynamicFrictionAttr(0.65)
-    tire_phys_api.CreateRestitutionAttr(0.02)
+    tire_phys_api.CreateStaticFrictionAttr(0.92)
+    tire_phys_api.CreateDynamicFrictionAttr(0.76)
+    tire_phys_api.CreateRestitutionAttr(0.01)
     tire_phys_mat.GetPrim().AddAppliedSchema("PhysxMaterialAPI")
     tire_phys_mat.GetPrim().CreateAttribute("physxMaterial:frictionCombineMode", Sdf.ValueTypeNames.Token, custom=False).Set("average")
     tire_phys_mat.GetPrim().CreateAttribute("physxMaterial:restitutionCombineMode", Sdf.ValueTypeNames.Token, custom=False).Set("min")
@@ -262,14 +262,14 @@ def author_cleanbot_into_stage(
     db_prim = db_xf.GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(db_prim)
     db_prim.AddAppliedSchema("PhysxRigidBodyAPI")
-    db_prim.CreateAttribute("physxRigidBody:linearDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.08)
-    db_prim.CreateAttribute("physxRigidBody:angularDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.25)
+    db_prim.CreateAttribute("physxRigidBody:linearDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.06)
+    db_prim.CreateAttribute("physxRigidBody:angularDamping", Sdf.ValueTypeNames.Float, custom=False).Set(0.30)
     db_prim.CreateAttribute("physxRigidBody:maxDepenetrationVelocity", Sdf.ValueTypeNames.Float, custom=False).Set(2.0)
     mass_api = UsdPhysics.MassAPI.Apply(db_prim)
     mass_api.CreateMassAttr(68.0)
-    # Slightly rearward, low CoM counterbalances the front attachment for zero nose-tipping under E-STOP
-    mass_api.CreateCenterOfMassAttr(Gf.Vec3f(-0.04, 0.0, 0.24))
-    mass_api.CreateDiagonalInertiaAttr(Gf.Vec3f(4.2, 6.8, 7.6))
+    # Slightly rearward, low CoM counterbalances front attachment for zero tipping at 1.85 m/s & 2.20 rad/s
+    mass_api.CreateCenterOfMassAttr(Gf.Vec3f(-0.04, 0.0, 0.22))
+    mass_api.CreateDiagonalInertiaAttr(Gf.Vec3f(4.6, 7.0, 7.8))
     db_prim.CreateAttribute("cleaner:moduleRole", Sdf.ValueTypeNames.String, custom=True).Set(str(db_cfg["role"]))
 
     db_asset = resolve_module_asset_path("drive_base", cfg, root=root, isaac_assets_root=isaac_assets_root)
@@ -350,7 +350,7 @@ def author_cleanbot_into_stage(
         )
         UsdGeom.Imageable(w_col).MakeInvisible()
 
-        # Revolute joint along Y axis with tuned velocity DriveAPI for CPU PhysX 4WD skid-steer
+        # Revolute joint along Y axis with high-torque velocity DriveAPI for brisk CPU PhysX 4WD skid-steer
         j_path = f"{joints_scope}/{w_name}Joint"
         joint = UsdPhysics.RevoluteJoint.Define(stage, j_path)
         joint.CreateAxisAttr("Y")
@@ -361,12 +361,12 @@ def author_cleanbot_into_stage(
         j_prim = joint.GetPrim()
         j_prim.AddAppliedSchema("PhysxJointAPI")
         j_prim.CreateAttribute("physxJoint:armature", Sdf.ValueTypeNames.Float, custom=False).Set(0.05)
-        j_prim.CreateAttribute("physxJoint:maxJointVelocity", Sdf.ValueTypeNames.Float, custom=False).Set(1000.0)
+        j_prim.CreateAttribute("physxJoint:maxJointVelocity", Sdf.ValueTypeNames.Float, custom=False).Set(2000.0)
         drive = UsdPhysics.DriveAPI.Apply(j_prim, "angular")
         drive.CreateTypeAttr("force")
-        drive.CreateDampingAttr(180.0)
+        drive.CreateDampingAttr(240.0)
         drive.CreateStiffnessAttr(0.0)
-        drive.CreateMaxForceAttr(650.0)
+        drive.CreateMaxForceAttr(1100.0)
         drive.CreateTargetVelocityAttr(0.0)
 
     # ------------------------------------------------------------------
@@ -401,13 +401,12 @@ def author_cleanbot_into_stage(
     pd_joint.CreateLocalPos0Attr().Set(Gf.Vec3f(0.0, 0.0, 0.52))
     pd_joint.CreateLocalPos1Attr().Set(Gf.Vec3f(0.0, 0.0, 0.52))
 
-    # Live-controllable LED Status Bar & Safety Beacon prims (exact contract paths!)
-    z_roof = float(pd_dims["z_bottom"]) + float(pd_dims["height"]) - 0.005
+    # Live-controllable LED Status Bar (thin bar below Yarbo panoramic mask) & Compact Rear Safety Beacon
     led_bar = uv_box_mesh(
         stage,
         f"{pd_path}/LedStatusBar",
-        (0.448, 0.0, z_roof - 0.025),
-        (0.012, 0.31, 0.018),
+        (0.446, 0.0, 0.742),
+        (0.008, 0.168, 0.013),
         led_mat,
         no_shadow=True,
     )
@@ -415,9 +414,9 @@ def author_cleanbot_into_stage(
 
     beacon = UsdGeom.Cylinder.Define(stage, f"{pd_path}/SafetyBeacon")
     beacon.CreateAxisAttr("Z")
-    beacon.CreateRadiusAttr(0.036)
-    beacon.CreateHeightAttr(0.050)
-    UsdGeom.XformCommonAPI(beacon).SetTranslate(Gf.Vec3d(-0.30, 0.0, z_roof + 0.054))
+    beacon.CreateRadiusAttr(0.027)
+    beacon.CreateHeightAttr(0.034)
+    UsdGeom.XformCommonAPI(beacon).SetTranslate(Gf.Vec3d(-0.33, -0.115, 0.925))
     UsdShade.MaterialBindingAPI.Apply(beacon.GetPrim()).Bind(beacon_mat)
 
     # Sensors scope matching robots/cleanbot_s1.json exactly
@@ -495,6 +494,13 @@ def author_cleanbot_into_stage(
     chute_xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble).Set(-30.0)
     _add_asset_reference(chute_xf.GetPrim(), (root / "assets" / "meshes" / "snow_chute.usdc").resolve().as_posix())
 
+    # Volumetric 3D snow throw plume child prim (strictly INVISIBLE by default; live controller enables during auger spin)
+    plume_xf = UsdGeom.Xform.Define(stage, f"{att_path}/DischargeChute/SnowThrowPlume")
+    _add_asset_reference(plume_xf.GetPrim(), (root / "assets" / "meshes" / "snow_throw_plume.usdc").resolve().as_posix())
+    UsdGeom.Imageable(plume_xf).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+    UsdGeom.PrimvarsAPI(plume_xf).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+    plume_xf.GetPrim().CreateAttribute("cleaner:defaultHidden", Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+
     blade_xf = UsdGeom.Xform.Define(stage, f"{att_path}/PlowBlade")
     blade_xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(0.72, 0.0, 0.032))
     _add_asset_reference(blade_xf.GetPrim(), (root / "assets" / "meshes" / "plow_blade.usdc").resolve().as_posix())
@@ -534,6 +540,9 @@ def author_cleanbot_into_stage(
                     UsdGeom.Imageable(p).CreateVisibilityAttr().Set(
                         UsdGeom.Tokens.inherited if not show_snow else UsdGeom.Tokens.invisible
                     )
+            plume_p = stage.GetPrimAtPath(f"{att_path}/DischargeChute/SnowThrowPlume")
+            if plume_p and plume_p.IsValid():
+                UsdGeom.Imageable(plume_p).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
             robot_prim.GetAttribute("cleaner:activeAttachment").Set(mode)
             att_prim.GetAttribute("cleaner:activeAttachment").Set(mode)
     vset.SetVariantSelection(attachment)
@@ -567,6 +576,9 @@ def set_robot_attachment(stage: Any, attachment_type: str, robot_root_path: str 
             UsdGeom.Imageable(p).CreateVisibilityAttr().Set(
                 UsdGeom.Tokens.inherited if not show_snow else UsdGeom.Tokens.invisible
             )
+    plume_p = stage.GetPrimAtPath(f"{att_path}/DischargeChute/SnowThrowPlume")
+    if plume_p and plume_p.IsValid():
+        UsdGeom.Imageable(plume_p).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
     for prim_p in (robot_root_path, att_path):
         prim = stage.GetPrimAtPath(prim_p)
         if prim and prim.IsValid():
