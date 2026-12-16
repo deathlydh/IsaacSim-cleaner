@@ -4,14 +4,17 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 from pathlib import Path
 import socket
 import socketserver
+import subprocess
 import tempfile
 import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
@@ -675,6 +678,229 @@ class TestOneClick3DLauncherAndAutoIsaac(unittest.TestCase):
                     tcp_server.server_close()
                 if tcp_thread is not None and tcp_thread.is_alive():
                     tcp_thread.join(timeout=1.5)
+
+
+class TestLauncherRestartExistingGuard(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+
+    def test_parsers_for_netstat_and_tasklist_are_exact_and_locale_safe(self) -> None:
+        netstat_sample = (
+            "\n"
+            "Active Connections\n"
+            "  Proto  Local Address          Foreign Address        State           PID\n"
+            "  TCP    127.0.0.1:8000         0.0.0.0:0              LISTENING       4242\n"
+            "  TCP    0.0.0.0:8000           0.0.0.0:0              LISTENING       4242\n"
+            "  TCP    127.0.0.1:80001        0.0.0.0:0              LISTENING       9999\n"
+            "  TCP    127.0.0.1:18000        0.0.0.0:0              LISTENING       8888\n"
+            "  TCP    127.0.0.1:8000         127.0.0.1:51234        ESTABLISHED     7777\n"
+            "  TCP    [::1]:8000             [::]:0                 LISTENING       5151\n"
+            "  UDP    0.0.0.0:8000           *:*                                    6161\n"
+        )
+        self.assertEqual(launcher.parse_netstat_listening_pids(netstat_sample, 8000), [4242, 5151])
+        self.assertEqual(launcher.parse_netstat_listening_pids(netstat_sample, 8227), [])
+
+        tasklist_py = '"python.exe","4242","Console","1","82 124 K"\n'
+        self.assertEqual(launcher.parse_tasklist_image_name(tasklist_py, 4242), "python.exe")
+        self.assertIsNone(launcher.parse_tasklist_image_name(tasklist_py, 4243))
+
+        tasklist_kit = '"kit.exe","5151","Console","1","1 900 000 K"\n'
+        self.assertEqual(launcher.parse_tasklist_image_name(tasklist_kit, 5151), "kit.exe")
+
+        tasklist_missing = "ИНФОРМАЦИЯ: Задачи, отвечающие заданным критериям, отсутствуют.\n"
+        self.assertIsNone(launcher.parse_tasklist_image_name(tasklist_missing, 4242))
+
+    def test_probe_cleanbot_server_verifies_payload_and_rejects_foreign_services(self) -> None:
+        valid_payload = {
+            "ok": True,
+            "backend_ready": True,
+            "active_mode": "mock",
+            "active_site_id": "street_plaza",
+            "active_attachment_type": "snow_plow_auger",
+        }
+        foreign_payload = {"ok": True, "service": "some-other-app"}
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        with mock.patch(
+            "launcher.urllib.request.urlopen",
+            return_value=_FakeResp(200, json.dumps(valid_payload).encode("utf-8")),
+        ) as m_open:
+            self.assertTrue(launcher.probe_cleanbot_server(8000, host="127.0.0.1", timeout_s=1.8))
+            m_open.assert_called_once_with("http://127.0.0.1:8000/api/v1/system/status", timeout=1.8)
+
+        with mock.patch(
+            "launcher.urllib.request.urlopen",
+            return_value=_FakeResp(200, json.dumps(foreign_payload).encode("utf-8")),
+        ):
+            self.assertFalse(launcher.probe_cleanbot_server(8000))
+
+        with mock.patch(
+            "launcher.urllib.request.urlopen",
+            return_value=_FakeResp(503, b"unavailable"),
+        ):
+            self.assertFalse(launcher.probe_cleanbot_server(8000))
+
+        with mock.patch("launcher.urllib.request.urlopen", side_effect=OSError("refused")):
+            self.assertFalse(launcher.probe_cleanbot_server(8000))
+
+    def test_restart_existing_handles_free_port_cleanly(self) -> None:
+        with (
+            mock.patch("launcher.is_port_occupied", return_value=False) as m_occ,
+            mock.patch("launcher.probe_cleanbot_server") as m_probe,
+            mock.patch("launcher.find_listening_pids_windows") as m_pids,
+            mock.patch("launcher.kill_pid_windows") as m_kill,
+        ):
+            res = launcher.restart_existing_cleanbot_server("127.0.0.1", 8000, platform_name="win32")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["action"], "port_free")
+            self.assertEqual(res["killed_pids"], [])
+            m_occ.assert_called_once_with("127.0.0.1", 8000)
+            m_probe.assert_not_called()
+            m_pids.assert_not_called()
+            m_kill.assert_not_called()
+
+    def test_restart_existing_kills_verified_cleanbot_python_pid(self) -> None:
+        stale_pid = os.getpid() + 10000
+        with (
+            mock.patch("launcher.is_port_occupied", return_value=True),
+            mock.patch("launcher.probe_cleanbot_server", return_value=True) as m_probe,
+            mock.patch("launcher.find_listening_pids_windows", return_value=[stale_pid]) as m_pids,
+            mock.patch("launcher.get_process_image_name_windows", return_value="python.exe") as m_img,
+            mock.patch(
+                "launcher.subprocess.run",
+                return_value=subprocess.CompletedProcess(["taskkill"], 0, stdout=b"SUCCESS", stderr=b""),
+            ) as m_run,
+            mock.patch("launcher.wait_for_port_release", return_value=True) as m_wait,
+        ):
+            res = launcher.restart_existing_cleanbot_server("127.0.0.1", 8000, platform_name="win32")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["action"], "restarted")
+            self.assertEqual(res["killed_pids"], [stale_pid])
+            m_probe.assert_called_once_with(8000, host="127.0.0.1", timeout_s=1.8)
+            m_pids.assert_called_once_with(8000)
+            m_img.assert_called_once_with(stale_pid)
+            m_run.assert_called_once_with(
+                ["taskkill", "/PID", str(stale_pid), "/F"],
+                capture_output=True,
+                timeout=5.0,
+                check=False,
+            )
+            m_wait.assert_called_once_with("127.0.0.1", 8000, timeout_s=5.0)
+
+    def test_restart_existing_refuses_non_cleanbot_server(self) -> None:
+        with (
+            mock.patch("launcher.is_port_occupied", return_value=True),
+            mock.patch("launcher.probe_cleanbot_server", return_value=False),
+            mock.patch("launcher.find_listening_pids_windows") as m_pids,
+            mock.patch("launcher.kill_pid_windows") as m_kill,
+        ):
+            res = launcher.restart_existing_cleanbot_server("127.0.0.1", 8000, platform_name="win32")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["action"], "refused_not_cleanbot")
+            self.assertEqual(res["killed_pids"], [])
+            m_pids.assert_not_called()
+            m_kill.assert_not_called()
+
+    def test_restart_existing_refuses_non_python_process_such_as_kit_exe(self) -> None:
+        for foreign_img in ("kit.exe", "node.exe", "nginx.exe", None):
+            with self.subTest(image=foreign_img):
+                foreign_pid = os.getpid() + 20000
+                with (
+                    mock.patch("launcher.is_port_occupied", return_value=True),
+                    mock.patch("launcher.probe_cleanbot_server", return_value=True),
+                    mock.patch("launcher.find_listening_pids_windows", return_value=[foreign_pid]),
+                    mock.patch("launcher.get_process_image_name_windows", return_value=foreign_img),
+                    mock.patch("launcher.kill_pid_windows") as m_kill,
+                ):
+                    res = launcher.restart_existing_cleanbot_server("127.0.0.1", 8000, platform_name="win32")
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["action"], "refused_non_python")
+                    self.assertEqual(res["killed_pids"], [])
+                    m_kill.assert_not_called()
+
+    def test_restart_existing_never_kills_self_pid(self) -> None:
+        my_pid = os.getpid()
+        with (
+            mock.patch("launcher.is_port_occupied", return_value=True),
+            mock.patch("launcher.probe_cleanbot_server", return_value=True),
+            mock.patch("launcher.find_listening_pids_windows", return_value=[my_pid]),
+            mock.patch("launcher.get_process_image_name_windows") as m_img,
+            mock.patch("launcher.kill_pid_windows") as m_kill,
+        ):
+            res = launcher.restart_existing_cleanbot_server("127.0.0.1", 8000, current_pid=my_pid, platform_name="win32")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["action"], "refused_self_pid")
+            self.assertEqual(res["killed_pids"], [])
+            m_img.assert_not_called()
+            m_kill.assert_not_called()
+
+        # Defense-in-depth inside kill_pid_windows itself
+        with mock.patch("launcher.subprocess.run") as m_sub:
+            self.assertFalse(launcher.kill_pid_windows(my_pid))
+            self.assertFalse(launcher.kill_pid_windows(0))
+            m_sub.assert_not_called()
+
+    def test_launcher_main_restart_existing_cli_and_bat_scripts(self) -> None:
+        # 1. --check-only --restart-existing exits 0 without probing/killing port
+        with mock.patch("launcher.restart_existing_cleanbot_server") as m_rst:
+            self.assertEqual(launcher.main(["--check-only", "--restart-existing"]), 0)
+            m_rst.assert_not_called()
+
+        # 2. --restart-existing calls restart helper before starting uvicorn
+        fake_uvicorn = types.SimpleNamespace(run=mock.MagicMock())
+        with (
+            mock.patch(
+                "launcher.restart_existing_cleanbot_server",
+                return_value={"ok": True, "action": "restarted", "killed_pids": [12345], "skipped_pids": [], "message": "ok"},
+            ) as m_rst,
+            mock.patch.dict("sys.modules", {"uvicorn": fake_uvicorn}),
+        ):
+            rc = launcher.main(["--restart-existing", "--no-browser", "--host", "127.0.0.1", "--port", "8000"])
+            self.assertEqual(rc, 0)
+            m_rst.assert_called_once_with(host="127.0.0.1", port=8000)
+            fake_uvicorn.run.assert_called_once_with(
+                "backend.main:app",
+                host="127.0.0.1",
+                port=8000,
+                log_level="info",
+            )
+
+        # 3. When restart refuses (e.g., foreign service / kit.exe), main exits 1 and does NOT start uvicorn
+        fake_uvicorn_fail = types.SimpleNamespace(run=mock.MagicMock())
+        with (
+            mock.patch(
+                "launcher.restart_existing_cleanbot_server",
+                return_value={"ok": False, "action": "refused_not_cleanbot", "killed_pids": [], "skipped_pids": [], "message": "refused"},
+            ),
+            mock.patch.dict("sys.modules", {"uvicorn": fake_uvicorn_fail}),
+        ):
+            rc_fail = launcher.main(["--restart-existing", "--no-browser", "--port", "8000"])
+            self.assertEqual(rc_fail, 1)
+            fake_uvicorn_fail.run.assert_not_called()
+
+        # 4. Both .bat launch scripts must pass --restart-existing and remain UTF-8 without BOM
+        for bat_name, expected_cmd in (
+            ("Cleaner_Full_3D_Start.bat", "launcher.py --auto-isaac --restart-existing"),
+            ("Cleaner_Mock_Start.bat", "launcher.py --mode mock --restart-existing"),
+        ):
+            bat_path = self.REPO_ROOT / bat_name
+            self.assertTrue(bat_path.is_file(), f"{bat_name} must exist")
+            raw = bat_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{bat_name} must be UTF-8 without BOM")
+            txt = raw.decode("utf-8")
+            self.assertIn(expected_cmd, txt)
 
 
 if __name__ == "__main__":

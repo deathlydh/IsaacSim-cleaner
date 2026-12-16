@@ -17,7 +17,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python launcher.py --mode mock %*
+python launcher.py --mode mock --restart-existing %*
 if errorlevel 1 (
     echo.
     echo [ERROR] CleanBot S1 server exited with an error.
