@@ -1492,7 +1492,7 @@ class MockCleanerAdapter(CleanerHAL):
                                     (self._pose.x, self._pose.y, self._pose.yaw_deg),
                                     (tx, ty, yaw_deg),
                                     self._last_lidar_points,
-                                    fallback_fn=lambda: (eff_cruise_v, 0.0),
+                                    fallback_fn=lambda *_args, **_kw: (eff_cruise_v, 0.0),
                                 )
                                 if isinstance(nv, dict) and nv.get("source") == "ros2_nav2":
                                     eff_cruise_v = min(eff_cruise_v, max(0.15, abs(float(nv.get("vx", eff_cruise_v)))))

@@ -318,6 +318,7 @@ def run_ros2_relay(
         "nav2_status": "idle",
         "planner_path": [],
         "last_goal": None,
+        "last_goal_pub_ts": 0.0,
         "last_pose": (0.0, 0.0, 0.0),
         "last_reply_addr": (reply_host, int(reply_port)),
         "wheel_angle": 0.0,
@@ -455,8 +456,12 @@ def run_ros2_relay(
             publish_goal = False
             with state_lock:
                 prev = shared["last_goal"]
-                if prev is None or math.hypot(gx - prev[0], gy - prev[1]) > 0.08 or abs(gyaw - prev[2]) > 5.0:
+                goal_changed = prev is None or math.hypot(gx - prev[0], gy - prev[1]) > 0.08 or abs(gyaw - prev[2]) > 5.0
+                no_recent_cmd = (now_m - shared["cmd_ts"]) > 1.5
+                need_retry = (dist_to_goal > 0.28) and no_recent_cmd and ((now_m - shared["last_goal_pub_ts"]) >= 2.0)
+                if goal_changed or need_retry:
                     shared["last_goal"] = (gx, gy, gyaw)
+                    shared["last_goal_pub_ts"] = now_m
                     publish_goal = True
                 if dist_to_goal <= 0.28:
                     shared["nav2_status"] = "succeeded"
@@ -538,6 +543,9 @@ def run_ros2_relay(
         flush=True,
     )
 
+    if not sys.platform.startswith("win"):
+        signal.signal(signal.SIGTERM, lambda _s, _f: stop_event.set())
+
     try:
         while rclpy.ok() and not stop_event.is_set():
             rclpy.spin_once(node, timeout_sec=0.05)
@@ -553,9 +561,6 @@ def run_ros2_relay(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    if not sys.platform.startswith("win"):
-        signal.signal(signal.SIGTERM, lambda _s, _f: (_ for _ in ()).throw(KeyboardInterrupt()))
-
     parser = argparse.ArgumentParser(description="CleanBot S1 Windows <-> WSL2 ROS 2 Humble Relay")
     parser.add_argument("--listen-host", default=DEFAULT_LISTEN_HOST)
     parser.add_argument("--listen-port", type=int, default=DEFAULT_LISTEN_PORT)

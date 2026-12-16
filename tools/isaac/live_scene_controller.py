@@ -655,7 +655,7 @@ class LiveCleanerController:
     TURN_IN_PLACE_NEAR_EXIT_DEG: float = 14.0
     MAX_WHEEL_JOINT_VEL_DEG_S: float = 1800.0
     SNOW_CUT_MIN_VX_MPS: float = 0.08
-    SNOW_BUCKET_X_MIN_M: float = -0.68
+    SNOW_BUCKET_X_MIN_M: float = -0.72
     SNOW_BUCKET_X_MAX_M: float = 1.12
     SNOW_BUCKET_HALF_WIDTH_M: float = 0.58
     SNOW_BUCKET_SHOULDER_WIDTH_M: float = 0.18
@@ -1182,6 +1182,7 @@ class LiveCleanerController:
         *,
         max_z_m: float = 0.55,
         keep_clear_track: tuple[float, float, float, float, float] | None = None,
+        protect_cleared: bool = False,
     ) -> tuple[float, float]:
         """Deposit real 3D snow volume around `(cx, cy)` as a smooth Gaussian mound; returns `(added_m3, h_center)`."""
         if self._snow_H is None or self._snow_X is None or self._snow_Y is None or volume_m3 <= 0.0:
@@ -1204,8 +1205,11 @@ class LiveCleanerController:
 
         r2 = (sub_X - float(cx)) ** 2 + (sub_Y - float(cy)) ** 2
         K = np.exp(-r2 / (2.0 * float(sigma_m) * float(sigma_m))).astype(np.float32)
-        # Prevent far Gaussian-tail overspray from re-coating already-cleared cobblestone along zone edges
-        K = np.where((sub_H <= -0.015) & (K < 0.30), 0.0, K)
+        # Prevent chute overspray (especially during 180 deg U-turns) from re-coating already-cleared cobblestone
+        if protect_cleared:
+            K = np.where(sub_H <= -0.015, 0.0, K)
+        else:
+            K = np.where((sub_H <= -0.015) & (K < 0.30), 0.0, K)
         if self._snow_no_deposit_mask is not None:
             K = np.where(self._snow_no_deposit_mask[iy0 : iy1 + 1, ix0 : ix1 + 1], 0.0, K)
         if keep_clear_track is not None:
@@ -1530,12 +1534,24 @@ class LiveCleanerController:
         if dV > 1e-4:
             self._last_snow_cut_elapsed_s = 0.0
             if self.cleaning_mode in ("snow_blower", "turbo"):
+                # During sharp U-turns, if nominal chute throw aims at already-cleared pavement, deflect to snow side
+                c_ix0 = max(0, min(nx - 1, int(round((x_land - x_min) / step))))
+                c_iy0 = max(0, min(ny - 1, int(round((y_land - y_min) / step))))
+                if float(self._snow_H[c_iy0, c_ix0]) <= -0.015:
+                    alt_ang = yaw_rad - math.radians(self.chute_angle_deg)
+                    ax_land = max(-19.2, min(19.2, rx + self.SNOW_THROW_DIST_M * math.cos(alt_ang)))
+                    ay_land = max(-13.2, min(13.2, ry + self.SNOW_THROW_DIST_M * math.sin(alt_ang)))
+                    a_ix = max(0, min(nx - 1, int(round((ax_land - x_min) / step))))
+                    a_iy = max(0, min(ny - 1, int(round((ay_land - y_min) / step))))
+                    if float(self._snow_H[a_iy, a_ix]) > -0.015:
+                        x_land, y_land = ax_land, ay_land
                 added_m3, h_land = self._deposit_snow_gaussian(
                     x_land,
                     y_land,
                     dV * self.SNOW_THROW_FLUFF_FACTOR,
                     self.SNOW_THROW_SIGMA_M,
                     max_z_m=self.SNOW_PILE_MAX_Z_M,
+                    protect_cleared=True,
                 )
                 self._piles_m3 += added_m3
                 self._ejecta_last_land_xyz = (x_land, y_land, max(0.05, h_land))

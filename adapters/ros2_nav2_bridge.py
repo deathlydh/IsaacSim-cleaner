@@ -19,7 +19,10 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import re
 import socket
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -37,8 +40,50 @@ CLEANBOT_ROS_DOMAIN_NAV2 = 47
 FORBIDDEN_GO2_DOMAINS = frozenset({44, 45})
 
 DEFAULT_NAV2_HOST = "127.0.0.1"
+DEFAULT_NAV2_LISTEN_HOST = "0.0.0.0"
 DEFAULT_NAV2_TX_PORT = 19610
 DEFAULT_NAV2_RX_PORT = 19611
+
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _detect_running_wsl_ip(distro: str = "Ubuntu-22.04", timeout_s: float = 0.8) -> str | None:
+    """Detect running WSL2 NAT IPv4 on Windows without ever booting a stopped distro."""
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["wsl.exe", "--list", "--running", "-q"],
+            capture_output=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        raw = proc.stdout
+        text = raw.decode("utf-16-le", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+        running = [line.strip().lstrip("\ufeff") for line in text.splitlines() if line.strip()]
+        if not running:
+            return None
+        chosen = distro if distro in running else next(
+            (d for d in running if "docker" not in d.lower()),
+            running[0],
+        )
+        ip_proc = subprocess.run(
+            ["wsl.exe", "-d", chosen, "--", "hostname", "-I"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if ip_proc.returncode != 0:
+            return None
+        match = _IPV4_RE.search(ip_proc.stdout or "")
+        if match:
+            ip = match.group(0)
+            if ip != "127.0.0.1":
+                return ip
+    except Exception:
+        return None
+    return None
 
 
 def _env_int(name: str, default: int) -> int:
@@ -123,7 +168,7 @@ class Ros2Nav2BridgeConfig:
 
     remote_host: str = DEFAULT_NAV2_HOST
     remote_port: int = DEFAULT_NAV2_TX_PORT
-    listen_host: str = DEFAULT_NAV2_HOST
+    listen_host: str = DEFAULT_NAV2_LISTEN_HOST
     listen_port: int = DEFAULT_NAV2_RX_PORT
     ros_domain_bridge: int = CLEANBOT_ROS_DOMAIN_BRIDGE
     ros_domain_nav2: int = CLEANBOT_ROS_DOMAIN_NAV2
@@ -140,7 +185,7 @@ class Ros2Nav2BridgeConfig:
         return cls(
             remote_host=os.environ.get("CLEANBOT_NAV2_HOST", DEFAULT_NAV2_HOST).strip() or DEFAULT_NAV2_HOST,
             remote_port=_env_int("CLEANBOT_NAV2_TX_PORT", DEFAULT_NAV2_TX_PORT),
-            listen_host=DEFAULT_NAV2_HOST,
+            listen_host=DEFAULT_NAV2_LISTEN_HOST,
             listen_port=_env_int("CLEANBOT_NAV2_RX_PORT", DEFAULT_NAV2_RX_PORT),
             ros_domain_bridge=_env_int("CLEANBOT_BRIDGE_DOMAIN_ID", CLEANBOT_ROS_DOMAIN_BRIDGE),
             ros_domain_nav2=_env_int("CLEANBOT_NAV2_DOMAIN_ID", CLEANBOT_ROS_DOMAIN_NAV2),
@@ -168,6 +213,7 @@ class Ros2Nav2Bridge:
         self._lock = threading.RLock()
         self._sock: socket.socket | None = None
         self._local_port: int = int(self.cfg.listen_port)
+        self._effective_remote_host: str = str(self.cfg.remote_host)
         self._running = False
         self._stop_event = threading.Event()
         self._rx_thread: threading.Thread | None = None
@@ -319,102 +365,141 @@ class Ros2Nav2Bridge:
             age = time.monotonic() - self._last_rx_mono
             return age <= float(self.cfg.heartbeat_timeout_s) and self._nav2_status != "offline"
 
+    def _candidate_probe_hosts(self) -> list[str]:
+        hosts: list[str] = [self._effective_remote_host]
+        if self.cfg.remote_host not in hosts:
+            hosts.append(self.cfg.remote_host)
+        if (
+            self.cfg.remote_host == DEFAULT_NAV2_HOST
+            and int(self.cfg.remote_port) == DEFAULT_NAV2_TX_PORT
+            and not os.environ.get("CLEANBOT_NAV2_HOST", "").strip()
+        ):
+            wsl_ip = _detect_running_wsl_ip()
+            if wsl_ip and wsl_ip not in hosts:
+                hosts.append(wsl_ip)
+        return hosts
+
     def probe(self, timeout_s: float = 0.25) -> dict[str, Any]:
         """Actively probe the WSL2 ROS 2 Nav2 relay and report connection status."""
         timeout = max(0.05, float(timeout_s))
         t0 = time.monotonic()
         with self._lock:
-            self._seq += 1
-            seq = self._seq
             running = self._running and self._sock is not None
 
-        if running:
-            self._reply_event.clear()
-            payload = {
-                "type": "probe",
-                "seq": seq,
-                "reply_port": self.local_port,
-                "ros_domain_bridge": int(self.cfg.ros_domain_bridge),
-                "ros_domain_nav2": int(self.cfg.ros_domain_nav2),
-                "timestamp_s": round(time.time(), 4),
-            }
-            try:
-                assert self._sock is not None
-                self._sock.sendto(
-                    json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-                    (self.cfg.remote_host, int(self.cfg.remote_port)),
+        candidate_hosts = [self._effective_remote_host]
+        if self.cfg.remote_host not in candidate_hosts:
+            candidate_hosts.append(self.cfg.remote_host)
+
+        def _probe_single_host(target_host: str, per_timeout: float) -> tuple[bool, float | None, str | None]:
+            with self._lock:
+                self._seq += 1
+                seq = self._seq
+            if running:
+                self._reply_event.clear()
+                payload = {
+                    "type": "probe",
+                    "seq": seq,
+                    "reply_port": self.local_port,
+                    "ros_domain_bridge": int(self.cfg.ros_domain_bridge),
+                    "ros_domain_nav2": int(self.cfg.ros_domain_nav2),
+                    "timestamp_s": round(time.time(), 4),
+                }
+                try:
+                    assert self._sock is not None
+                    self._sock.sendto(
+                        json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                        (target_host, int(self.cfg.remote_port)),
+                    )
+                    with self._lock:
+                        self._tx_count += 1
+                except OSError as exc:
+                    return (False, None, str(exc))
+
+                got = self._reply_event.wait(timeout=per_timeout)
+                latency_ms = round((time.monotonic() - t0) * 1000.0, 2) if got else None
+                connected = bool(got and self.is_connected())
+                return (
+                    connected,
+                    latency_ms,
+                    None if connected else "WSL2 ROS 2 Nav2 relay did not respond to UDP probe",
                 )
-                with self._lock:
-                    self._tx_count += 1
-            except OSError as exc:
-                with self._lock:
-                    self._last_error = str(exc)
-                return self._build_probe_result(connected=False, latency_ms=None, error=str(exc))
 
-            got = self._reply_event.wait(timeout=timeout)
-            latency_ms = round((time.monotonic() - t0) * 1000.0, 2) if got else None
-            connected = bool(got and self.is_connected())
-            if not connected:
-                with self._lock:
-                    self._nav2_status = "offline"
-                    self._last_error = "WSL2 ROS 2 Nav2 relay did not respond to UDP probe"
-            return self._build_probe_result(
-                connected=connected,
-                latency_ms=latency_ms,
-                error=None if connected else self._last_error,
-            )
-
-        # Standalone probe without persistent background socket/thread
-        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            temp_sock.bind((self.cfg.listen_host, 0))
-            temp_port = int(temp_sock.getsockname()[1])
-            temp_sock.settimeout(timeout)
-            payload = {
-                "type": "probe",
-                "seq": seq,
-                "reply_port": temp_port,
-                "ros_domain_bridge": int(self.cfg.ros_domain_bridge),
-                "ros_domain_nav2": int(self.cfg.ros_domain_nav2),
-                "timestamp_s": round(time.time(), 4),
-            }
-            temp_sock.sendto(
-                json.dumps(payload, separators=(",", ":")).encode("utf-8"),
-                (self.cfg.remote_host, int(self.cfg.remote_port)),
-            )
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                remaining = max(0.01, deadline - time.monotonic())
-                temp_sock.settimeout(remaining)
-                try:
-                    raw, _addr = temp_sock.recvfrom(65535)
-                except ConnectionResetError:
-                    # Windows ICMP Port Unreachable -> relay is offline right now
-                    break
-                except socket.timeout:
-                    break
-                try:
-                    pkt = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    continue
-                if isinstance(pkt, dict):
-                    self._apply_incoming_packet(pkt, time.monotonic())
-                    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                    return self._build_probe_result(connected=True, latency_ms=latency_ms, error=None)
-            with self._lock:
-                self._nav2_status = "offline"
-                self._last_error = "WSL2 ROS 2 Nav2 relay unreachable"
-            return self._build_probe_result(connected=False, latency_ms=None, error=self._last_error)
-        except OSError as exc:
-            with self._lock:
-                self._nav2_status = "offline"
-                self._last_error = str(exc)
-            return self._build_probe_result(connected=False, latency_ms=None, error=str(exc))
-        finally:
+            # Standalone probe without persistent background socket/thread
+            temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                temp_sock.close()
-            except OSError:
-                pass
+                bind_host = self.cfg.listen_host if target_host == "127.0.0.1" else "0.0.0.0"
+                temp_sock.bind((bind_host, 0))
+                temp_port = int(temp_sock.getsockname()[1])
+                temp_sock.settimeout(per_timeout)
+                payload = {
+                    "type": "probe",
+                    "seq": seq,
+                    "reply_port": temp_port,
+                    "ros_domain_bridge": int(self.cfg.ros_domain_bridge),
+                    "ros_domain_nav2": int(self.cfg.ros_domain_nav2),
+                    "timestamp_s": round(time.time(), 4),
+                }
+                temp_sock.sendto(
+                    json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                    (target_host, int(self.cfg.remote_port)),
+                )
+                deadline = time.monotonic() + per_timeout
+                while time.monotonic() < deadline:
+                    remaining = max(0.01, deadline - time.monotonic())
+                    temp_sock.settimeout(remaining)
+                    try:
+                        raw, _addr = temp_sock.recvfrom(65535)
+                    except ConnectionResetError:
+                        break
+                    except socket.timeout:
+                        break
+                    try:
+                        pkt = json.loads(raw.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if isinstance(pkt, dict):
+                        self._apply_incoming_packet(pkt, time.monotonic())
+                        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                        return (True, latency_ms, None)
+                return (False, None, "WSL2 ROS 2 Nav2 relay unreachable")
+            except OSError as exc:
+                return (False, None, str(exc))
+            finally:
+                try:
+                    temp_sock.close()
+                except OSError:
+                    pass
+
+        last_err: str | None = None
+        for host_try in candidate_hosts:
+            ok, lat, err = _probe_single_host(host_try, timeout)
+            if ok:
+                with self._lock:
+                    self._effective_remote_host = host_try
+                    self._last_error = None
+                return self._build_probe_result(connected=True, latency_ms=lat, error=None)
+            last_err = err
+
+        # On Windows WSL2 NAT mode, 127.0.0.1 does not forward UDP: auto-discover running WSL2 eth0 IP
+        if (
+            self.cfg.remote_host == DEFAULT_NAV2_HOST
+            and int(self.cfg.remote_port) == DEFAULT_NAV2_TX_PORT
+            and not os.environ.get("CLEANBOT_NAV2_HOST", "").strip()
+        ):
+            wsl_ip = _detect_running_wsl_ip()
+            if wsl_ip and wsl_ip not in candidate_hosts:
+                ok, lat, err = _probe_single_host(wsl_ip, timeout)
+                if ok:
+                    with self._lock:
+                        self._effective_remote_host = wsl_ip
+                        self._last_error = None
+                    return self._build_probe_result(connected=True, latency_ms=lat, error=None)
+                last_err = err
+
+        with self._lock:
+            self._nav2_status = "offline"
+            self._last_error = last_err or "WSL2 ROS 2 Nav2 relay unreachable"
+        return self._build_probe_result(connected=False, latency_ms=None, error=self._last_error)
 
     def _build_probe_result(
         self,
@@ -434,7 +519,7 @@ class Ros2Nav2Bridge:
                 "wsl_relay_alive": bool(connected),
                 "ros_domain_bridge": int(self._remote_bridge_domain),
                 "ros_domain_nav2": int(self._remote_nav2_domain),
-                "remote_host": self.cfg.remote_host,
+                "remote_host": self._effective_remote_host,
                 "remote_port": int(self.cfg.remote_port),
                 "listen_port": int(self._local_port),
                 "nav2_status": self._nav2_status if connected else "offline",
@@ -493,7 +578,7 @@ class Ros2Nav2Bridge:
 
         try:
             raw = json.dumps(packet, separators=(",", ":")).encode("utf-8")
-            sock.sendto(raw, (self.cfg.remote_host, int(self.cfg.remote_port)))
+            sock.sendto(raw, (self._effective_remote_host, int(self.cfg.remote_port)))
             with self._lock:
                 self._tx_count += 1
             return True
@@ -640,7 +725,10 @@ class Ros2Nav2Bridge:
         # Graceful fallback to caller-supplied fallback_fn or built-in Python A*
         fb_path: list[list[float]] = []
         if fallback_fn is not None:
-            fb_res = fallback_fn(pose, goal, lidar_points)
+            try:
+                fb_res = fallback_fn(pose, goal, lidar_points)
+            except TypeError:
+                fb_res = fallback_fn()
             if isinstance(fb_res, dict):
                 fb_vx = float(fb_res.get("vx", 0.0))
                 fb_wz = float(fb_res.get("wz", 0.0))
@@ -690,7 +778,7 @@ class Ros2Nav2Bridge:
                 "nav2_status": self._nav2_status if connected else "offline",
                 "ros_domain_bridge": int(self._remote_bridge_domain),
                 "ros_domain_nav2": int(self._remote_nav2_domain),
-                "remote_host": self.cfg.remote_host,
+                "remote_host": self._effective_remote_host,
                 "remote_port": int(self.cfg.remote_port),
                 "listen_port": int(self._local_port),
                 "running": bool(self._running),

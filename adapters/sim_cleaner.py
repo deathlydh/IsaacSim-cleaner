@@ -446,7 +446,7 @@ class SimCleanerAdapter(CleanerHAL):
             if h.get("cleared"):
                 continue
             if h.get("kind") == "wall" or float(h.get("depth_m", 0.0)) > 0.65:
-                dyn.append({"x": float(h["x"]), "y": float(h["y"]), "radius_m": max(0.75, float(h.get("radius_m", 1.35)) + 0.25)})
+                dyn.append({"x": float(h["x"]), "y": float(h["y"]), "radius_m": max(1.25, float(h.get("radius_m", 1.35)) + 0.75)})
         if self._obstacle_detected and self._obstacle_xy is not None:
             dyn.append({"x": self._obstacle_xy[0], "y": self._obstacle_xy[1], "radius_m": 0.55})
         return dyn
@@ -587,9 +587,10 @@ class SimCleanerAdapter(CleanerHAL):
                         "loop": bool(loop),
                     },
                 )
-                if resp.get("ok") and isinstance(resp.get("pedestrians"), list):
+                if resp.get("ok"):
                     isaac_synced = True
-                    peds = [dict(p) for p in resp["pedestrians"]]
+                    if isinstance(resp.get("pedestrians"), list):
+                        peds = [dict(p) for p in resp["pedestrians"]]
             if not peds:
                 curated_e1 = (
                     (-14.2, -5.8),
@@ -777,11 +778,19 @@ class SimCleanerAdapter(CleanerHAL):
                     self._sync_deck_to_kit_unlocked(force=True)
                     rad = math.radians(self._pose.yaw_deg)
                     self.kit.send_command("drive_to_pose", {"x": round(self._pose.x + 0.45 * math.cos(rad), 3), "y": round(self._pose.y + 0.45 * math.sin(rad), 3), "yaw_deg": None, "max_speed_mps": 0.25})
+            if self._connected and self.cfg.nav_poll_interval_s >= 0.02:
+                time.sleep(0.95)
+            with self._lock:
+                if self._connected:
+                    self._refresh_state_from_kit_unlocked()
                 tier = classify_deep_snow(rem_depth, self._auger_load_pct)
                 if tier["auger_unload_required"]:
                     unload_reliefs += 1
                 if self._connected:
                     self.kit.send_command("set_robot_velocity", {"vx": -0.25, "wz": 0.0})
+            if self._connected and self.cfg.nav_poll_interval_s >= 0.02:
+                time.sleep(0.65)
+            with self._lock:
                 self._auger_load_pct = round(max(18.0, self._auger_load_pct - 48.0), 2)
                 rem_depth = max(0.10, round(rem_depth - 0.16, 3))
                 haz["depth_m"] = rem_depth
@@ -795,8 +804,6 @@ class SimCleanerAdapter(CleanerHAL):
                 haz["cleared"] = True
                 haz["handled"] = True
                 self._res.record_target_cleared("dry_snow", radius_m=float(haz["radius_m"]), depth_cm=50.0)
-                if self._connected:
-                    self.kit.send_command("clear_deep_snow", {"hazard_id": hazard_id})
             self._deep_snow_mode = "normal"
             return {
                 "ok": True,
@@ -1365,7 +1372,7 @@ class SimCleanerAdapter(CleanerHAL):
                                 (self._pose.x, self._pose.y, self._pose.yaw_deg),
                                 (wx, wy, goal_yaw),
                                 self._last_lidar_points,
-                                fallback_fn=lambda: (leg_speed, 0.0),
+                                fallback_fn=lambda *_args, **_kw: (leg_speed, 0.0),
                             )
                             if isinstance(nv, dict) and nv.get("source") == "ros2_nav2":
                                 leg_speed = min(leg_speed, max(0.15, abs(float(nv.get("vx", leg_speed)))))
@@ -1393,7 +1400,7 @@ class SimCleanerAdapter(CleanerHAL):
                     "pos_tol_m": (
                         0.38
                         if (is_final and is_dock_goal)
-                        else (0.22 if (is_final and should_align_final_yaw) else (0.34 if wp_pass_through else 0.30))
+                        else (0.20 if (is_final and should_align_final_yaw) else (0.18 if wp_pass_through else 0.22))
                     ),
                 }
                 if wp_pass_through:
@@ -1600,7 +1607,7 @@ class SimCleanerAdapter(CleanerHAL):
 
                     # Waypoint arrival check (skip yaw check when wp_yaw is None)
                     dist_wp = math.hypot(wx - self._pose.x, wy - self._pose.y)
-                    arrive_tol = 0.34 if wp_pass_through else 0.25
+                    arrive_tol = 0.20 if wp_pass_through else 0.22
                     yaw_ok = (wp_yaw is None) or (abs(_wrap_angle_deg(wp_yaw - self._pose.yaw_deg)) <= 15.0) or (drive_status == "reached")
                     if drive_status == "reached" or (dist_wp <= arrive_tol and yaw_ok):
                         self._obstacle_wait_elapsed_s = 0.0

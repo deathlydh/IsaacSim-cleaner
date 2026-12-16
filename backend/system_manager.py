@@ -291,7 +291,12 @@ class SystemManager:
             fn = getattr(obj, "set_nav_engine", None)
             if callable(fn):
                 try:
-                    _call_adapter_hook(fn, nav_engine=nav_engine, engine=nav_engine)
+                    _call_adapter_hook(
+                        fn,
+                        nav_engine=nav_engine,
+                        engine=nav_engine,
+                        nav2_bridge=self._nav2_bridge,
+                    )
                 except Exception:
                     pass
 
@@ -672,7 +677,12 @@ class SystemManager:
             set_nav = getattr(target, "set_nav_engine", None)
             if callable(set_nav):
                 try:
-                    _call_adapter_hook(set_nav, nav_engine=self._nav_engine, engine=self._nav_engine)
+                    _call_adapter_hook(
+                        set_nav,
+                        nav_engine=self._nav_engine,
+                        engine=self._nav_engine,
+                        nav2_bridge=self._nav2_bridge,
+                    )
                 except Exception:
                     pass
             self._active_mode = mode
@@ -946,6 +956,13 @@ class SystemManager:
             raise ValueError(f"Unsupported nav_engine: {nav_engine!r}. Valid: {VALID_NAV_ENGINES}")
 
         connected = self._probe_nav2_bridge()
+        if req == "ros2_nav2" and connected and self._nav2_bridge is not None:
+            start_fn = getattr(self._nav2_bridge, "start", None)
+            if callable(start_fn):
+                try:
+                    start_fn()
+                except Exception:
+                    pass
         with self._lock:
             self._nav2_wsl_connected = bool(connected)
             self._requested_nav_engine = req
@@ -1054,6 +1071,8 @@ class SystemManager:
                             isaac_synced = bool(res.get("isaac_synced", res.get("ok", False)))
                         else:
                             isaac_synced = bool(res)
+                        if isaac_synced:
+                            self._isaac_connected = True
                     else:
                         kit_resp = self.sim_adapter.kit.send_command(
                             "spawn_crowd",
@@ -1232,6 +1251,8 @@ class SystemManager:
                             isaac_synced = bool(res.get("isaac_synced", res.get("ok", False)))
                         else:
                             isaac_synced = bool(res)
+                        if isaac_synced:
+                            self._isaac_connected = True
                     else:
                         kit_resp = self.sim_adapter.kit.send_command(
                             "spawn_deep_snow",
@@ -1364,6 +1385,13 @@ class SystemManager:
         self._monitor_thread = None
         with self._lock:
             self._isaac_starting = False
+            if self._nav2_bridge is not None:
+                close_fn = getattr(self._nav2_bridge, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
             if self._active_mode == "isaac" and self._isaac_connected:
                 try:
                     self.sim_adapter.disconnect()

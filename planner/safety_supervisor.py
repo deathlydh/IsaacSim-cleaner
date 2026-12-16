@@ -221,12 +221,41 @@ class SocialSafetySupervisor(SafetySupervisor):
         if nearest is None or min_d > self.pedestrian_slow_distance_m:
             return (round(max(lo, min(hi, float(nominal_chute_angle_deg))), 2), False, nearest)
 
-        bearing_world = math.degrees(math.atan2(nearest["y"] - ry, nearest["x"] - rx))
-        rel_deg = _wrap_angle_deg(bearing_world - yaw_deg)
-        # Pedestrian on LEFT (rel_deg >= 0) -> throw RIGHT (-mag); on RIGHT (rel_deg < 0) -> throw LEFT (+mag)
-        opposite_sign = -1.0 if rel_deg >= 0.0 else 1.0
-        deflected = opposite_sign * self.chute_deflect_mag_deg
-        deflected = round(max(lo, min(hi, deflected)), 2)
+        # Score both candidate deflection sides (-mag = RIGHT vs +mag = LEFT) against ALL nearby pedestrians
+        # so a dense crowd on one side always forces the discharge chute cleanly to the opposite open side.
+        nearby = []
+        for p in pedestrians:
+            if not p.get("active", True):
+                continue
+            px, py = float(p["x"]), float(p["y"])
+            d = math.hypot(px - rx, py - ry)
+            if d <= self.pedestrian_slow_distance_m + 1.5:
+                rel = _wrap_angle_deg(math.degrees(math.atan2(py - ry, px - rx)) - yaw_deg)
+                nearby.append((d, rel))
+
+        cand_right = round(max(lo, min(hi, -self.chute_deflect_mag_deg)), 2)
+        cand_left = round(max(lo, min(hi, self.chute_deflect_mag_deg)), 2)
+
+        def _side_clearance_score(chute_deg: float) -> float:
+            # Higher score = throw direction is farther angularly from nearby pedestrians (weighted by 1/d)
+            score = 0.0
+            for d, rel in nearby:
+                ang_sep = abs(_wrap_angle_deg(rel - chute_deg))
+                weight = 1.0 / max(0.5, d)
+                score += weight * ang_sep
+                # Heavy penalty if any pedestrian lies within ±45 deg of the snow jet
+                if ang_sep < 45.0:
+                    score -= weight * (45.0 - ang_sep) * 4.0
+            return score
+
+        score_right = _side_clearance_score(cand_right)
+        score_left = _side_clearance_score(cand_left)
+        if abs(score_right - score_left) > 1e-3:
+            deflected = cand_right if score_right > score_left else cand_left
+        else:
+            bearing_world = math.degrees(math.atan2(nearest["y"] - ry, nearest["x"] - rx))
+            rel_deg = _wrap_angle_deg(bearing_world - yaw_deg)
+            deflected = cand_right if rel_deg >= 0.0 else cand_left
         return (deflected, True, nearest)
 
     def evaluate_social(

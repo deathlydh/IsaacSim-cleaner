@@ -73,8 +73,11 @@ backend with `--nav-engine ros2_nav2` (`CLEANBOT_NAV_ENGINE=ros2_nav2`).
 
 - **`$'\r': command not found` when running `cleanbot_nav2.sh`:** Ensure `tools/ros/cleanbot_nav2.sh`
   has Unix LF (`\n`) line endings (never CRLF). Run `sed -i 's/\r$//' tools/ros/cleanbot_nav2.sh`.
-- **WSL2 UDP packets not reaching Windows:** Check Windows Defender Firewall for UDP ports `19610`
-  and `19611`, or enable `networkingMode=mirrored` in `%USERPROFILE%\.wslconfig` (Windows 11).
+- **WSL2 UDP packets not reaching Windows (NAT mode):** `Ros2Nav2Bridge` binds `0.0.0.0` by
+  default and automatically discovers the running WSL2 `eth0` IPv4 (via `wsl --list --running`
+  + `hostname -I`) whenever Windows NAT mode does not forward `127.0.0.1` UDP. You can also
+  pin the target host explicitly with `CLEANBOT_NAV2_HOST=<wsl_ip>` or enable
+  `networkingMode=mirrored` in `%USERPROFILE%\.wslconfig` (Windows 11).
   Note that `wsl_cleanbot_relay.py` replies directly to the incoming packet source IP and
   `reply_port`, which supports both NAT and mirrored WSL2 networking.
 - **FastDDS shared-memory errors in WSL2:** Always keep `FASTRTPS_DEFAULT_PROFILES_FILE` pointing

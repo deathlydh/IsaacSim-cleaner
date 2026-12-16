@@ -1335,8 +1335,8 @@ class MissionManager:
                 )
                 if dist_to_start > 0.45:
                     entry_mode = stripe_mode if is_adjacent_lane_step else CleaningMode.IDLE.value
-                    # Smooth pass-through entry onto lane start (no full stop before straight sweep)
-                    legs.append((seg_sx, seg_sy, entry_mode, False, True))
+                    # Square lane-step entry avoids diagonal corner cutting that leaves inter-lane snow seams
+                    legs.append((seg_sx, seg_sy, entry_mode, False, not is_adjacent_lane_step))
 
                 stripe_len = math.hypot(seg_ex - seg_sx, seg_ey - seg_sy)
                 if stripe_len > 0.15 or (not legs) or (legs[-1][2] == CleaningMode.IDLE.value):
