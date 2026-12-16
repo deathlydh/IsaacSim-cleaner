@@ -739,6 +739,18 @@ class SimCleanerAdapter(CleanerHAL):
             cruise_v = self.get_mode_speed_mps(self._cleaning_mode)
             is_dock_goal = math.hypot(goal_xy[0] - self._dock_xy[0], goal_xy[1] - self._dock_xy[1]) <= 0.75
             should_align_final_yaw = bool(is_dock_goal if align_yaw is None else align_yaw)
+            if is_dock_goal and math.hypot(self._pose.x - self._dock_xy[0], self._pose.y - self._dock_xy[1]) > 1.8:
+                dock_cfg = self._site_cfg.get("dock_station", {})
+                if "approach_x" in dock_cfg and "approach_y" in dock_cfg:
+                    app_xy = (float(dock_cfg["approach_x"]), float(dock_cfg["approach_y"]))
+                    if math.hypot(self._pose.x - app_xy[0], self._pose.y - app_xy[1]) > 0.65:
+                        w_to_app = self._avoider.plan_path(
+                            (self._pose.x, self._pose.y),
+                            app_xy,
+                            dynamic_obstacles=self._dynamic_obstacles_unlocked(),
+                        )
+                        waypoints = list(w_to_app) + [goal_xy]
+                        self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
 
         wp_idx = 1 if len(waypoints) > 1 else 0
         reroute_count = 0
@@ -775,7 +787,7 @@ class SimCleanerAdapter(CleanerHAL):
                     "y": wy,
                     "yaw_deg": wp_yaw,
                     "max_speed_mps": cruise_v,
-                    "pos_tol_m": 0.22 if (is_final and should_align_final_yaw) else 0.24,
+                    "pos_tol_m": 0.38 if (is_final and is_dock_goal) else (0.22 if (is_final and should_align_final_yaw) else 0.30),
                 }
                 resp = self.kit.send_command("drive_to_pose", drive_params)
                 if not resp.get("ok"):

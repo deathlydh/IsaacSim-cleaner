@@ -1478,16 +1478,23 @@ class LiveCleanerController:
                     )
                     self._drive_prev_heading_err = err_rad
                     wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.35 * err_rad + 0.14 * d_err))
-                    if abs(err_deg) > self.TURN_IN_PLACE_ERR_DEG:
-                        # Turn in place ONLY for sharp heading errors > 75 deg
+                    # Prevent close-range limit-cycle orbiting around waypoints in 1.0x real-time 4WD skid-steer:
+                    # keep wide sweeping arcs (<= 75 deg) far from goal, but pivot cleanly if misaligned within 1.25 m.
+                    eff_turn_deg = 28.0 if dist < 1.25 else self.TURN_IN_PLACE_ERR_DEG
+                    if abs(err_deg) > eff_turn_deg:
+                        # Turn in place for sharp heading errors (> 75 deg far, > 28 deg near goal)
                         vx_cmd = 0.0
                         if abs(wz_cmd) < 0.45:
                             wz_cmd = math.copysign(0.45, err_rad)
                     else:
-                        # Smoothly arc toward waypoint while driving forward (abs(err_deg) <= 75 deg)
+                        # Smoothly arc toward waypoint while driving forward with proportional close-range braking
                         align = max(0.25, math.cos(err_rad))
-                        approach = min(1.0, dist / 0.85)
-                        vx_cmd = max(0.18, self._drive_max_speed_mps * approach * align)
+                        approach_v = (
+                            min(self._drive_max_speed_mps, max(0.14, 1.05 * dist))
+                            if dist < 1.25
+                            else self._drive_max_speed_mps
+                        )
+                        vx_cmd = max(0.14, approach_v * align)
                         vx_cmd = min(self._drive_max_speed_mps, vx_cmd)
                         if not physx_active and dt > 0.0:
                             vx_cmd = min(vx_cmd, dist / dt)
@@ -1793,7 +1800,7 @@ class LiveCleanerController:
                 yaw_raw = params.get("yaw_deg", None)
                 yaw_opt = _wrap_angle_deg(float(yaw_raw)) if (yaw_raw is not None and str(yaw_raw).strip() != "") else None
                 max_speed = max(0.15, min(self.MAX_VX_MPS, float(params.get("max_speed_mps", 1.25))))
-                pos_tol = max(0.05, min(0.25, float(params.get("pos_tol_m", 0.22))))
+                pos_tol = max(0.05, min(0.45, float(params.get("pos_tol_m", 0.22))))
                 yaw_tol = max(2.0, min(45.0, float(params.get("yaw_tol_deg", 10.0))))
 
                 dist = math.hypot(x - self.pose[0], y - self.pose[1])

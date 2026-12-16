@@ -33,6 +33,27 @@ SITE_SCENE_MAP = {
 DEFAULT_SITE_ID = "street_plaza"
 
 
+def _enable_realtime_stepping() -> None:
+    """Disable Kit fixed-dt manual run-loop mode so CPU PhysX runs at true 1.0x wall-clock speed."""
+    try:
+        import carb.settings
+
+        settings = carb.settings.get_settings()
+        settings.set("/app/player/useFixedTimeStepping", False)
+        settings.set("/app/player/useFastMode", False)
+        settings.set("/persistent/simulation/minFrameRate", 10)
+    except Exception:
+        pass
+    try:
+        import omni.kit.loop
+
+        iface = omni.kit.loop._loop.acquire_loop_interface()
+        iface.set_manual_mode(False, "main")
+        iface.set_manual_mode(False, "rendering_0")
+    except Exception:
+        pass
+
+
 def _sync_rtx_camera_exposure(stage: Any, prim_paths: tuple[str, ...]) -> None:
     """Author canonical physical camera exposure on session layer so USDRT/Fabric never drifts to f/1.0, 1.0s after stage switches."""
     if stage is None:
@@ -161,10 +182,19 @@ async def switch_cleaner_scene(
         # 4. Aim primary viewport to `/World/Review/Overview`
         overview_ok = _aim_overview_camera(new_stage)
 
-        # 5. Play timeline and settle physics
+        # 5. Extend timeline range, play physics, settle, then disable Kit fixed-dt manual_mode for true 1.0x real-time
+        try:
+            timeline.set_end_time(max(3600.0, float(timeline.get_end_time())))
+            timeline.set_looping(True)
+        except Exception:
+            pass
         timeline.play()
         for _ in range(3):
             await app.next_update_async()
+        if not timeline.is_playing():
+            timeline.play()
+            await app.next_update_async()
+        _enable_realtime_stepping()
 
         # 6. Update LiveCleanerController stage
         if ctrl is not None and callable(getattr(ctrl, "set_stage", None)):
@@ -230,10 +260,19 @@ async def safe_open_cleaner_scene(
     # 4. Aim primary viewport to Overview camera
     _aim_overview_camera(stage)
 
-    # 5. Play timeline & start TCP :8227 + HTTP :8765 services with live async site_switch_callback
+    # 5. Extend timeline range, play physics, settle, then disable Kit fixed-dt manual_mode for true 1.0x real-time
+    try:
+        timeline.set_end_time(max(3600.0, float(timeline.get_end_time())))
+        timeline.set_looping(True)
+    except Exception:
+        pass
     timeline.play()
     for _ in range(3):
         await app.next_update_async()
+    if not timeline.is_playing():
+        timeline.play()
+        await app.next_update_async()
+    _enable_realtime_stepping()
 
     services = start_live_services(
         tcp_port=tcp_port,
