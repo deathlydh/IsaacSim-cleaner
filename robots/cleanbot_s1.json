@@ -9,8 +9,8 @@
   "visual_design_notes": {
     "scale_note": "ВАЖНО: на рендерах робот выглядит слишком маленьким. В 3D-модели и симуляции строим ПОЛНОРАЗМЕРНЫЙ кампусный робот (~1.42 м длина, 0.92 м ширина ковша, ~0.92-1.08 м высота, колёса d=38 см), чтобы уверенно чистить тротуары и сугробы!",
     "drive_base": "Коммерческий стиль Yarbo Core (docs/concept_render_yarbo.jpg) на проверенной 4WD-базе: закрытый монолитный матово-чёрный индустриальный корпус шасси со скосами и боковыми защитными накладками, видимый боковой жёлто-красный грибок E-STOP с предупредительной табличкой, внедорожные 4WD-колёса d=38 см с зимними стальными цепями и мощный передний Quick-Hitch с двумя силовыми рычагами.",
-    "perception_deck": "Благородный бордово-красный скошенный корпус ('PERCEPTION MODULE') поверх чёрного шасси, спереди во всю ширину чёрная панорамная сенсорная маска со встроенными широкоугольными линзами (правый угол маски = FrontCamera без мачты + боковые камеры заподлицо), тонкая центральная LED-полоса под маской; на крыше 2 белых грибка RTK-GNSS, цилиндрический 360° Ouster LiDAR спереди и компактный оранжевый маячок.",
-    "snow_plow_auger": "Глубокий фиолетовый металлик ('СНЕГООЧИСТИТЕЛЬ', ширина 0.92 м), жёлто-чёрная диагональная маркировка на боковинах ковша, 2 квадратных LED-прожектора сверху на стойках, открытый зубчатый спиральный шнек с центральным металлическим редуктором, смещённый поворотный желоб (y=-0.22 м) с серебристым актуатором и 3D-факелом выброса снега SnowThrowPlume (скрыт по умолчанию)."
+    "perception_deck": "Приземистый, широкий, плавно сглаженный автомобильный корпус матового бордового цвета ('PERCEPTION MODULE', высота ~0.28 м поверх чёрного шасси, roughness=0.58, metallic=0.08 без глянца) с плавным наклоном капота и закруглёнными плечами; спереди во всю ширину выпуклая чёрная панорамная сенсорная маска с утопленной рамкой и 5 крупными стеклянными линзами (2 широкоугольные по углам + стереопара + центральный ToF; левый угол маски = FrontCamera без мачты), тонкая светящаяся LED-полоса под маской; на обоих бортах отчётливые утопленные EV-подиумы боковых камер (LeftCamera/RightCamera); на плавной крыше 2 белых грибка RTK-GNSS, передний 360° Ouster LiDAR и компактный оранжевый маячок.",
+    "snow_plow_auger": "Глубокий сатиново-металлический фиолетовый ('СНЕГООЧИСТИТЕЛЬ', ширина 0.92 м), жёлто-чёрная диагональная маркировка на боковинах ковша, 2 квадратных quad-LED прожектора сверху на стойках, открытый зубчатый спиральный шнек с центральным алюминиевым редуктором, смещённый поворотный желоб (y=-0.22 м) с серебристым линейным актуатором и выходным раструбом ChuteNozzle для баллистических снежных частиц."
   },
   "default_site_id": "street_plaza",
   "default_attachment_type": "snow_plow_auger",
@@ -81,7 +81,7 @@
       "dimensions_m": {
         "length": 0.88,
         "width": 0.66,
-        "height": 0.34,
+        "height": 0.28,
         "z_bottom": 0.52
       },
       "interlock_rule": "perception_active_when_driving_or_scanning",
@@ -91,7 +91,7 @@
         "lidar_360": {
           "preferred_cad": "Ouster_OS1_or_Velodyne_VLP16",
           "prim_rel_path": "Sensors/Lidar360",
-          "mount_xyz_m": [0.24, 0.0, 0.92],
+          "mount_xyz_m": [0.24, 0.0, 0.83],
           "range_min_m": 0.25,
           "range_max_m": 20.0,
           "num_rays_telemetry": 90
@@ -99,9 +99,9 @@
         "front_camera": {
           "preferred_cad": "Intel_RealSense_D455",
           "prim_rel_path": "Sensors/FrontCamera",
-          "mount_xyz_m": [0.46, 0.26, 0.86],
+          "mount_xyz_m": [0.46, 0.25, 0.725],
           "yaw_deg": 0.0,
-          "pitch_deg": -20.0,
+          "pitch_deg": -18.0,
           "resolution": [1280, 720],
           "hfov_deg": 78.0
         },
@@ -215,7 +215,7 @@
     "beacon": "/World/Robot/PerceptionDeck/SafetyBeacon",
     "snow_auger": "/World/Robot/CleaningAttachment/SnowAuger",
     "snow_chute": "/World/Robot/CleaningAttachment/DischargeChute",
-    "snow_throw_plume": "/World/Robot/CleaningAttachment/DischargeChute/SnowThrowPlume",
+    "chute_nozzle": "/World/Robot/CleaningAttachment/DischargeChute/ChuteNozzle",
     "snow_blade": "/World/Robot/CleaningAttachment/PlowBlade",
     "left_brush": "/World/Robot/CleaningAttachment/LeftSideBrush",
     "right_brush": "/World/Robot/CleaningAttachment/RightSideBrush"

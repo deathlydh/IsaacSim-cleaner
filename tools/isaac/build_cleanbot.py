@@ -10,8 +10,9 @@ Reads `robots/cleanbot_s1.json` and builds the modular Sim-to-Real CleanBot S1 a
     `Sensors/Lidar360`, `Sensors/FrontCamera`, `Sensors/FloorCamera`, `Sensors/LeftCamera`,
     `Sensors/RightCamera`, `Sensors/IMU`)
   - `/World/Robot/CleaningAttachment` (fixed at front quick-hitch `[0.50, 0.0, 0.28]`; contains
-    `SnowShell`, `SnowAuger`, `DischargeChute`, `PlowBlade`, `VacuumShell`, `LeftSideBrush`,
-    `RightSideBrush`, with clean visibility toggling between `snow_plow_auger` and `indoor_vacuum`)
+    `SnowShell`, `SnowAuger`, `DischargeChute` + `DischargeChute/ChuteNozzle`, `PlowBlade`,
+    `VacuumShell`, `LeftSideBrush`, `RightSideBrush`, with clean visibility toggling between
+    `snow_plow_auger` and `indoor_vacuum`)
   - CPU PhysX scene (`enableGPUDynamics=False`, `broadphaseType='MBP'`).
 """
 from __future__ import annotations
@@ -380,8 +381,8 @@ def author_cleanbot_into_stage(
     UsdPhysics.RigidBodyAPI.Apply(pd_prim)
     pd_mass = UsdPhysics.MassAPI.Apply(pd_prim)
     pd_mass.CreateMassAttr(16.0)
-    pd_mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.64))
-    pd_mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.75, 1.15, 1.35))
+    pd_mass.CreateCenterOfMassAttr(Gf.Vec3f(0.0, 0.0, 0.62))
+    pd_mass.CreateDiagonalInertiaAttr(Gf.Vec3f(0.72, 1.10, 1.32))
     pd_prim.CreateAttribute("cleaner:moduleRole", Sdf.ValueTypeNames.String, custom=True).Set(str(pd_cfg["role"]))
     pd_prim.CreateAttribute("cleaner:interlockRule", Sdf.ValueTypeNames.String, custom=True).Set(str(pd_cfg["interlock_rule"]))
 
@@ -405,8 +406,8 @@ def author_cleanbot_into_stage(
     led_bar = uv_box_mesh(
         stage,
         f"{pd_path}/LedStatusBar",
-        (0.446, 0.0, 0.742),
-        (0.008, 0.168, 0.013),
+        (0.432, 0.0, 0.628),
+        (0.008, 0.176, 0.013),
         led_mat,
         no_shadow=True,
     )
@@ -414,9 +415,9 @@ def author_cleanbot_into_stage(
 
     beacon = UsdGeom.Cylinder.Define(stage, f"{pd_path}/SafetyBeacon")
     beacon.CreateAxisAttr("Z")
-    beacon.CreateRadiusAttr(0.027)
-    beacon.CreateHeightAttr(0.034)
-    UsdGeom.XformCommonAPI(beacon).SetTranslate(Gf.Vec3d(-0.33, -0.115, 0.925))
+    beacon.CreateRadiusAttr(0.026)
+    beacon.CreateHeightAttr(0.032)
+    UsdGeom.XformCommonAPI(beacon).SetTranslate(Gf.Vec3d(-0.31, -0.125, 0.822))
     UsdShade.MaterialBindingAPI.Apply(beacon.GetPrim()).Bind(beacon_mat)
 
     # Sensors scope matching robots/cleanbot_s1.json exactly
@@ -494,12 +495,16 @@ def author_cleanbot_into_stage(
     chute_xf.AddRotateZOp(UsdGeom.XformOp.PrecisionDouble).Set(-30.0)
     _add_asset_reference(chute_xf.GetPrim(), (root / "assets" / "meshes" / "snow_chute.usdc").resolve().as_posix())
 
-    # Volumetric 3D snow throw plume child prim (strictly INVISIBLE by default; live controller enables during auger spin)
-    plume_xf = UsdGeom.Xform.Define(stage, f"{att_path}/DischargeChute/SnowThrowPlume")
-    _add_asset_reference(plume_xf.GetPrim(), (root / "assets" / "meshes" / "snow_throw_plume.usdc").resolve().as_posix())
-    UsdGeom.Imageable(plume_xf).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
-    UsdGeom.PrimvarsAPI(plume_xf).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
-    plume_xf.GetPrim().CreateAttribute("cleaner:defaultHidden", Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+    # Clean discharge nozzle exit anchor in DischargeChute local coordinates (for ballistic snow ejecta particles)
+    nozzle_local_xyz = (0.175, 0.0, 0.490)
+    nozzle_xf = UsdGeom.Xform.Define(stage, f"{att_path}/DischargeChute/ChuteNozzle")
+    nozzle_xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(*nozzle_local_xyz))
+    nozzle_xf.AddRotateYOp(UsdGeom.XformOp.PrecisionDouble).Set(-18.0)
+    nozzle_prim = nozzle_xf.GetPrim()
+    nozzle_prim.CreateAttribute("cleaner:nozzleLocalXyzM", Sdf.ValueTypeNames.Double3, custom=True).Set(
+        Gf.Vec3d(*nozzle_local_xyz)
+    )
+    nozzle_prim.CreateAttribute("cleaner:exitElevationDeg", Sdf.ValueTypeNames.Double, custom=True).Set(18.0)
 
     blade_xf = UsdGeom.Xform.Define(stage, f"{att_path}/PlowBlade")
     blade_xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Vec3d(0.72, 0.0, 0.032))
@@ -540,9 +545,6 @@ def author_cleanbot_into_stage(
                     UsdGeom.Imageable(p).CreateVisibilityAttr().Set(
                         UsdGeom.Tokens.inherited if not show_snow else UsdGeom.Tokens.invisible
                     )
-            plume_p = stage.GetPrimAtPath(f"{att_path}/DischargeChute/SnowThrowPlume")
-            if plume_p and plume_p.IsValid():
-                UsdGeom.Imageable(plume_p).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
             robot_prim.GetAttribute("cleaner:activeAttachment").Set(mode)
             att_prim.GetAttribute("cleaner:activeAttachment").Set(mode)
     vset.SetVariantSelection(attachment)
@@ -576,9 +578,6 @@ def set_robot_attachment(stage: Any, attachment_type: str, robot_root_path: str 
             UsdGeom.Imageable(p).CreateVisibilityAttr().Set(
                 UsdGeom.Tokens.inherited if not show_snow else UsdGeom.Tokens.invisible
             )
-    plume_p = stage.GetPrimAtPath(f"{att_path}/DischargeChute/SnowThrowPlume")
-    if plume_p and plume_p.IsValid():
-        UsdGeom.Imageable(plume_p).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
     for prim_p in (robot_root_path, att_path):
         prim = stage.GetPrimAtPath(prim_p)
         if prim and prim.IsValid():
