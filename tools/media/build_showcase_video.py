@@ -1,15 +1,15 @@
-"""Reproducible showcase video builder for CleanBot S1 (NVIDIA Isaac Sim 6.1 Digital Twin).
+"""High-production commercial showcase video builder for CleanBot S1 (NVIDIA Isaac Sim 6.1).
+
+Design philosophy (Apple Keynote / Figure AI / Rivian commercial aesthetic):
+  - ZERO neon pill badges, ZERO colored status dots, ZERO rounded glowing UI cards, ZERO debug jargon.
+  - Pure matte cinema obsidian (#090A0D), hairline 1px neutral framing, floating Swiss editorial typography,
+    subtle filmic S-curve color grading, pixel-locked 3D studio attachment morph (Snow Blower -> Vacuum),
+    and studio-mastered 48 kHz Stereo AAC score + time-synced robotics foley.
 
 Produces:
-  1. reports/showcase/cleanbot_s1_linkedin_en.mp4  (1920x1080 @ 30 FPS, H.264, EN titles)
-  2. reports/showcase/cleanbot_s1_client_ru.mp4    (1920x1080 @ 30 FPS, H.264, RU titles)
-  3. docs/media/cleanbot_s1_demo_preview.mp4       (1280x720  @ 30 FPS, H.264, compact preview < 12 MB)
-  4. Optimized palettegen GIFs:
-       - docs/media/cleanbot_front_cv_live.gif
-       - docs/media/cleanbot_campus_vacuum_3d.gif
-
-Strictly uses ffmpeg (via imageio-ffmpeg) with `-c:v libx264 -pix_fmt yuv420p -movflags +faststart`
-(NO OpenCV mp4v) for full LinkedIn / Telegram / iOS / browser compatibility.
+  1. reports/showcase/cleanbot_s1_linkedin_en.mp4  (1920x1080 @ 30 FPS, H.264 + AAC 192k, EN)
+  2. reports/showcase/cleanbot_s1_client_ru.mp4    (1920x1080 @ 30 FPS, H.264 + AAC 192k, RU)
+  3. docs/media/cleanbot_s1_demo_preview.mp4       (1280x720  @ 30 FPS, H.264 + AAC 128k, < 10 MB)
 """
 from __future__ import annotations
 
@@ -17,13 +17,12 @@ import argparse
 import math
 from pathlib import Path
 import subprocess
-import sys
 from typing import Any, Callable
 
 import cv2
 import imageio_ffmpeg
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 RAW_ROOT = ROOT / "reports" / "showcase" / "_raw"
@@ -32,26 +31,19 @@ QA_DIR = ROOT / "reports" / "live_isaac_qa"
 PREVIEW_DIR = ROOT / "reports" / "scene_preview"
 MEDIA_DIR = ROOT / "docs" / "media"
 VERIFY_DIR = OUT_DIR / "_verify"
+AUDIO_WAV = RAW_ROOT / "showcase_audio.wav"
 
 W, H = 1920, 1080
 FPS = 30
-XFADE_FRAMES = 14  # 0.47s smooth crossfade
+XFADE = 10  # 0.33s crisp cinema transition
 
-# Dark Industrial Design Tokens (matching CleanBot S1 SCADA UI)
-BG_DARK = (7, 11, 20)
-CARD_BG = (11, 18, 34, 224)
-CARD_BG_SOLID = (12, 20, 36)
-BORDER_SUBTLE = (71, 85, 105, 150)
-ACCENT_CYAN = (56, 189, 248)
-ACCENT_VIOLET = (167, 139, 250)
-ACCENT_EMERALD = (16, 185, 129)
-ACCENT_AMBER = (245, 158, 11)
-ACCENT_RED = (239, 68, 68)
-TEXT_PRIMARY = (248, 250, 252)
-TEXT_SECONDARY = (186, 200, 220)
-TEXT_MUTED = (148, 163, 184)
+# Matte Cinema Editorial Palette (zero neon slop)
+BG_OBSIDIAN = (9, 10, 13)
+TEXT_WHITE = (252, 252, 254)
+TEXT_SOFT = (218, 222, 230)
+TEXT_MUTED = (146, 152, 165)
+HAIRLINE = (255, 255, 255, 34)
 
-# Windows fonts with full Latin + Cyrillic coverage
 FONT_DIR = Path(r"C:\Windows\Fonts")
 
 
@@ -71,12 +63,10 @@ class Fonts:
         key = (weight, size)
         if key not in self._cache:
             mapping = {
-                "black": ("seguibl.ttf", "segoeuib.ttf", "arialbd.ttf"),
                 "bold": ("segoeuib.ttf", "arialbd.ttf"),
                 "semibold": ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"),
                 "regular": ("segoeui.ttf", "arial.ttf"),
-                "mono_bold": ("consolab.ttf", "segoeuib.ttf"),
-                "mono": ("consola.ttf", "segoeui.ttf"),
+                "light": ("segoeuil.ttf", "segoeui.ttf", "arial.ttf"),
             }
             self._cache[key] = _load_font(mapping.get(weight, ("segoeui.ttf",)), size)
         return self._cache[key]
@@ -86,7 +76,7 @@ FONTS = Fonts()
 
 
 # ---------------------------------------------------------------------------
-# Easing & image utility helpers
+# Easing, Cinema Color Grade, and Image Helpers
 # ---------------------------------------------------------------------------
 def ease_out_cubic(t: float) -> float:
     t = max(0.0, min(1.0, t))
@@ -98,6 +88,32 @@ def ease_in_out_cubic(t: float) -> float:
     return 4.0 * t * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 3) / 2.0
 
 
+def text_envelope(t: float, fade_in: float = 0.14, fade_out: float = 0.14) -> float:
+    """Smooth fade-in and clean fade-out BEFORE cuts so titles never collide across transitions."""
+    a_in = ease_out_cubic(min(1.0, t / max(1e-4, fade_in)))
+    a_out = ease_out_cubic(min(1.0, (1.0 - t) / max(1e-4, fade_out)))
+    return min(a_in, a_out)
+
+
+_S_CURVE_LUT: np.ndarray | None = None
+
+
+def cinema_grade(rgb: np.ndarray, *, sharpen: float = 0.18) -> np.ndarray:
+    """Subtle filmic S-curve contrast & clean micro-sharpening so RTX renders pop like commercial film."""
+    global _S_CURVE_LUT
+    if _S_CURVE_LUT is None:
+        x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        # Gentle film S-curve preserving snow highlights while deepening wet cobblestone blacks
+        s = x - 0.042 * np.sin(2.0 * np.pi * x)
+        s = np.clip(s * 1.02 - 0.008, 0.0, 1.0)
+        _S_CURVE_LUT = np.round(s * 255.0).astype(np.uint8)
+    graded = cv2.LUT(rgb, _S_CURVE_LUT)
+    if sharpen > 0.01:
+        blur = cv2.GaussianBlur(graded, (0, 0), 1.15)
+        graded = cv2.addWeighted(graded, 1.0 + sharpen, blur, -sharpen, 0.0)
+    return graded
+
+
 def load_rgb(path: Path) -> np.ndarray:
     bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if bgr is None:
@@ -106,7 +122,6 @@ def load_rgb(path: Path) -> np.ndarray:
 
 
 def resize_cover(img: np.ndarray, target_w: int, target_h: int, zoom: float = 1.0, pan_x: float = 0.0, pan_y: float = 0.0) -> np.ndarray:
-    """Scale image to fill (target_w, target_h) with exact aspect ratio, optional zoom & pan (-1..1)."""
     ih, iw = img.shape[:2]
     scale = max(target_w / iw, target_h / ih) * max(1.0, zoom)
     nw, nh = int(round(iw * scale)), int(round(ih * scale))
@@ -118,107 +133,59 @@ def resize_cover(img: np.ndarray, target_w: int, target_h: int, zoom: float = 1.
     return resized[oy : oy + target_h, ox : ox + target_w].copy()
 
 
-def resize_contain(img: np.ndarray, target_w: int, target_h: int, bg: tuple[int, int, int] = BG_DARK) -> np.ndarray:
-    """Scale image to fit cleanly inside (target_w, target_h) preserving aspect ratio."""
-    ih, iw = img.shape[:2]
-    scale = min(target_w / iw, target_h / ih)
-    nw, nh = max(1, int(round(iw * scale))), max(1, int(round(ih * scale)))
-    resized = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
-    canvas = np.full((target_h, target_w, 3), bg, dtype=np.uint8)
-    ox = (target_w - nw) // 2
-    oy = (target_h - nh) // 2
-    canvas[oy : oy + nh, ox : ox + nw] = resized
-    return canvas
-
-
 class FrameSequence:
-    """Lazy-cached frame sequence with smooth temporal interpolation."""
-
-    def __init__(self, paths: list[Path]) -> None:
+    def __init__(self, paths: list[Path], *, grade: bool = True) -> None:
         if not paths:
             raise ValueError("Empty FrameSequence")
         self.paths = paths
+        self.grade = grade
         self._cache: dict[int, np.ndarray] = {}
 
-    def __len__(self) -> int:
-        return len(self.paths)
-
-    def _get(self, idx: int) -> np.ndarray:
+    def sample(self, norm_t: float) -> np.ndarray:
+        t = max(0.0, min(1.0, norm_t))
+        idx = int(round(t * (len(self.paths) - 1)))
         idx = max(0, min(len(self.paths) - 1, idx))
         if idx not in self._cache:
-            # Keep memory bounded (~60 frames cached per sequence)
-            if len(self._cache) > 64:
+            if len(self._cache) > 56:
                 self._cache.pop(next(iter(self._cache)))
-            self._cache[idx] = load_rgb(self.paths[idx])
+            im = load_rgb(self.paths[idx])
+            if self.grade:
+                im = cinema_grade(im, sharpen=0.18)
+            self._cache[idx] = im
         return self._cache[idx]
 
-    def sample(self, norm_t: float, *, blend: bool = True) -> np.ndarray:
-        t = max(0.0, min(1.0, norm_t))
-        pos = t * (len(self.paths) - 1)
-        i0 = int(math.floor(pos))
-        i1 = min(len(self.paths) - 1, i0 + 1)
-        frac = pos - i0
-        f0 = self._get(i0)
-        if not blend or i0 == i1 or frac < 0.04:
-            return f0
-        if frac > 0.96:
-            return self._get(i1)
-        f1 = self._get(i1)
-        return cv2.addWeighted(f0, 1.0 - frac, f1, frac, 0.0)
-
 
 # ---------------------------------------------------------------------------
-# Dark Industrial HUD & Overlay Drawing (PIL RGBA composited cleanly)
+# Pure Editorial Cinema Typography & Matte Framing (ZERO pills / dots / neon)
 # ---------------------------------------------------------------------------
-_VIGNETTE_BOTTOM: np.ndarray | None = None
-_GRID_BG_CACHE: np.ndarray | None = None
+_FEATHER_GRAD: np.ndarray | None = None
+_MATTE_BG: np.ndarray | None = None
 
 
-def get_bottom_vignette() -> np.ndarray:
-    global _VIGNETTE_BOTTOM
-    if _VIGNETTE_BOTTOM is None:
-        alpha = np.zeros((H, W), dtype=np.float32)
-        band = 300
-        ramp = np.linspace(0.0, 0.82, band, dtype=np.float32) ** 1.35
-        alpha[H - band :, :] = ramp[:, None]
-        # Subtle top vignette too for top pills
-        top_band = 110
-        top_ramp = np.linspace(0.58, 0.0, top_band, dtype=np.float32) ** 1.2
-        alpha[:top_band, :] = np.maximum(alpha[:top_band, :], top_ramp[:, None])
-        _VIGNETTE_BOTTOM = alpha
-    return _VIGNETTE_BOTTOM
-
-
-def apply_vignette(rgb: np.ndarray, strength: float = 1.0) -> np.ndarray:
-    v = get_bottom_vignette() * strength
-    out = rgb.astype(np.float32)
-    # Blend toward BG_DARK
-    bg = np.array(BG_DARK, dtype=np.float32)[None, None, :]
-    out = out * (1.0 - v[:, :, None]) + bg * v[:, :, None]
-    return np.clip(out, 0, 255).astype(np.uint8)
-
-
-def get_industrial_bg() -> np.ndarray:
-    """Crisp dark slate background with architectural subtle blueprint grid + ambient bloom."""
-    global _GRID_BG_CACHE
-    if _GRID_BG_CACHE is None:
-        base = np.full((H, W, 3), BG_DARK, dtype=np.float32)
+def get_matte_bg() -> np.ndarray:
+    """Clean, rich matte cinema obsidian with an ultra-subtle neutral center vignette (zero grid, zero neon)."""
+    global _MATTE_BG
+    if _MATTE_BG is None:
         yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-        # Subtle cyan bloom top-left, violet bloom bottom-right
-        d1 = ((xx - W * 0.22) / (W * 0.55)) ** 2 + ((yy - H * 0.14) / (H * 0.55)) ** 2
-        d2 = ((xx - W * 0.82) / (W * 0.55)) ** 2 + ((yy - H * 0.88) / (H * 0.55)) ** 2
-        bloom1 = np.exp(-d1 * 2.2)[:, :, None] * np.array([12.0, 42.0, 62.0], dtype=np.float32)
-        bloom2 = np.exp(-d2 * 2.2)[:, :, None] * np.array([34.0, 20.0, 58.0], dtype=np.float32)
-        base = base + bloom1 + bloom2
-        img = np.clip(base, 0, 255).astype(np.uint8)
-        # Subtle 48px grid
-        grid_col = (18, 28, 46)
-        for x in range(0, W, 48):
-            img[:, x : x + 1] = np.clip(img[:, x : x + 1].astype(np.int16) + 7, 0, 255).astype(np.uint8)
-        for y in range(0, H, 48):
-            img[y : y + 1, :] = np.clip(img[y : y + 1, :].astype(np.int16) + 7, 0, 255).astype(np.uint8)
-        _GRID_BG_CACHE = img
-    return _GRID_BG_CACHE.copy()
+        d = ((xx - W * 0.5) / (W * 0.65)) ** 2 + ((yy - H * 0.45) / (H * 0.65)) ** 2
+        glow = np.exp(-d * 1.45) * 14.0
+        base = np.full((H, W, 3), BG_OBSIDIAN, dtype=np.float32) + glow[:, :, None]
+        _MATTE_BG = np.clip(base, 0, 255).astype(np.uint8)
+    return _MATTE_BG.copy()
+
+
+def apply_cinema_feather(rgb: np.ndarray, *, bottom_strength: float = 0.78, top_strength: float = 0.32) -> np.ndarray:
+    """Feathered cinema matte gradient behind floating white typography (no box edges)."""
+    global _FEATHER_GRAD
+    if _FEATHER_GRAD is None:
+        _FEATHER_GRAD = np.linspace(0.0, 1.0, 310, dtype=np.float32) ** 1.55
+    alpha = np.zeros((H, W), dtype=np.float32)
+    alpha[H - 310 :, :] = _FEATHER_GRAD[:, None] * bottom_strength
+    if top_strength > 0.01:
+        top_r = (np.linspace(1.0, 0.0, 120, dtype=np.float32) ** 1.4) * top_strength
+        alpha[:120, :] = np.maximum(alpha[:120, :], top_r[:, None])
+    out = rgb.astype(np.float32) * (1.0 - alpha[:, :, None]) + np.array([7.0, 8.0, 11.0], dtype=np.float32) * alpha[:, :, None]
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def _text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> tuple[int, int]:
@@ -226,925 +193,525 @@ def _text_size(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFon
     return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
 
 
-def draw_pill(
+def draw_shadow_text(
     draw: ImageDraw.ImageDraw,
-    x: int,
-    y: int,
+    pos: tuple[int, int],
     text: str,
-    *,
     font: ImageFont.FreeTypeFont,
-    accent: tuple[int, int, int] = ACCENT_CYAN,
-    bg: tuple[int, int, int, int] = (10, 17, 32, 224),
-    text_color: tuple[int, int, int] = TEXT_PRIMARY,
-    dot: bool = True,
-    pad_x: int = 16,
-    pad_y: int = 9,
-    align_right: bool = False,
-) -> tuple[int, int, int, int]:
-    tw, th = _text_size(draw, text, font)
-    dot_w = 16 if dot else 0
-    w = tw + dot_w + pad_x * 2
-    h = th + pad_y * 2 + 2
-    x0 = (x - w) if align_right else x
-    y0 = y
-    draw.rounded_rectangle([x0, y0, x0 + w, y0 + h], radius=h // 2, fill=bg, outline=(*accent, 145), width=2)
-    tx = x0 + pad_x
-    if dot:
-        r = 5
-        cy = y0 + h // 2
-        draw.ellipse([tx, cy - r, tx + 2 * r, cy + r], fill=(*accent, 255))
-        tx += dot_w
-    draw.text((tx, y0 + pad_y - 2), text, font=font, fill=(*text_color, 255))
-    return (x0, y0, x0 + w, y0 + h)
+    color: tuple[int, int, int],
+    alpha: float = 1.0,
+    shadow: bool = True,
+) -> None:
+    a = int(round(max(0.0, min(1.0, alpha)) * 255))
+    if a <= 2:
+        return
+    if shadow:
+        sa = int(round(a * 0.48))
+        draw.text((pos[0], pos[1] + 2), text, font=font, fill=(0, 0, 0, sa))
+    draw.text(pos, text, font=font, fill=(*color, a))
 
 
-def draw_lower_third(
-    overlay: Image.Image,
+def draw_floating_caption(
+    ov: Image.Image,
     *,
-    tag: str,
     title: str,
     subtitle: str,
-    accent: tuple[int, int, int] = ACCENT_CYAN,
-    pills: list[tuple[str, tuple[int, int, int]]] | None = None,
-    alpha_scale: float = 1.0,
-    y_offset: int = 0,
+    alpha: float,
+    x: int = 84,
+    y_bottom: int = 1008,
+    y_shift: int = 0,
+    title_size: int = 54,
+    sub_size: int = 25,
+    shadow: bool = True,
 ) -> None:
-    if alpha_scale <= 0.01:
+    """Clean Apple/Figure-style floating typography with ZERO box, ZERO borders, ZERO dots."""
+    if alpha <= 0.01:
         return
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
+    d = ImageDraw.Draw(ov)
+    f_t = FONTS.get("semibold", title_size)
+    f_s = FONTS.get("regular", sub_size)
+    _, th = _text_size(d, title, f_t)
+    _, sh = _text_size(d, subtitle, f_s) if subtitle else (0, 0)
+    total_h = th + (14 + sh if subtitle else 0)
+    y0 = y_bottom - total_h + y_shift
 
-    f_tag = FONTS.get("mono_bold", 17)
-    f_title = FONTS.get("black", 42)
-    f_sub = FONTS.get("semibold", 23)
-    f_pill = FONTS.get("semibold", 18)
-
-    # Measure widths dynamically so nothing ever clips!
-    tag_w, tag_h = _text_size(d, tag, f_tag)
-    title_w, title_h = _text_size(d, title, f_title)
-    sub_w, sub_h = _text_size(d, subtitle, f_sub) if subtitle else (0, 0)
-
-    pills_row_w = 0
-    if pills:
-        for txt, _col in pills:
-            pw, _ = _text_size(d, txt, f_pill)
-            pills_row_w += pw + 48 + 12
-
-    card_w = min(W - 96, max(tag_w + 60, title_w + 68, sub_w + 68, pills_row_w + 52))
-    has_pills = bool(pills)
-    card_h = 30 + tag_h + 10 + title_h + (12 + sub_h if subtitle else 0) + (56 if has_pills else 0) + 22
-    x0 = 48
-    y0 = H - 46 - card_h + y_offset
-
-    # Dark glass card + crisp left accent bar
-    d.rounded_rectangle(
-        [x0, y0, x0 + card_w, y0 + card_h],
-        radius=16,
-        fill=(9, 15, 29, 222),
-        outline=(*accent, 115),
-        width=2,
-    )
-    d.rounded_rectangle([x0, y0 + 14, x0 + 6, y0 + card_h - 14], radius=3, fill=(*accent, 255))
-
-    cy = y0 + 20
-    # Tag with live indicator dot
-    d.ellipse([x0 + 26, cy + 5, x0 + 36, cy + 15], fill=(*accent, 255))
-    d.text((x0 + 46, cy), tag, font=f_tag, fill=(*accent, 255))
-    cy += tag_h + 8
-
-    # Main headline
-    d.text((x0 + 26, cy), title, font=f_title, fill=(*TEXT_PRIMARY, 255))
-    cy += title_h + 10
-
+    draw_shadow_text(d, (x, y0), title, f_t, TEXT_WHITE, alpha=alpha, shadow=shadow)
     if subtitle:
-        d.text((x0 + 26, cy), subtitle, font=f_sub, fill=(*TEXT_SECONDARY, 255))
-        cy += sub_h + 14
-
-    if pills:
-        px = x0 + 26
-        for txt, col in pills:
-            box = draw_pill(
-                d,
-                px,
-                cy,
-                txt,
-                font=f_pill,
-                accent=col,
-                bg=(15, 24, 44, 235),
-                pad_x=14,
-                pad_y=7,
-            )
-            px = box[2] + 10
-
-    if alpha_scale < 0.999:
-        r, g, b, a = layer.split()
-        a = a.point(lambda v: int(v * alpha_scale))
-        layer = Image.merge("RGBA", (r, g, b, a))
-    overlay.alpha_composite(layer)
+        draw_shadow_text(d, (x, y0 + th + 14), subtitle, f_s, TEXT_SOFT, alpha=alpha * 0.90, shadow=shadow)
 
 
 def composite_rgba(rgb: np.ndarray, overlay: Image.Image) -> np.ndarray:
     base = Image.fromarray(rgb, mode="RGB").convert("RGBA")
-    out = Image.alpha_composite(base, overlay).convert("RGB")
-    return np.asarray(out, dtype=np.uint8)
+    return np.asarray(Image.alpha_composite(base, overlay).convert("RGB"), dtype=np.uint8)
 
 
-def add_global_chrome(rgb: np.ndarray, *, chapter_label: str, top_right_pill: str | None, progress: float, accent: tuple[int, int, int] = ACCENT_CYAN) -> np.ndarray:
+def add_minimal_chrome(
+    rgb: np.ndarray,
+    *,
+    chapter_num: str,
+    chapter_name: str,
+    progress: float,
+    brand_right: bool = True,
+) -> np.ndarray:
+    """Ultra-minimal Swiss editorial corner index + subtle 2px white progress hairline (ZERO ovals, ZERO dots)."""
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
-    f_ch = FONTS.get("mono_bold", 16)
-    draw_pill(d, 36, 26, chapter_label, font=f_ch, accent=accent, bg=(9, 15, 29, 212), pad_x=14, pad_y=7)
-    if top_right_pill:
-        draw_pill(
-            d,
-            W - 36,
-            26,
-            top_right_pill,
-            font=f_ch,
-            accent=ACCENT_EMERALD,
-            bg=(9, 15, 29, 212),
-            pad_x=14,
-            pad_y=7,
-            align_right=True,
-        )
-    # Sleek 4px progress bar along bottom edge
-    d.rectangle([0, H - 4, W, H], fill=(15, 23, 42, 200))
+    f_num = FONTS.get("semibold", 16)
+    f_lbl = FONTS.get("regular", 15)
+
+    x0, y0 = 64, 40
+    draw_shadow_text(d, (x0, y0), chapter_num, f_num, TEXT_WHITE, alpha=0.82, shadow=True)
+    nw, nh = _text_size(d, chapter_num, f_num)
+    # Minimal hairline dash
+    ly = y0 + nh // 2 + 2
+    d.line([(x0 + nw + 12, ly), (x0 + nw + 30, ly)], fill=(255, 255, 255, 110), width=1)
+    draw_shadow_text(d, (x0 + nw + 42, y0 + 1), chapter_name.upper(), f_lbl, TEXT_SOFT, alpha=0.72, shadow=True)
+
+    if brand_right:
+        b_txt = "CLEANBOT S1"
+        bw, _ = _text_size(d, b_txt, f_num)
+        draw_shadow_text(d, (W - 64 - bw, y0), b_txt, f_num, TEXT_WHITE, alpha=0.68, shadow=True)
+
+    # Subtle 2px white cinema timeline progress hairline at very bottom
+    d.rectangle([0, H - 2, W, H], fill=(255, 255, 255, 24))
     pw = int(round(W * max(0.0, min(1.0, progress))))
     if pw > 0:
-        d.rectangle([0, H - 4, pw, H], fill=(*accent, 255))
+        d.rectangle([0, H - 2, pw, H], fill=(255, 255, 255, 155))
     return composite_rgba(rgb, ov)
 
 
+def paste_floating_screen(canvas: np.ndarray, img_rgb: np.ndarray, x0: int, y0: int, fw: int, fh: int, zoom: float = 1.0) -> Image.Image:
+    """Place a crisp UI/3D screen onto matte obsidian with soft ambient shadow + 1px neutral hairline."""
+    fitted = resize_cover(img_rgb, fw, fh, zoom=zoom)
+    # Soft dark drop shadow behind screen
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(ov)
+    sd.rounded_rectangle([x0 - 8, y0 + 10, x0 + fw + 8, y0 + fh + 22], radius=16, fill=(0, 0, 0, 145))
+    ov = ov.filter(ImageFilter.GaussianBlur(radius=18))
+
+    # Composite shadow first onto canvas
+    base = composite_rgba(canvas, ov).copy()
+    base[y0 : y0 + fh, x0 : x0 + fw] = fitted
+    canvas[:] = base
+
+    border_ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(border_ov)
+    bd.rectangle([x0, y0, x0 + fw - 1, y0 + fh - 1], outline=(255, 255, 255, 42), width=1)
+    return border_ov
+
+
 # ---------------------------------------------------------------------------
-# Bilingual Text Pack (EN for LinkedIn / RU for Client)
+# Human, Product-Focused Copy (ZERO technical jargon!)
 # ---------------------------------------------------------------------------
 COPY: dict[str, dict[str, Any]] = {
     "en": {
-        "brand_badge": "CLEANBOT S1 • ISAAC SIM 6.1",
-        "s1_chapter": "01 / 07 · LIVE 3D PHYSICS",
-        "s1_top_pill": "4WD • 0.92 m AUGER • 161×113 SNOW",
-        "s1_tag": "LIVE RTX SIMULATION  •  NVIDIA ISAAC SIM 6.1",
-        "s1_title": "CleanBot S1",
-        "s1_sub": "Autonomous Modular Winter & Campus Robot  |  Sim-to-Real Digital Twin",
-        "s2_chapter": "02 / 07 · MODULAR PLATFORM & 1-CLICK LAUNCH",
-        "s2a_header": "3-MODULE QUICK-HITCH ARCHITECTURE WITH HARDWARE MOTION INTERLOCK",
-        "s2a_snow_lbl": "WINTER CONFIG: SNOW PLOW + AUGER (0.92 m, NO VACUUM)",
-        "s2a_vac_lbl": "CAMPUS CONFIG: INDOOR DRY VACUUM (0.76 m, 35 L HOPPER)",
-        "s2a_m1_t": "1. DriveBase (Black)",
-        "s2a_m1_s": "4WD 1.42×0.92×1.04 m · E-STOP · 48V",
-        "s2a_m2_t": "2. PerceptionDeck (Red)",
-        "s2a_m2_s": "360° LiDAR · 4 Heated RTX Cams · RTK",
-        "s2a_m3_t": "3. Quick-Hitch (Violet)",
-        "s2a_m3_s": "Snow Auger ↔ Vacuum · Motion Interlock",
-        "s2b_tag": "ZERO-CLI ORCHESTRATOR  •  CLEANBOT_START.BAT",
-        "s2b_title": '1-Click "Services" Control Panel',
-        "s2b_sub": "Starts & auto-connects NVIDIA Isaac Sim 6.1 (:8227/:8765) and WSL2 ROS 2 Humble Nav2",
-        "s3_chapter": "03 / 07 · E1 SNOW CLEARING + SCADA + LIVE CV",
-        "s3_header": "SYNCHRONIZED AUTONOMOUS SNOW CLEARING (ZONE E1)  •  100% ZERO-SLIVER COVERAGE",
-        "s3_left_hdr": "NVIDIA ISAAC SIM 6.1 · LIVE 3D RTX VIEWPORT (161×113 HEIGHTFIELD + 72 EJECTA)",
-        "s3_rt_hdr": "LIVE SCADA CONSOLE · 60 FPS COVERAGE MAP & 3-MODULE INTERLOCK",
-        "s3_rb_hdr": "FRONT RTX CAMERA · PIXEL-ONLY CV (DRY SNOW 97% · 0% TRUTH-LEAK)",
-        "s3_kpi": [
-            ("COVERAGE PLANNER", "Dense E1 Snake (0.74 m)"),
-            ("SNOW PHYSICS", "161×113 Seamless + Banks"),
-            ("CHUTE CONTROL", "Dynamic Side Deflection"),
-            ("CV ISOLATION", "AST Verified · 0% Leak"),
-        ],
-        "s4_chapter": "04 / 07 · CROWD SAFETY & DEEP SNOW",
-        "s4a_top_pill": "SOCIAL SAFETY SUPERVISOR · ACTIVE",
-        "s4a_tag": "DYNAMIC PEDESTRIAN SAFETY  •  5× 101-JOINT ACTORS",
-        "s4a_title": "Crowd Slowdown, Chute Deflection & Interlock Stop",
-        "s4a_sub": "Automatically aims snow discharge AWAY from pedestrians and halts auger at < 1.4 m",
-        "s4a_pills": [
-            ("Speed <= 0.45 m/s", ACCENT_AMBER),
-            ("Chute Auto-Deflect AWAY", ACCENT_VIOLET),
-            ("Interlock Stop < 1.4 m", ACCENT_RED),
-        ],
-        "s4b_top_pill": "3-TIER DEEP SNOW STRATEGY",
-        "s4b_tag": "HEAVY DRIFT HANDLING  •  > 0.80 m WALL DETECTION",
-        "s4b_title": "Bite & Retract (0.50 m)  +  Smart A* Wall Detour (0.95 m)",
-        "s4b_sub": "Controlled deep_snow_bite passes at 0.25 m/s; never rams walls > 0.80 m — reroutes via A*",
-        "s4b_pills": [
-            ("0.50 m -> deep_snow_bite", ACCENT_CYAN),
-            ("0.95 m Wall -> A* Detour", ACCENT_EMERALD),
-            ("Auger Load Guard <= 85%", ACCENT_AMBER),
-        ],
-        "s5_chapter": "05 / 07 · 4 RTX CAMERAS & SAFETY BLACKBOX",
-        "s5a_header": "360° LIVE RTX PERCEPTION  •  4 SIMULTANEOUS CAMERAS (:8765 HTTP · ZERO CUDA 700)",
-        "s5a_cams": [
-            ("FRONT CAMERA · 0° (-18° PITCH) · 1280×720", ACCENT_CYAN),
-            ("LEFT CAMERA · +90° (-15° PITCH) · 640×360", (56, 210, 235)),
-            ("RIGHT CAMERA · -90° (-15° PITCH) · 640×360", ACCENT_AMBER),
-            ("FLOOR CAMERA · 0° (-42° PITCH) · 640×360", ACCENT_VIOLET),
-        ],
-        "s5b_tag": "ACTIVE OPERATION SCADA  •  SAFETY & TELEMETRY",
-        "s5b_title": "Safety Watchdog 0.5 s, 4WD Slip & 5 Hz Mission Blackbox",
-        "s5b_sub": "4-camera switcher, synced live CV telemetry cards, and downloadable NDJSON flight recorder",
-        "s5b_pills": [
-            ("Watchdog 0.5 s · OK", ACCENT_EMERALD),
-            ("4WD Wheel Slip 4.8%", ACCENT_CYAN),
-            ("Synced CV · 21.6 ms", ACCENT_VIOLET),
-            ("5 Hz NDJSON Blackbox", ACCENT_AMBER),
-        ],
-        "s6_chapter": "06 / 07 · SWAPPABLE CAMPUS VACUUM",
-        "s6_top_pill": "MODULE #2 · CAMPUS HALL ATRIUM",
-        "s6_tag": "QUICK-HITCH ATTACHMENT SWAP  •  CAMPUS_HALL",
-        "s6_title": "Indoor Campus Dry Vacuum (0.76 m · 35 L Hopper)",
-        "s6_sub": "Same DriveBase & PerceptionDeck — vacuums dry debris while avoiding wet puddles & obstacles",
-        "s6_pills": [
-            ("Dry Trash Cleared", ACCENT_EMERALD),
-            ("Wet Hazard Avoided", ACCENT_CYAN),
-            ("Backpack Obstacle Bypassed", ACCENT_AMBER),
-        ],
-        "s7_chapter": "07 / 07 · ARCHITECTURE SUMMARY",
-        "s7_badge": "SIM-TO-REAL AUTONOMOUS ROBOTICS DIGITAL TWIN",
-        "s7_title": "CleanBot S1",
-        "s7_sub": "Modular Autonomous Snow-Clearing & Indoor Campus Cleaning Platform",
-        "s7_cards": [
-            ("NVIDIA Isaac Sim 6.1", "OpenUSD PBR · 161×113 Snow · 72 Ejecta", ACCENT_EMERALD),
-            ("ROS 2 Humble Nav2 & SLAM", "WSL2 Domains 46/47 + Python A* Fallback", ACCENT_CYAN),
-            ("4 RTX Cameras + Pixel-Only CV", "ONNX YOLO / OpenCV CPU · 0% Truth-Leak", ACCENT_VIOLET),
-            ("Safety & Flight Recorder", "Watchdog 0.5 s · Interlock · 5 Hz Blackbox", ACCENT_AMBER),
-            ("128 / 128 Automated Tests", "10 Offline Verification Modules · 100% PASS", ACCENT_EMERALD),
-            ("Sim-to-Real Ready", "1-Click Services · Snow Auger ↔ Vacuum Swap", ACCENT_CYAN),
-        ],
-        "s7_footer": "Open-Source Repository  •  github.com/deathlydh/IsaacSim-cleaner",
+        "c1": ("01", "Autonomous Winter Robotics"),
+        "s1_t": "CleanBot S1",
+        "s1_s": "Autonomous snow-clearing and campus cleaning robot",
+        "c2": ("02", "Modular Platform"),
+        "s2a_t": "One platform. Every season.",
+        "s2a_snow": "Winter  —  Snow blower attachment",
+        "s2a_vac": "All season  —  Indoor dry vacuum",
+        "c2b": ("02", "Instant Launch"),
+        "s2b_t": "One-click launch",
+        "s2b_s": "Operator console, 3D digital twin, and autonomous navigation ready out of the box",
+        "c3": ("03", "Autonomous Clearing"),
+        "s3_t": "Complete, zero-gap clearing",
+        "s3_s": "Plans its own route, detects snow with onboard vision, and clears down to pavement",
+        "s3_l": "3D SIMULATION",
+        "s3_rt": "LIVE OPERATOR MAP",
+        "s3_rb": "ONBOARD CAMERA",
+        "c4a": ("04", "Pedestrian Safety"),
+        "s4a_t": "Safe around people",
+        "s4a_s": "Slows down, redirects snow discharge away, and yields to crossing pedestrians",
+        "c4b": ("04", "Deep Snow"),
+        "s4b_t": "Built for deep drifts",
+        "s4b_s": "Works through heavy snow step by step and routes smoothly around deep walls",
+        "c5a": ("05", "360° Vision"),
+        "s5a_t": "360° onboard vision",
+        "s5a_s": "Four live cameras monitor every angle around the robot in real time",
+        "s5a_cams": ["FRONT", "LEFT", "RIGHT", "FLOOR"],
+        "c5b": ("05", "Safety & Control"),
+        "s5b_t": "Always under control",
+        "s5b_s": "Instant fail-safe stop, traction monitoring, and automatic recording of every shift",
+        "c6": ("06", "Indoor Campus"),
+        "s6_t": "Seamless indoor cleaning",
+        "s6_s": "Swappable vacuum module collects debris while avoiding wet floors and obstacles",
+        "c7": ("07", "CleanBot S1"),
+        "s7_t": "CleanBot S1",
+        "s7_sub": "Autonomous cleaning, all year round",
+        "s7_stack": "NVIDIA Isaac Sim 6.1    ·    Autonomous ROS 2 Navigation    ·    360° Onboard Vision",
+        "s7_url": "github.com/deathlydh/IsaacSim-cleaner",
     },
     "ru": {
-        "brand_badge": "CLEANBOT S1 • ISAAC SIM 6.1",
-        "s1_chapter": "01 / 07 · ЖИВАЯ 3D-ФИЗИКА",
-        "s1_top_pill": "4WD • ШНЕК 0.92 м • СНЕГ 161×113",
-        "s1_tag": "ЖИВАЯ RTX-СИМУЛЯЦИЯ  •  NVIDIA ISAAC SIM 6.1",
-        "s1_title": "CleanBot S1",
-        "s1_sub": "Автономный модульный робот для снега и кампуса  |  Цифровой двойник Sim-to-Real",
-        "s2_chapter": "02 / 07 · 3 МОДУЛЯ И ЗАПУСК В 1 КЛИК",
-        "s2a_header": "3-МОДУЛЬНАЯ ПЛАТФОРМА QUICK-HITCH С АППАРАТНЫМ MOTION INTERLOCK",
-        "s2a_snow_lbl": "ЗИМНИЙ МОДУЛЬ: ОТВАЛ + ШНЕКОРОТОР (0.92 м, БЕЗ ВАКУУМА)",
-        "s2a_vac_lbl": "КАМПУСНЫЙ МОДУЛЬ: СУХОЙ ПЫЛЕСОС (0.76 м, БУНКЕР 35 л)",
-        "s2a_m1_t": "1. DriveBase (Чёрный)",
-        "s2a_m1_s": "4WD 1.42×0.92×1.04 м · E-STOP · 48 В",
-        "s2a_m2_t": "2. PerceptionDeck (Красный)",
-        "s2a_m2_s": "LiDAR 360° · 4 RTX-камеры с обогревом · RTK",
-        "s2a_m3_t": "3. Навесной модуль (Фиолет.)",
-        "s2a_m3_s": "Шнекоротор ↔ Пылесос · Аппаратный Interlock",
-        "s2b_tag": "ВЕБ-ОРКЕСТРАТОР БЕЗ КОНСОЛИ  •  CLEANBOT_START.BAT",
-        "s2b_title": "Панель «Службы» — запуск стенда в 1 клик",
-        "s2b_sub": "Запускает и автоматически подключает NVIDIA Isaac Sim 6.1 (:8227/:8765) и WSL2 ROS 2 Nav2",
-        "s3_chapter": "03 / 07 · СНЕГОУБОРКА E1 + SCADA + CV",
-        "s3_header": "СИНХРОННАЯ СНЕГОУБОРКА ЗОНЫ E1  •  100% ПОКРЫТИЕ БЕЗ ЩЕЛЕЙ И PIXEL-ONLY CV",
-        "s3_left_hdr": "NVIDIA ISAAC SIM 6.1 · ЖИВОЙ 3D-ВЬЮПОРТ (СНЕГ 161×113 + 72 ЧАСТИЦЫ ВЫБРОСА)",
-        "s3_rt_hdr": "SCADA-ПУЛЬТ · ЖИВАЯ 60 FPS КАРТА ПОКРЫТИЯ И INTERLOCK 3 МОДУЛЕЙ",
-        "s3_rb_hdr": "ФРОНТАЛЬНАЯ RTX-КАМЕРА · PIXEL-ONLY CV (СУХОЙ СНЕГ 97% · 0% УТЕЧКИ ЭТАЛОНА)",
-        "s3_kpi": [
-            ("ПЛАНИРОВЩИК", "Плотная змейка E1 (0.74 м)"),
-            ("ФИЗИКА СНЕГА", "Бесшовный 161×113 + отвалы"),
-            ("ЖЕЛОБ ВЫБРОСА", "Динамический автоотвод"),
-            ("ИЗОЛЯЦИЯ CV", "AST-аудит · 0% truth-leak"),
-        ],
-        "s4_chapter": "04 / 07 · ТОЛПА И ГЛУБОКИЙ СНЕГ",
-        "s4a_top_pill": "СОЦИАЛЬНАЯ БЕЗОПАСНОСТЬ · АКТИВНА",
-        "s4a_tag": "БЕЗОПАСНОСТЬ В ТОЛПЕ  •  5 ПЕШЕХОДОВ (101 СУСТАВ)",
-        "s4a_title": "Замедление, отворот желоба ОТ людей и Interlock стоп",
-        "s4a_sub": "Автоматический отвод выброса снега на свободную сторону и стоп шнека ближе 1.4 м",
-        "s4a_pills": [
-            ("Скорость <= 0.45 м/с", ACCENT_AMBER),
-            ("Автоотвод желоба ОТ людей", ACCENT_VIOLET),
-            ("Interlock стоп < 1.4 м", ACCENT_RED),
-        ],
-        "s4b_top_pill": "3-УРОВНЕВЫЙ ГЛУБОКИЙ СНЕГ",
-        "s4b_tag": "ГЛУБОКИЕ СУГРОБЫ  •  ДЕТЕКЦИЯ СТЕНЫ > 0.80 м",
-        "s4b_title": "Надкусывание 0.50 м (deep_snow_bite) + A* объезд стены 0.95 м",
-        "s4b_sub": "Аккуратное надкусывание сугроба на 0.25 м/с и умный A* объезд завала 0.95 м без тарана",
-        "s4b_pills": [
-            ("0.50 м -> deep_snow_bite", ACCENT_CYAN),
-            ("Стена 0.95 м -> A* объезд", ACCENT_EMERALD),
-            ("Защита шнека <= 85%", ACCENT_AMBER),
-        ],
-        "s5_chapter": "05 / 07 · 4 RTX-КАМЕРЫ И ЧЁРНЫЙ ЯЩИК",
-        "s5a_header": "КРУГОВОЕ RTX-ЗРЕНИЕ 360°  •  4 ЖИВЫЕ КАМЕРЫ ОДНОВРЕМЕННО (:8765 HTTP · 0 CUDA 700)",
-        "s5a_cams": [
-            ("ФРОНТ · 0° (-18° НАКЛОН) · 1280×720", ACCENT_CYAN),
-            ("ЛЕВАЯ · +90° (-15° НАКЛОН) · 640×360", (56, 210, 235)),
-            ("ПРАВАЯ · -90° (-15° НАКЛОН) · 640×360", ACCENT_AMBER),
-            ("ПОЛ · 0° (-42° НАКЛОН) · 640×360", ACCENT_VIOLET),
-        ],
-        "s5b_tag": "АКТИВНАЯ УБОРКА SCADA  •  БЕЗОПАСНОСТЬ И ЧЁРНЫЙ ЯЩИК",
-        "s5b_title": "Watchdog 0.5 с, пробуксовка 4WD и Чёрный ящик 5 Гц",
-        "s5b_sub": "Переключатель 4 RTX-камер, синхронизированные карточки CV и выгрузка лога NDJSON",
-        "s5b_pills": [
-            ("Watchdog 0.5 с · OK", ACCENT_EMERALD),
-            ("Пробуксовка 4WD 4.8%", ACCENT_CYAN),
-            ("Синхронный CV · 21.6 мс", ACCENT_VIOLET),
-            ("Чёрный ящик 5 Гц NDJSON", ACCENT_AMBER),
-        ],
-        "s6_chapter": "06 / 07 · ПЫЛЕСОС В КАМПУСЕ",
-        "s6_top_pill": "МОДУЛЬ №2 · АТРИУМ КАМПУСА",
-        "s6_tag": "БЫСТРОСЪЁМНАЯ НАВЕСКА  •  CAMPUS_HALL",
-        "s6_title": "Сменный модуль пылесоса в кампусе (0.76 м · бункер 35 л)",
-        "s6_sub": "Та же база DriveBase и PerceptionDeck — уборка сухого мусора с объездом лужи и рюкзака",
-        "s6_pills": [
-            ("Сухой мусор убран", ACCENT_EMERALD),
-            ("Лужа wet_hazard объехана", ACCENT_CYAN),
-            ("Рюкзак обойдён по A*", ACCENT_AMBER),
-        ],
-        "s7_chapter": "07 / 07 · ИТОГИ ПРОЕКТА",
-        "s7_badge": "SIM-TO-REAL ЦИФРОВОЙ ДВОЙНИК АВТОНОМНОГО РОБОТА",
-        "s7_title": "CleanBot S1",
-        "s7_sub": "Модульная автономная платформа для зимней уборки снега и помещений кампуса",
-        "s7_cards": [
-            ("NVIDIA Isaac Sim 6.1", "OpenUSD PBR · Снег 161×113 · 72 Ejecta", ACCENT_EMERALD),
-            ("ROS 2 Humble Nav2 & SLAM", "WSL2 Домены 46/47 + резерв Python A*", ACCENT_CYAN),
-            ("4 RTX-камеры + Pixel-Only CV", "ONNX YOLO / OpenCV CPU · 0% утечки", ACCENT_VIOLET),
-            ("Безопасность и телеметрия", "Watchdog 0.5 с · Interlock · Blackbox 5 Гц", ACCENT_AMBER),
-            ("128 / 128 автотестов PASS", "10 модулей проверки · 0 регрессий", ACCENT_EMERALD),
-            ("Готовность Sim-to-Real", "Запуск в 1 клик · Снег ↔ Пылесос", ACCENT_CYAN),
-        ],
-        "s7_footer": "Открытый репозиторий  •  github.com/deathlydh/IsaacSim-cleaner",
+        "c1": ("01", "Автономная снегоуборка"),
+        "s1_t": "CleanBot S1",
+        "s1_s": "Автономный робот для уборки снега и территории кампуса",
+        "c2": ("02", "Модульная платформа"),
+        "s2a_t": "Одна платформа — круглый год",
+        "s2a_snow": "Зима  —  снегоотвал со шнеком",
+        "s2a_vac": "Круглый год  —  пылесос для помещений",
+        "c2b": ("02", "Быстрый старт"),
+        "s2b_t": "Запуск в один клик",
+        "s2b_s": "Пульт оператора, 3D-сцена и автономная навигация без сложной настройки",
+        "c3": ("03", "Автономная уборка"),
+        "s3_t": "Чистая уборка без пропусков",
+        "s3_s": "Робот сам строит маршрут, видит снег бортовой камерой и расчищает площадь до брусчатки",
+        "s3_l": "3D-СИМУЛЯЦИЯ",
+        "s3_rt": "КАРТА ОПЕРАТОРА",
+        "s3_rb": "БОРТОВАЯ КАМЕРА",
+        "c4a": ("04", "Безопасность"),
+        "s4a_t": "Безопасен рядом с людьми",
+        "s4a_s": "Замедляется, отворачивает выброс снега в сторону и уступает дорогу прохожим",
+        "c4b": ("04", "Глубокий снег"),
+        "s4b_t": "Справляется с глубокими сугробами",
+        "s4b_s": "Разбирает плотные наносы по частям и сам объезжает непроходимые завалы",
+        "c5a": ("05", "Обзор 360°"),
+        "s5a_t": "Круговой обзор 360°",
+        "s5a_s": "Четыре живые бортовые камеры контролируют пространство вокруг робота в реальном времени",
+        "s5a_cams": ["ФРОНТ", "СЛЕВА", "СПРАВА", "ПОЛ"],
+        "c5b": ("05", "Контроль и защита"),
+        "s5b_t": "Полный контроль и защита",
+        "s5b_s": "Мгновенная остановка при потере связи, контроль сцепления и запись каждой смены",
+        "c6": ("06", "Внутри помещений"),
+        "s6_t": "Уборка внутри зданий",
+        "s6_s": "Сменный модуль пылесоса собирает мусор и аккуратно объезжает лужи и препятствия",
+        "c7": ("07", "CleanBot S1"),
+        "s7_t": "CleanBot S1",
+        "s7_sub": "Автономная уборка круглый год",
+        "s7_stack": "NVIDIA Isaac Sim 6.1    ·    Автономная навигация ROS 2    ·    Круговое зрение 360°",
+        "s7_url": "github.com/deathlydh/IsaacSim-cleaner",
     },
 }
 
 
 # ---------------------------------------------------------------------------
-# Media asset loader
+# Media Asset Loader
 # ---------------------------------------------------------------------------
 class ShowcaseAssets:
     def __init__(self) -> None:
-        self.hook = FrameSequence(sorted((RAW_ROOT / "01_hook").glob("frame_*.jpg")))
-        self.e1_3d = FrameSequence(sorted((RAW_ROOT / "02_e1_3d").glob("frame_*.jpg")))
+        self.hook = FrameSequence(sorted((RAW_ROOT / "01_hook").glob("frame_*.jpg")), grade=True)
+        self.e1_3d = FrameSequence(sorted((RAW_ROOT / "02_e1_3d").glob("frame_*.jpg")), grade=True)
         e1_cv_all = sorted((RAW_ROOT / "02_e1_front_cv").glob("frame_*.jpg"))
-        self.e1_cv = FrameSequence(e1_cv_all[12:] if len(e1_cv_all) > 25 else e1_cv_all)
-        self.e1_ui = FrameSequence(sorted((RAW_ROOT / "02_e1_scada_overview").glob("frame_*.jpg")))
-        self.crowd = FrameSequence(sorted((RAW_ROOT / "04_crowd").glob("frame_*.jpg")))
-        ds_all = sorted((RAW_ROOT / "05_deep_snow").glob("frame_*.jpg"))
-        self.deep_bite = FrameSequence(ds_all[25:66] if len(ds_all) > 66 else ds_all)
-        self.deep_detour = FrameSequence(ds_all[111:130] if len(ds_all) > 130 else ds_all)
-        self.deep_wall_still = load_rgb(QA_DIR / "v5_02_deep_snow_wall.png")
+        self.e1_cv = FrameSequence(e1_cv_all[12:] if len(e1_cv_all) > 25 else e1_cv_all, grade=False)
+        self.e1_ui = FrameSequence(sorted((RAW_ROOT / "02_e1_scada_overview").glob("frame_*.jpg")), grade=False)
+        # Clean v2 forward-only crowd & dead-center deep snow footage!
+        self.crowd = FrameSequence(sorted((RAW_ROOT / "04_crowd").glob("frame_*.jpg")), grade=True)
+        self.deep_snow = FrameSequence(sorted((RAW_ROOT / "05_deep_snow").glob("frame_*.jpg")), grade=True)
         camp_all = sorted((RAW_ROOT / "06_campus").glob("frame_*.jpg"))
-        self.campus = FrameSequence(camp_all[:106] if len(camp_all) > 108 else camp_all)
+        self.campus = FrameSequence(camp_all[:105] if len(camp_all) > 106 else camp_all, grade=True)
 
-        # 4 synchronized RTX cameras (frames 0..36: Floor transitions across cobblestone/snow boundary + ejecta in Left!)
         fc_dir = RAW_ROOT / "03_four_cams"
-        self.cam_front = FrameSequence(sorted(fc_dir.glob("front_*.jpg"))[:38])
-        self.cam_left = FrameSequence(sorted(fc_dir.glob("left_*.jpg"))[:38])
-        self.cam_right = FrameSequence(sorted(fc_dir.glob("right_*.jpg"))[:38])
-        self.cam_floor = FrameSequence(sorted(fc_dir.glob("floor_*.jpg"))[:38])
+        self.cam_front = FrameSequence(sorted(fc_dir.glob("front_*.jpg"))[:38], grade=True)
+        self.cam_left = FrameSequence(sorted(fc_dir.glob("left_*.jpg"))[:38], grade=True)
+        self.cam_right = FrameSequence(sorted(fc_dir.glob("right_*.jpg"))[:38], grade=True)
+        self.cam_floor = FrameSequence(sorted(fc_dir.glob("floor_*.jpg"))[:38], grade=True)
 
-        # Static high-res studio & SCADA PNGs
-        self.cad_snow = load_rgb(PREVIEW_DIR / "cleanbot_snow_views.png")
-        self.cad_vac = load_rgb(PREVIEW_DIR / "cleanbot_vacuum_views.png")
+        # Pixel-aligned studio hero 3/4 renders (top-left quadrant, zero Blender text!)
+        # Pad 44px matching studio wall top + 36px studio floor bottom so tall snow chute has generous headroom!
+        snow_sheet = load_rgb(PREVIEW_DIR / "cleanbot_snow_views.png")
+        vac_sheet = load_rgb(PREVIEW_DIR / "cleanbot_vacuum_views.png")
+
+        def _pad_studio(raw: np.ndarray) -> np.ndarray:
+            crop = raw[80:640, 4:796]
+            top_pad = np.repeat(crop[:1, :, :], 48, axis=0)
+            bot_pad = np.repeat(crop[-1:, :, :], 44, axis=0)
+            return cinema_grade(np.vstack([top_pad, crop, bot_pad]), sharpen=0.14)
+
+        self.hero_snow = _pad_studio(snow_sheet)
+        self.hero_vac = _pad_studio(vac_sheet)
+
         self.ui_services = load_rgb(QA_DIR / "v6_02_services_panel_1440x900.png")
         self.ui_active_op = load_rgb(QA_DIR / "v7_02_active_op_live_rtx.png")
 
 
 # ---------------------------------------------------------------------------
-# Segment Frame Generators (each returns an RGB uint8 (1080, 1920, 3) frame)
+# Segment Generators (10 clean beats, exact 56.00s synced to audio)
 # ---------------------------------------------------------------------------
-def render_seg1_hook(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    raw = assets.hook.sample(t, blend=False)
-    # Subtle cinematic push-in 1.00 -> 1.055
-    frame = resize_cover(raw, W, H, zoom=1.0 + 0.055 * ease_in_out_cubic(t), pan_x=0.05 * t, pan_y=-0.04 * t)
-    frame = apply_vignette(frame, strength=0.92)
-
+def render_s1_hook(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    frame = resize_cover(a.hook.sample(t), W, H, zoom=1.0 + 0.05 * ease_in_out_cubic(t), pan_x=0.04 * t, pan_y=-0.03 * t)
+    frame = apply_cinema_feather(frame, bottom_strength=0.76, top_strength=0.28)
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    enter = ease_out_cubic(min(1.0, (t - 0.04) / 0.16)) if t > 0.04 else 0.0
-    draw_lower_third(
+    ea = text_envelope(t, fade_in=0.16, fade_out=0.16)
+    draw_floating_caption(ov, title=c["s1_t"], subtitle=c["s1_s"], alpha=ea, y_shift=int(round((1.0 - ease_out_cubic(min(1.0, t / 0.16))) * 16)), title_size=64, sub_size=26)
+    out = composite_rgba(frame, ov)
+    return add_minimal_chrome(out, chapter_num=c["c1"][0], chapter_name=c["c1"][1], progress=gp)
+
+
+def render_s2a_morph(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    """Apple/Figure-style pixel-locked studio attachment morph: Snow Blower -> Indoor Vacuum!"""
+    t = fi / max(1, n - 1)
+    z = 1.01 + 0.045 * ease_in_out_cubic(t)
+    im_snow = resize_cover(a.hero_snow, W, H, zoom=z, pan_y=0.06)
+    im_vac = resize_cover(a.hero_vac, W, H, zoom=z, pan_y=0.06)
+
+    # Smooth silky morph centered at t=0.47 (syncs cleanly to 7.65s mechanical quick-hitch click!)
+    m_start, m_end = 0.40, 0.56
+    if t <= m_start:
+        frame = im_snow
+        mode_lbl = c["s2a_snow"]
+        lbl_a = text_envelope(t / m_end, fade_in=0.22, fade_out=0.18)
+    elif t >= m_end:
+        frame = im_vac
+        mode_lbl = c["s2a_vac"]
+        lbl_a = text_envelope((t - m_start) / (1.0 - m_start), fade_in=0.22, fade_out=0.22)
+    else:
+        mt = ease_in_out_cubic((t - m_start) / (m_end - m_start))
+        # Soft vertical optical sheen wipe right across the front attachment while chassis stays locked!
+        frame = cv2.addWeighted(im_snow, 1.0 - mt, im_vac, mt, 0.0)
+        mode_lbl = c["s2a_vac"] if mt > 0.5 else c["s2a_snow"]
+        lbl_a = abs(mt - 0.5) * 2.0
+
+    # Deepen edges slightly so white editorial typography floats with cinema contrast on studio grey
+    frame = apply_cinema_feather(frame, bottom_strength=0.82, top_strength=0.48)
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ea = text_envelope(t, fade_in=0.14, fade_out=0.16)
+    draw_floating_caption(
         ov,
-        tag=c["s1_tag"],
-        title=c["s1_title"],
-        subtitle=c["s1_sub"],
-        accent=ACCENT_CYAN,
-        alpha_scale=enter,
-        y_offset=int(round((1.0 - enter) * 28)),
-    )
-    frame = composite_rgba(frame, ov)
-    return add_global_chrome(frame, chapter_label=c["s1_chapter"], top_right_pill=c["s1_top_pill"], progress=g_prog, accent=ACCENT_CYAN)
-
-
-def _draw_framed_scada_showcase(
-    img_rgb: np.ndarray,
-    *,
-    tag: str,
-    title: str,
-    subtitle: str,
-    accent: tuple[int, int, int],
-    pills: list[tuple[str, tuple[int, int, int]]] | None = None,
-    lt: float = 1.0,
-) -> np.ndarray:
-    """Clean, 100% unobstructed dark-industrial framing for full 1440x900 SCADA screenshots."""
-    canvas = get_industrial_bg()
-    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-
-    # Dedicated clean frame for 1440x900 (1.60 aspect) -> 1248 x 780 centered horizontally at y=78..858!
-    fw, fh = 1248, 780
-    fx0 = (W - fw) // 2
-    fy0 = 78
-    # Very gentle breathing zoom inside the frame (1.00 -> 1.022) without cutting off edges
-    fitted = resize_cover(img_rgb, fw, fh, zoom=1.0 + 0.022 * ease_in_out_cubic(lt))
-    canvas[fy0 : fy0 + fh, fx0 : fx0 + fw] = fitted
-    d.rounded_rectangle([fx0 - 2, fy0 - 2, fx0 + fw + 2, fy0 + fh + 2], radius=14, outline=(*accent, 185), width=3)
-
-    # Full-width sleek engineering caption bar cleanly BELOW the screenshot (y=874..1056) — ZERO overlap!
-    enter = ease_out_cubic(min(1.0, lt / 0.22))
-    dy = int(round((1.0 - enter) * 18))
-    bx0, by0, bw, bh = 48, 874 + dy, W - 96, 178
-    d.rounded_rectangle([bx0, by0, bx0 + bw, by0 + bh], radius=16, fill=(10, 17, 32, int(238 * enter)), outline=(*accent, int(145 * enter)), width=2)
-    d.rounded_rectangle([bx0, by0 + 14, bx0 + 6, by0 + bh - 14], radius=3, fill=(*accent, int(255 * enter)))
-
-    f_tag = FONTS.get("mono_bold", 16)
-    f_title = FONTS.get("black", 34)
-    f_sub = FONTS.get("semibold", 20)
-    f_pill = FONTS.get("semibold", 17)
-
-    d.ellipse([bx0 + 24, by0 + 22, bx0 + 34, by0 + 32], fill=(*accent, int(255 * enter)))
-    d.text((bx0 + 44, by0 + 17), tag, font=f_tag, fill=(*accent, int(255 * enter)))
-    d.text((bx0 + 24, by0 + 46), title, font=f_title, fill=(*TEXT_PRIMARY, int(255 * enter)))
-    d.text((bx0 + 24, by0 + 92), subtitle, font=f_sub, fill=(*TEXT_SECONDARY, int(255 * enter)))
-
-    if pills:
-        px = bx0 + 24
-        py = by0 + 128
-        for txt, col in pills:
-            box = draw_pill(d, px, py, txt, font=f_pill, accent=col, bg=(15, 24, 44, int(240 * enter)), pad_x=14, pad_y=6)
-            px = box[2] + 10
-
-    return composite_rgba(canvas, ov)
-
-
-def render_seg2_modular_and_services(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    split = 0.54  # First 54%: Uncropped Side-by-Side 4-View Blender CAD; Last 46%: Framed 1-Click Services UI
-
-    def _cad_frame(lt: float) -> np.ndarray:
-        canvas = get_industrial_bg()
-        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        d = ImageDraw.Draw(ov)
-
-        d.text((48, 82), c["s2a_header"], font=FONTS.get("bold", 26), fill=(*TEXT_PRIMARY, 255))
-
-        # Side-by-side UNCROPPED 4-view studio renders (each 900 x 708 -> exact 5:4 fit!)
-        px0, py0, gap = 48, 130, 24
-        pw = (W - 2 * px0 - gap) // 2  # 900
-        ph = 712
-        snow_crop = assets.cad_snow[46:, :, :]
-        vac_crop = assets.cad_vac[46:, :, :]
-        im_snow = resize_contain(snow_crop, pw, ph, bg=(17, 22, 34))
-        im_vac = resize_contain(vac_crop, pw, ph, bg=(17, 22, 34))
-
-        # Highlight shifts smoothly from Snow (left) -> Vacuum (right) at lt=0.50
-        vac_focus = lt >= 0.48
-        left_acc = ACCENT_CYAN if not vac_focus else (71, 85, 105)
-        right_acc = ACCENT_VIOLET if vac_focus else (71, 85, 105)
-
-        lx0 = px0
-        rx0 = px0 + pw + gap
-        canvas[py0 : py0 + ph, lx0 : lx0 + pw] = im_snow
-        canvas[py0 : py0 + ph, rx0 : rx0 + pw] = im_vac
-
-        d.rounded_rectangle([lx0, py0, lx0 + pw, py0 + ph], radius=12, outline=(*left_acc, 235 if not vac_focus else 120), width=3 if not vac_focus else 2)
-        d.rounded_rectangle([rx0, py0, rx0 + pw, py0 + ph], radius=12, outline=(*right_acc, 235 if vac_focus else 120), width=3 if vac_focus else 2)
-
-        draw_pill(d, lx0 + 16, py0 + 14, c["s2a_snow_lbl"], font=FONTS.get("mono_bold", 15), accent=ACCENT_CYAN, bg=(9, 15, 29, 235), pad_x=14, pad_y=7)
-        draw_pill(d, rx0 + 16, py0 + 14, c["s2a_vac_lbl"], font=FONTS.get("mono_bold", 15), accent=ACCENT_VIOLET, bg=(9, 15, 29, 235), pad_x=14, pad_y=7)
-
-        # Bottom 3 Module Callout Cards (y=866..1034)
-        cards = [
-            (c["s2a_m1_t"], c["s2a_m1_s"], (148, 163, 184)),
-            (c["s2a_m2_t"], c["s2a_m2_s"], ACCENT_RED),
-            (c["s2a_m3_t"], c["s2a_m3_s"], ACCENT_VIOLET),
-        ]
-        c_gap = 20
-        cw = (W - 96 - 2 * c_gap) // 3
-        cy0, ch = 866, 166
-        for i, (ct, cs, col) in enumerate(cards):
-            cx0 = px0 + i * (cw + c_gap)
-            stagger = ease_out_cubic(min(1.0, max(0.0, (lt - 0.05 * i) / 0.22)))
-            dy = int(round((1.0 - stagger) * 18))
-            d.rounded_rectangle(
-                [cx0, cy0 + dy, cx0 + cw, cy0 + ch + dy],
-                radius=14,
-                fill=(12, 20, 38, int(238 * stagger)),
-                outline=(*col, int(175 * stagger)),
-                width=2,
-            )
-            d.rounded_rectangle([cx0 + 16, cy0 + 22 + dy, cx0 + 24, cy0 + ch - 22 + dy], radius=4, fill=(*col, int(255 * stagger)))
-            d.text((cx0 + 40, cy0 + 28 + dy), ct, font=FONTS.get("bold", 26), fill=(*TEXT_PRIMARY, int(255 * stagger)))
-            d.text((cx0 + 40, cy0 + 74 + dy), cs, font=FONTS.get("regular", 20), fill=(*TEXT_SECONDARY, int(255 * stagger)))
-
-        return composite_rgba(canvas, ov)
-
-    def _services_frame(lt: float) -> np.ndarray:
-        return _draw_framed_scada_showcase(
-            assets.ui_services,
-            tag=c["s2b_tag"],
-            title=c["s2b_title"],
-            subtitle=c["s2b_sub"],
-            accent=ACCENT_EMERALD,
-            lt=lt,
-        )
-
-    xf_half = 0.045
-    if t < split - xf_half:
-        out = _cad_frame(t / split)
-    elif t > split + xf_half:
-        out = _services_frame((t - split) / (1.0 - split))
-    else:
-        a = ease_in_out_cubic((t - (split - xf_half)) / (2.0 * xf_half))
-        out = cv2.addWeighted(_cad_frame(1.0), 1.0 - a, _services_frame(0.0), a, 0.0)
-
-    return add_global_chrome(out, chapter_label=c["s2_chapter"], top_right_pill=c["brand_badge"], progress=g_prog, accent=ACCENT_VIOLET)
-
-
-def render_seg3_split_e1(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    canvas = get_industrial_bg()
-    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(ov)
-
-    # Top header banner (below global chapter pills)
-    d.text((36, 78), c["s3_header"], font=FONTS.get("bold", 25), fill=(*TEXT_PRIMARY, 255))
-
-    # Layout geometry (exact 16:9 panels, zero distortion!)
-    # Left 3D panel: x=36..1188 (w=1152), y=126..774 (h=648, exact 16:9!) + header strip 36px
-    lx, ly, lw, lh = 36, 162, 1152, 648
-    img_3d = cv2.resize(assets.e1_3d.sample(t, blend=False), (lw, lh), interpolation=cv2.INTER_LANCZOS4)
-    canvas[ly : ly + lh, lx : lx + lw] = img_3d
-    # Header bar for Left 3D panel
-    d.rounded_rectangle([lx, ly - 38, lx + lw, ly + lh], radius=12, outline=(*ACCENT_CYAN, 175), width=2)
-    d.rectangle([lx + 2, ly - 36, lx + lw - 2, ly], fill=(12, 22, 40, 240))
-    d.ellipse([lx + 14, ly - 24, lx + 24, ly - 14], fill=(*ACCENT_EMERALD, 255))
-    d.text((lx + 34, ly - 29), c["s3_left_hdr"], font=FONTS.get("mono_bold", 16), fill=(*TEXT_PRIMARY, 255))
-
-    # Bottom-Left 4-tile live engineering KPI strip (y=830..1034, w=1152)
-    kpi_y, kpi_h, gap = 832, 200, 16
-    kw = (lw - 3 * gap) // 4
-    kpi_accents = [ACCENT_CYAN, ACCENT_VIOLET, ACCENT_AMBER, ACCENT_EMERALD]
-    for i, (klbl, kval) in enumerate(c["s3_kpi"]):
-        kx = lx + i * (kw + gap)
-        col = kpi_accents[i % len(kpi_accents)]
-        d.rounded_rectangle([kx, kpi_y, kx + kw, kpi_y + kpi_h], radius=14, fill=(11, 19, 36, 232), outline=(*col, 130), width=2)
-        d.rounded_rectangle([kx + 18, kpi_y + 18, kx + 64, kpi_y + 24], radius=3, fill=(*col, 255))
-        d.text((kx + 18, kpi_y + 42), klbl, font=FONTS.get("mono_bold", 15), fill=(*TEXT_MUTED, 255))
-        # Wrap kval neatly onto 2 lines if needed
-        f_kv = FONTS.get("bold", 21)
-        words = kval.split(" ")
-        lines: list[str] = []
-        cur = ""
-        for wd in words:
-            cand = (cur + " " + wd).strip()
-            if _text_size(d, cand, f_kv)[0] <= kw - 34:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = wd
-        if cur:
-            lines.append(cur)
-        for li, ln in enumerate(lines[:3]):
-            d.text((kx + 18, kpi_y + 76 + li * 30), ln, font=f_kv, fill=(*TEXT_PRIMARY, 255))
-
-    # Right Column (x=1208..1884, w=676)
-    rx, rw = 1208, 676
-
-    # Top-Right: Live Synchronized SCADA Overview (3 modules + KPI + 60 FPS Map!) (y=162..562, h=400)
-    rty, rth = 162, 400
-    ui_raw = assets.e1_ui.sample(t, blend=False)
-    # Crop main dashboard body (x=222..1426, y=132..896) so sidebar isn't duplicated and map + KPIs fill cleanly
-    ui_crop = ui_raw[132:896, 222:1426]
-    ui_fit = resize_cover(ui_crop, rw, rth, zoom=1.0)
-    canvas[rty : rty + rth, rx : rx + rw] = ui_fit
-    d.rounded_rectangle([rx, rty - 38, rx + rw, rty + rth], radius=12, outline=(*ACCENT_EMERALD, 175), width=2)
-    d.rectangle([rx + 2, rty - 36, rx + rw - 2, rty], fill=(12, 22, 40, 240))
-    d.ellipse([rx + 14, rty - 24, rx + 24, rty - 14], fill=(*ACCENT_EMERALD, 255))
-    d.text((rx + 34, rty - 29), c["s3_rt_hdr"], font=FONTS.get("mono_bold", 14), fill=(*TEXT_PRIMARY, 255))
-
-    # Bottom-Right: Live Synchronized Front RTX Camera + Pixel-Only CV (y=624..1004, h=380, exact 16:9!)
-    rby, rbh = 626, 380
-    cv_raw = assets.e1_cv.sample(t, blend=False)
-    cv_fit = cv2.resize(cv_raw, (rw, rbh), interpolation=cv2.INTER_LANCZOS4)
-    canvas[rby : rby + rbh, rx : rx + rw] = cv_fit
-    d.rounded_rectangle([rx, rby - 38, rx + rw, rby + rbh], radius=12, outline=(*ACCENT_VIOLET, 185), width=2)
-    d.rectangle([rx + 2, rby - 36, rx + rw - 2, rby], fill=(12, 22, 40, 240))
-    d.ellipse([rx + 14, rby - 24, rx + 24, rby - 14], fill=(*ACCENT_VIOLET, 255))
-    d.text((rx + 34, rby - 29), c["s3_rb_hdr"], font=FONTS.get("mono_bold", 13), fill=(*TEXT_PRIMARY, 255))
-
-    out = composite_rgba(canvas, ov)
-    return add_global_chrome(out, chapter_label=c["s3_chapter"], top_right_pill=c["brand_badge"], progress=g_prog, accent=ACCENT_CYAN)
-
-
-def render_seg4_crowd_and_deep(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    split = 0.50
-
-    def _crowd_frame(lt: float) -> np.ndarray:
-        raw = assets.crowd.sample(lt, blend=False)
-        frame = resize_cover(raw, W, H, zoom=1.02 + 0.04 * ease_in_out_cubic(lt), pan_x=-0.03 * lt)
-        frame = apply_vignette(frame, strength=0.92)
-        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        enter = ease_out_cubic(min(1.0, lt / 0.18))
-        draw_lower_third(
-            ov,
-            tag=c["s4a_tag"],
-            title=c["s4a_title"],
-            subtitle=c["s4a_sub"],
-            accent=ACCENT_AMBER,
-            pills=c["s4a_pills"],
-            alpha_scale=enter,
-            y_offset=int(round((1.0 - enter) * 24)),
-        )
-        return composite_rgba(frame, ov)
-
-    def _deep_frame(lt: float) -> np.ndarray:
-        # First 48%: live 0.50m drift bite + turbo ejecta; next 24%: live 0.95m wall curving detour; last 28%: full A* bypass reveal!
-        if lt < 0.45:
-            raw = assets.deep_bite.sample(lt / 0.45, blend=False)
-            frame = resize_cover(raw, W, H, zoom=1.02 + 0.03 * (lt / 0.45))
-        elif lt < 0.52:
-            a = ease_in_out_cubic((lt - 0.45) / 0.07)
-            f0 = resize_cover(assets.deep_bite.sample(1.0, blend=False), W, H, zoom=1.05)
-            f1 = resize_cover(assets.deep_detour.sample(0.0, blend=False), W, H, zoom=1.02)
-            frame = cv2.addWeighted(f0, 1.0 - a, f1, a, 0.0)
-        elif lt < 0.72:
-            raw = assets.deep_detour.sample((lt - 0.52) / 0.20, blend=False)
-            frame = resize_cover(raw, W, H, zoom=1.02 + 0.02 * ((lt - 0.52) / 0.20))
-        elif lt < 0.78:
-            a = ease_in_out_cubic((lt - 0.72) / 0.06)
-            f0 = resize_cover(assets.deep_detour.sample(1.0, blend=False), W, H, zoom=1.04)
-            f1 = resize_cover(assets.deep_wall_still, W, H, zoom=1.04)
-            frame = cv2.addWeighted(f0, 1.0 - a, f1, a, 0.0)
-        else:
-            st = (lt - 0.78) / 0.22
-            frame = resize_cover(assets.deep_wall_still, W, H, zoom=1.04 - 0.03 * ease_out_cubic(st))
-        frame = apply_vignette(frame, strength=0.92)
-        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        enter = ease_out_cubic(min(1.0, lt / 0.18))
-        draw_lower_third(
-            ov,
-            tag=c["s4b_tag"],
-            title=c["s4b_title"],
-            subtitle=c["s4b_sub"],
-            accent=ACCENT_CYAN,
-            pills=c["s4b_pills"],
-            alpha_scale=enter,
-            y_offset=int(round((1.0 - enter) * 24)),
-        )
-        return composite_rgba(frame, ov)
-
-    xf_half = 0.038
-    if t < split - xf_half:
-        out = _crowd_frame(t / split)
-        pill = c["s4a_top_pill"]
-        acc = ACCENT_AMBER
-    elif t > split + xf_half:
-        out = _deep_frame((t - split) / (1.0 - split))
-        pill = c["s4b_top_pill"]
-        acc = ACCENT_CYAN
-    else:
-        a = ease_in_out_cubic((t - (split - xf_half)) / (2.0 * xf_half))
-        out = cv2.addWeighted(_crowd_frame(1.0), 1.0 - a, _deep_frame(0.0), a, 0.0)
-        pill = c["s4b_top_pill"] if a > 0.5 else c["s4a_top_pill"]
-        acc = ACCENT_CYAN if a > 0.5 else ACCENT_AMBER
-
-    return add_global_chrome(out, chapter_label=c["s4_chapter"], top_right_pill=pill, progress=g_prog, accent=acc)
-
-
-def render_seg5_four_cams_and_active_op(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    split = 0.50
-
-    def _quad_frame(lt: float) -> np.ndarray:
-        canvas = get_industrial_bg()
-        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        d = ImageDraw.Draw(ov)
-
-        d.text((36, 78), c["s5a_header"], font=FONTS.get("bold", 25), fill=(*TEXT_PRIMARY, 255))
-
-        # 2x2 grid of live moving RTX cameras (each 912 x 442)
-        seqs = [assets.cam_front, assets.cam_left, assets.cam_right, assets.cam_floor]
-        margin_x, top_y, gap = 36, 126, 20
-        cw = (W - 2 * margin_x - gap) // 2  # 914
-        ch = (H - top_y - 36 - gap) // 2    # 449
-        for idx, seq in enumerate(seqs):
-            col_i, row_i = idx % 2, idx // 2
-            x0 = margin_x + col_i * (cw + gap)
-            y0 = top_y + row_i * (ch + gap)
-            lbl, acc = c["s5a_cams"][idx]
-            img = resize_cover(seq.sample(lt, blend=False), cw, ch)
-            canvas[y0 : y0 + ch, x0 : x0 + cw] = img
-            d.rounded_rectangle([x0, y0, x0 + cw, y0 + ch], radius=10, outline=(*acc, 200), width=3)
-            draw_pill(d, x0 + 16, y0 + 14, lbl, font=FONTS.get("mono_bold", 16), accent=acc, bg=(9, 15, 29, 224), pad_x=14, pad_y=7)
-
-        return composite_rgba(canvas, ov)
-
-    def _active_op_frame(lt: float) -> np.ndarray:
-        return _draw_framed_scada_showcase(
-            assets.ui_active_op,
-            tag=c["s5b_tag"],
-            title=c["s5b_title"],
-            subtitle=c["s5b_sub"],
-            accent=ACCENT_EMERALD,
-            pills=c["s5b_pills"],
-            lt=lt,
-        )
-
-    xf_half = 0.04
-    if t < split - xf_half:
-        out = _quad_frame(t / split)
-    elif t > split + xf_half:
-        out = _active_op_frame((t - split) / (1.0 - split))
-    else:
-        a = ease_in_out_cubic((t - (split - xf_half)) / (2.0 * xf_half))
-        out = cv2.addWeighted(_quad_frame(1.0), 1.0 - a, _active_op_frame(0.0), a, 0.0)
-
-    return add_global_chrome(out, chapter_label=c["s5_chapter"], top_right_pill=c["brand_badge"], progress=g_prog, accent=ACCENT_EMERALD)
-
-
-def render_seg6_campus_vacuum(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    raw = assets.campus.sample(t, blend=False)
-    frame = resize_cover(raw, W, H, zoom=1.01 + 0.045 * ease_in_out_cubic(t), pan_x=0.05 * t, pan_y=-0.02 * t)
-    frame = apply_vignette(frame, strength=0.90)
-
-    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    enter = ease_out_cubic(min(1.0, t / 0.16))
-    draw_lower_third(
-        ov,
-        tag=c["s6_tag"],
-        title=c["s6_title"],
-        subtitle=c["s6_sub"],
-        accent=ACCENT_VIOLET,
-        pills=c["s6_pills"],
-        alpha_scale=enter,
-        y_offset=int(round((1.0 - enter) * 24)),
+        title=c["s2a_t"],
+        subtitle=mode_lbl,
+        alpha=min(ea, max(0.0, lbl_a)) if m_start < t < m_end else ea,
+        y_shift=int(round((1.0 - ease_out_cubic(min(1.0, t / 0.16))) * 14)),
+        title_size=54,
+        sub_size=26,
     )
     out = composite_rgba(frame, ov)
-    return add_global_chrome(out, chapter_label=c["s6_chapter"], top_right_pill=c["s6_top_pill"], progress=g_prog, accent=ACCENT_VIOLET)
+    return add_minimal_chrome(out, chapter_num=c["c2"][0], chapter_name=c["c2"][1], progress=gp)
 
 
-def render_seg7_end_card(assets: ShowcaseAssets, c: dict[str, Any], f_idx: int, total: int, g_prog: float) -> np.ndarray:
-    t = f_idx / max(1, total - 1)
-    canvas = get_industrial_bg()
+def render_s2b_services(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    canvas = get_matte_bg()
+    fw, fh = 1232, 770  # exact 16:10 (1440x900)
+    fx0, fy0 = (W - fw) // 2, 92
+    ov = paste_floating_screen(canvas, a.ui_services, fx0, fy0, fw, fh, zoom=1.0 + 0.018 * ease_in_out_cubic(t))
+    ea = text_envelope(t, fade_in=0.18, fade_out=0.18)
+    draw_floating_caption(ov, title=c["s2b_t"], subtitle=c["s2b_s"], alpha=ea, x=fx0, y_bottom=1016, title_size=46, sub_size=23, shadow=False)
+    out = composite_rgba(canvas, ov)
+    return add_minimal_chrome(out, chapter_num=c["c2b"][0], chapter_name=c["c2b"][1], progress=gp)
+
+
+def render_s3_split_e1(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    canvas = get_matte_bg()
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
 
-    head_a = ease_out_cubic(min(1.0, t / 0.18))
-    # Centered hero badge
-    f_badge = FONTS.get("mono_bold", 19)
-    bw, bh = _text_size(d, c["s7_badge"], f_badge)
-    bx = (W - (bw + 56)) // 2
-    by = 104
-    draw_pill(d, bx, by, c["s7_badge"], font=f_badge, accent=ACCENT_CYAN, bg=(12, 22, 42, int(230 * head_a)), pad_x=20, pad_y=9)
+    # Clean architectural 3-panel grid on matte obsidian (y=118..784, x=64..1856)
+    gap = 18
+    lx, ly, lw, lh = 64, 118, 1184, 666  # exact 16:9
+    rx, rw = lx + lw + gap, 590
+    rty, rth = ly, 316
+    rby, rbh = ly + rth + 34, 316
 
-    # Big Title
-    f_title = FONTS.get("black", 76)
-    tw, th = _text_size(d, c["s7_title"], f_title)
-    d.text(((W - tw) // 2, 166), c["s7_title"], font=f_title, fill=(*TEXT_PRIMARY, int(255 * head_a)))
+    canvas[ly : ly + lh, lx : lx + lw] = cv2.resize(a.e1_3d.sample(t), (lw, lh), interpolation=cv2.INTER_LANCZOS4)
 
-    # Subtitle
-    f_sub = FONTS.get("semibold", 28)
+    ui_raw = a.e1_ui.sample(t)
+    ui_crop = ui_raw[132:896, 222:1426]
+    canvas[rty : rty + rth, rx : rx + rw] = resize_cover(ui_crop, rw, rth)
+
+    canvas[rby : rby + rbh, rx : rx + rw] = resize_cover(a.e1_cv.sample(t), rw, rbh)
+
+    # Subtle 1px neutral hairlines + quiet plain uppercase labels cleanly ABOVE each panel (zero overlap!)
+    f_sub = FONTS.get("semibold", 13)
+    for px, py, pw, ph, lbl in (
+        (lx, ly, lw, lh, c["s3_l"]),
+        (rx, rty, rw, rth, c["s3_rt"]),
+        (rx, rby, rw, rbh, c["s3_rb"]),
+    ):
+        d.rectangle([px, py, px + pw - 1, py + ph - 1], outline=HAIRLINE, width=1)
+        d.text((px, py - 21), lbl, font=f_sub, fill=(*TEXT_MUTED, 220))
+
+    # Generous editorial whitespace below (y=810..1020)
+    ea = text_envelope(t, fade_in=0.08, fade_out=0.08)
+    draw_floating_caption(ov, title=c["s3_t"], subtitle=c["s3_s"], alpha=ea, x=64, y_bottom=996, title_size=50, sub_size=24, shadow=False)
+    out = composite_rgba(canvas, ov)
+    return add_minimal_chrome(out, chapter_num=c["c3"][0], chapter_name=c["c3"][1], progress=gp)
+
+
+def render_s4a_crowd(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    frame = resize_cover(a.crowd.sample(t), W, H, zoom=1.01 + 0.04 * ease_in_out_cubic(t), pan_x=-0.02 * t)
+    frame = apply_cinema_feather(frame, bottom_strength=0.78, top_strength=0.30)
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ea = text_envelope(t, fade_in=0.14, fade_out=0.14)
+    draw_floating_caption(ov, title=c["s4a_t"], subtitle=c["s4a_s"], alpha=ea, y_shift=int(round((1.0 - ease_out_cubic(min(1.0, t / 0.14))) * 14)))
+    out = composite_rgba(frame, ov)
+    return add_minimal_chrome(out, chapter_num=c["c4a"][0], chapter_name=c["c4a"][1], progress=gp)
+
+
+def render_s4b_deep(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    frame = resize_cover(a.deep_snow.sample(t), W, H, zoom=1.01 + 0.045 * ease_in_out_cubic(t), pan_x=0.03 * t)
+    frame = apply_cinema_feather(frame, bottom_strength=0.78, top_strength=0.30)
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ea = text_envelope(t, fade_in=0.14, fade_out=0.14)
+    draw_floating_caption(ov, title=c["s4b_t"], subtitle=c["s4b_s"], alpha=ea, y_shift=int(round((1.0 - ease_out_cubic(min(1.0, t / 0.14))) * 14)))
+    out = composite_rgba(frame, ov)
+    return add_minimal_chrome(out, chapter_num=c["c4b"][0], chapter_name=c["c4b"][1], progress=gp)
+
+
+def render_s5a_fourcams(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    canvas = get_matte_bg()
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+
+    seqs = [a.cam_front, a.cam_left, a.cam_right, a.cam_floor]
+    mx, top_y, gap = 64, 96, 12
+    cw = (W - 2 * mx - gap) // 2  # 890
+    ch = 374
+    f_cam = FONTS.get("semibold", 14)
+
+    for idx, seq in enumerate(seqs):
+        ci, ri = idx % 2, idx // 2
+        x0 = mx + ci * (cw + gap)
+        y0 = top_y + ri * (ch + gap)
+        canvas[y0 : y0 + ch, x0 : x0 + cw] = resize_cover(seq.sample(t), cw, ch)
+        d.rectangle([x0, y0, x0 + cw - 1, y0 + ch - 1], outline=HAIRLINE, width=1)
+        lbl = c["s5a_cams"][idx]
+        tw, th = _text_size(d, lbl, f_cam)
+        d.rectangle([x0 + 1, y0 + 1, x0 + tw + 22, y0 + th + 13], fill=(9, 10, 13, 185))
+        d.text((x0 + 11, y0 + 6), lbl, font=f_cam, fill=(*TEXT_WHITE, 235))
+
+    ea = text_envelope(t, fade_in=0.14, fade_out=0.14)
+    draw_floating_caption(ov, title=c["s5a_t"], subtitle=c["s5a_s"], alpha=ea, x=64, y_bottom=1016, title_size=48, sub_size=23, shadow=False)
+    out = composite_rgba(canvas, ov)
+    return add_minimal_chrome(out, chapter_num=c["c5a"][0], chapter_name=c["c5a"][1], progress=gp)
+
+
+def render_s5b_control(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    canvas = get_matte_bg()
+    fw, fh = 1232, 770
+    fx0, fy0 = (W - fw) // 2, 92
+    ov = paste_floating_screen(canvas, a.ui_active_op, fx0, fy0, fw, fh, zoom=1.0 + 0.018 * ease_in_out_cubic(t))
+    ea = text_envelope(t, fade_in=0.15, fade_out=0.15)
+    draw_floating_caption(ov, title=c["s5b_t"], subtitle=c["s5b_s"], alpha=ea, x=fx0, y_bottom=1016, title_size=46, sub_size=23, shadow=False)
+    out = composite_rgba(canvas, ov)
+    return add_minimal_chrome(out, chapter_num=c["c5b"][0], chapter_name=c["c5b"][1], progress=gp)
+
+
+def render_s6_campus(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    t = fi / max(1, n - 1)
+    frame = resize_cover(a.campus.sample(t), W, H, zoom=1.01 + 0.045 * ease_in_out_cubic(t), pan_x=0.04 * t)
+    frame = apply_cinema_feather(frame, bottom_strength=0.80, top_strength=0.30)
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ea = text_envelope(t, fade_in=0.12, fade_out=0.14)
+    draw_floating_caption(ov, title=c["s6_t"], subtitle=c["s6_s"], alpha=ea, y_shift=int(round((1.0 - ease_out_cubic(min(1.0, t / 0.14))) * 14)))
+    out = composite_rgba(frame, ov)
+    return add_minimal_chrome(out, chapter_num=c["c6"][0], chapter_name=c["c6"][1], progress=gp)
+
+
+def render_s7_endcard(a: ShowcaseAssets, c: dict[str, Any], fi: int, n: int, gp: float) -> np.ndarray:
+    """Luxury minimalist cinema end card — generous negative space, crisp hierarchy, zero boxes."""
+    t = fi / max(1, n - 1)
+    canvas = get_matte_bg()
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+
+    a_main = ease_out_cubic(min(1.0, t / 0.22))
+    a_line = ease_out_cubic(min(1.0, max(0.0, (t - 0.14) / 0.22)))
+    a_meta = ease_out_cubic(min(1.0, max(0.0, (t - 0.24) / 0.24)))
+    # Graceful dip to pure black in last 0.7s matching audio fade-out
+    a_fade = ease_out_cubic(min(1.0, (1.0 - t) / 0.14))
+
+    f_title = FONTS.get("semibold", 92)
+    f_sub = FONTS.get("light", 34)
+    f_stack = FONTS.get("regular", 21)
+    f_url = FONTS.get("semibold", 22)
+
+    dy = int(round((1.0 - a_main) * 18))
+    tw, th = _text_size(d, c["s7_t"], f_title)
+    draw_shadow_text(d, ((W - tw) // 2, 344 + dy), c["s7_t"], f_title, TEXT_WHITE, alpha=a_main * a_fade, shadow=False)
+
     sw, sh = _text_size(d, c["s7_sub"], f_sub)
-    d.text(((W - sw) // 2, 266), c["s7_sub"], font=f_sub, fill=(*TEXT_SECONDARY, int(255 * head_a)))
+    draw_shadow_text(d, ((W - sw) // 2, 466 + dy), c["s7_sub"], f_sub, TEXT_SOFT, alpha=a_main * 0.90 * a_fade, shadow=False)
 
-    # 2 rows x 3 cols engineering summary cards
-    cards = c["s7_cards"]
-    margin_x, start_y, gx, gy = 110, 356, 28, 26
-    cw = (W - 2 * margin_x - 2 * gx) // 3
-    ch = 210
-    for idx, (ct, cs, acc) in enumerate(cards):
-        col_i, row_i = idx % 3, idx // 3
-        x0 = margin_x + col_i * (cw + gx)
-        y0 = start_y + row_i * (ch + gy)
-        st = ease_out_cubic(min(1.0, max(0.0, (t - 0.08 - 0.05 * idx) / 0.20)))
-        dy = int(round((1.0 - st) * 26))
-        if st <= 0.01:
-            continue
-        d.rounded_rectangle(
-            [x0, y0 + dy, x0 + cw, y0 + ch + dy],
-            radius=18,
-            fill=(11, 19, 36, int(235 * st)),
-            outline=(*acc, int(175 * st)),
-            width=2,
-        )
-        # Top accent stripe
-        d.rounded_rectangle([x0 + 26, y0 + 24 + dy, x0 + 96, y0 + 30 + dy], radius=3, fill=(*acc, int(255 * st)))
-        d.text((x0 + 26, y0 + 52 + dy), ct, font=FONTS.get("bold", 29), fill=(*TEXT_PRIMARY, int(255 * st)))
-        # Wrap subtitle cleanly onto 2 lines if needed
-        f_cs = FONTS.get("regular", 21)
-        words = cs.split(" ")
-        lines: list[str] = []
-        cur = ""
-        for wd in words:
-            cand = (cur + " " + wd).strip()
-            if _text_size(d, cand, f_cs)[0] <= cw - 52:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = wd
-        if cur:
-            lines.append(cur)
-        for li, ln in enumerate(lines[:2]):
-            d.text((x0 + 26, y0 + 104 + li * 32 + dy), ln, font=f_cs, fill=(*TEXT_SECONDARY, int(255 * st)))
+    # Single understated expanding white hairline divider
+    hw = int(round(160 * a_line))
+    if hw > 2:
+        d.line([(W // 2 - hw, 548), (W // 2 + hw, 548)], fill=(255, 255, 255, int(68 * a_line * a_fade)), width=1)
 
-    # Crisp GitHub CTA Footer Pill
-    foot_a = ease_out_cubic(min(1.0, max(0.0, (t - 0.35) / 0.22)))
-    if foot_a > 0.01:
-        f_foot = FONTS.get("mono_bold", 24)
-        fw, fh = _text_size(d, c["s7_footer"], f_foot)
-        fx = (W - (fw + 72)) // 2
-        fy = 868
-        draw_pill(
-            d,
-            fx,
-            fy,
-            c["s7_footer"],
-            font=f_foot,
-            accent=ACCENT_EMERALD,
-            bg=(12, 26, 44, int(242 * foot_a)),
-            pad_x=26,
-            pad_y=14,
-        )
+    kw, _ = _text_size(d, c["s7_stack"], f_stack)
+    draw_shadow_text(d, ((W - kw) // 2, 588), c["s7_stack"], f_stack, TEXT_MUTED, alpha=a_meta * a_fade, shadow=False)
+
+    uw, _ = _text_size(d, c["s7_url"], f_url)
+    draw_shadow_text(d, ((W - uw) // 2, 654), c["s7_url"], f_url, TEXT_WHITE, alpha=a_meta * 0.92 * a_fade, shadow=False)
 
     out = composite_rgba(canvas, ov)
-    return add_global_chrome(out, chapter_label=c["s7_chapter"], top_right_pill=c["brand_badge"], progress=g_prog, accent=ACCENT_EMERALD)
+    return add_minimal_chrome(out, chapter_num=c["c7"][0], chapter_name=c["c7"][1], progress=gp, brand_right=False)
 
 
 # ---------------------------------------------------------------------------
-# Streaming H.264 ffmpeg encoder (ZERO mp4v!)
+# Streaming H.264 + AAC 48 kHz ffmpeg encoder
 # ---------------------------------------------------------------------------
-def build_video(lang: str, assets: ShowcaseAssets, out_mp4: Path, *, crf: int = 20) -> dict[str, Any]:
+def build_video(lang: str, assets: ShowcaseAssets, out_mp4: Path, audio_wav: Path, *, crf: int = 19) -> dict[str, Any]:
     c = COPY[lang]
-    segments: list[tuple[str, float, Callable[..., np.ndarray]]] = [
-        ("01_hook", 6.0, render_seg1_hook),
-        ("02_modular_services", 7.2, render_seg2_modular_and_services),
-        ("03_split_e1", 12.0, render_seg3_split_e1),
-        ("04_crowd_deep", 11.2, render_seg4_crowd_and_deep),
-        ("05_fourcam_activeop", 8.4, render_seg5_four_cams_and_active_op),
-        ("06_campus_vacuum", 8.0, render_seg6_campus_vacuum),
-        ("07_end_card", 6.0, render_seg7_end_card),
+    # Durations crafted so after 9 x 10-frame crossfades (90 frames = 3.00s) total = EXACTLY 1680 frames = 56.00 s!
+    segments: list[tuple[str, int, Callable[..., np.ndarray]]] = [
+        ("01_hook", 184, render_s1_hook),
+        ("02a_morph", 127, render_s2a_morph),
+        ("02b_services", 94, render_s2b_services),
+        ("03_split_e1", 358, render_s3_split_e1),
+        ("04a_crowd", 172, render_s4a_crowd),
+        ("04b_deep", 172, render_s4b_deep),
+        ("05a_fourcams", 130, render_s5a_fourcams),
+        ("05b_control", 130, render_s5b_control),
+        ("06_campus", 235, render_s6_campus),
+        ("07_endcard", 168, render_s7_endcard),
     ]
 
-    seg_counts = [int(round(dur * FPS)) for _, dur, _ in segments]
-    total_frames = sum(seg_counts) - XFADE_FRAMES * (len(segments) - 1)
-    total_sec = total_frames / FPS
-    print(f"\n[video:{lang}] Rendering {total_frames} frames ({total_sec:.2f} s @ {FPS} FPS, {W}x{H}) -> {out_mp4}")
+    total_frames = sum(nf for _, nf, _ in segments) - XFADE * (len(segments) - 1)
+    print(f"\n[video:{lang}] Rendering {total_frames} frames ({total_frames / FPS:.2f} s @ {FPS} FPS, {W}x{H}) + Stereo AAC -> {out_mp4}")
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [
         ffmpeg,
         "-y",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{W}x{H}",
-        "-r",
-        str(FPS),
-        "-i",
-        "-",
-        "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", f"{W}x{H}",
+        "-r", str(FPS),
+        "-i", "-",
+        "-i", str(audio_wav),
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", str(crf),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-ar", "48000",
+        "-ac", "2",
+        "-shortest",
+        "-movflags", "+faststart",
         str(out_mp4),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
 
-    # Pre-render only the tail XFADE_FRAMES of previous segment for seamless crossfade without huge RAM!
     prev_tail: list[np.ndarray] = []
     global_idx = 0
 
     try:
-        for s_i, (s_name, _dur, fn) in enumerate(segments):
-            n_f = seg_counts[s_i]
-            print(f"  -> Segment {s_i + 1}/7 ({s_name}): {n_f} frames")
+        for s_i, (s_name, n_f, fn) in enumerate(segments):
+            print(f"  -> Shot {s_i + 1:02d}/{len(segments)} ({s_name}): {n_f} frames")
             is_last = s_i == len(segments) - 1
             new_tail: list[np.ndarray] = []
             for f_i in range(n_f):
-                # Compute global progress
-                eff_g = global_idx if not prev_tail else (global_idx)
-                g_prog = min(1.0, max(0.0, eff_g / max(1, total_frames - 1)))
+                g_prog = min(1.0, max(0.0, global_idx / max(1, total_frames - 1)))
                 frame = fn(assets, c, f_i, n_f, g_prog)
-
-                if prev_tail and f_i < XFADE_FRAMES:
-                    a = ease_in_out_cubic((f_i + 1) / (XFADE_FRAMES + 1))
+                if prev_tail and f_i < XFADE:
+                    a = ease_in_out_cubic((f_i + 1) / (XFADE + 1))
                     blended = cv2.addWeighted(prev_tail[f_i], 1.0 - a, frame, a, 0.0)
                     proc.stdin.write(blended.tobytes())
                     global_idx += 1
-                elif not is_last and f_i >= (n_f - XFADE_FRAMES):
+                elif not is_last and f_i >= (n_f - XFADE):
                     new_tail.append(frame)
                 else:
                     proc.stdin.write(frame.tobytes())
@@ -1171,171 +738,80 @@ def build_compact_720p_preview(src_mp4: Path, dst_mp4: Path, *, crf: int = 23) -
     cmd = [
         ffmpeg,
         "-y",
-        "-i",
-        str(src_mp4),
-        "-vf",
-        "scale=1280:720:flags=lanczos",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        "-i", str(src_mp4),
+        "-vf", "scale=1280:720:flags=lanczos",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", str(crf),
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-ar", "48000",
+        "-ac", "2",
+        "-movflags", "+faststart",
         str(dst_mp4),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"720p encode failed: {res.stderr[-600:]}")
+        raise RuntimeError(f"720p preview encode failed: {res.stderr[-600:]}")
     size_mb = dst_mp4.stat().st_size / (1024 * 1024)
     print(f"[preview] Saved {dst_mp4} ({size_mb:.2f} MB)")
     return {"path": str(dst_mp4), "size_mb": round(size_mb, 2)}
 
 
-def build_optimized_gif_ffmpeg(frame_paths: list[Path], out_gif: Path, *, width: int = 700, fps: int = 9, max_frames: int = 56) -> dict[str, Any]:
-    """Build crisp, compact GIF using ffmpeg 2-pass palettegen/paletteuse (better quality & half the size of Pillow)."""
-    if len(frame_paths) > max_frames:
-        idx = np.linspace(0, len(frame_paths) - 1, max_frames).round().astype(int)
-        chosen = [frame_paths[i] for i in idx]
-    else:
-        chosen = list(frame_paths)
-
-    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    first = load_rgb(chosen[0])
-    ih, iw = first.shape[:2]
-    target_h = int(round(ih * (width / iw)))
-    if target_h % 2 == 1:
-        target_h += 1
-
-    # Write temporary concat-free raw stream into ffmpeg -> palettegen + paletteuse via split filter!
-    out_gif.parent.mkdir(parents=True, exist_ok=True)
-    vf = f"scale={width}:{target_h}:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=220:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-f",
-        "rawvideo",
-        "-vcodec",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{iw}x{ih}",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-        "-vf",
-        vf,
-        "-loop",
-        "0",
-        str(out_gif),
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdin is not None
-    for p in chosen:
-        rgb = load_rgb(p)
-        if rgb.shape[1] != iw or rgb.shape[0] != ih:
-            rgb = cv2.resize(rgb, (iw, ih), interpolation=cv2.INTER_LANCZOS4)
-        proc.stdin.write(rgb.tobytes())
-    proc.stdin.close()
-    err = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-    rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"ffmpeg GIF failed: {err[-600:]}")
-    size_mb = out_gif.stat().st_size / (1024 * 1024)
-    print(f"[gif-ffmpeg] Saved {out_gif.name}: {len(chosen)} frames @ {fps} fps, {width}x{target_h}, {size_mb:.2f} MB")
-    return {"path": str(out_gif), "frames": len(chosen), "size_mb": round(size_mb, 2)}
-
-
 def extract_verification_frames(en_mp4: Path, ru_mp4: Path) -> None:
     VERIFY_DIR.mkdir(parents=True, exist_ok=True)
     ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-
-    # 8 checkpoints across the 56s EN video (every single segment!)
-    en_stamps = [
-        ("en_01_hook.png", "00:00:02.5"),
-        ("en_02_modular.png", "00:00:08.0"),
-        ("en_03_services.png", "00:00:11.2"),
-        ("en_04_split_e1.png", "00:00:19.0"),
-        ("en_05_crowd.png", "00:00:27.5"),
-        ("en_06_deep_snow.png", "00:00:31.8"),
-        ("en_06b_deep_wall.png", "00:00:34.2"),
-        ("en_07_four_cams.png", "00:00:36.5"),
-        ("en_08_active_op.png", "00:00:41.5"),
-        ("en_09_campus.png", "00:00:47.5"),
-        ("en_10_end_card.png", "00:00:54.5"),
+    stamps = [
+        ("v2_01_hook.png", "00:00:02.5"),
+        ("v2_02a_morph_snow.png", "00:00:06.8"),
+        ("v2_02b_morph_vac.png", "00:00:08.6"),
+        ("v2_02c_services.png", "00:00:11.0"),
+        ("v2_03_split_e1.png", "00:00:18.5"),
+        ("v2_04a_crowd.png", "00:00:26.8"),
+        ("v2_04b_deep.png", "00:00:32.5"),
+        ("v2_05a_fourcams.png", "00:00:36.8"),
+        ("v2_05b_control.png", "00:00:40.8"),
+        ("v2_06_campus.png", "00:00:46.5"),
+        ("v2_07_endcard.png", "00:00:53.0"),
     ]
-    for name, ts in en_stamps:
-        subprocess.run(
-            [ffmpeg, "-y", "-ss", ts, "-i", str(en_mp4), "-frames:v", "1", str(VERIFY_DIR / name)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-    # 3 RU checkpoints to verify Cyrillic typography
-    ru_stamps = [
-        ("ru_01_hook.png", "00:00:02.5"),
-        ("ru_04_split_e1.png", "00:00:19.0"),
-        ("ru_10_end_card.png", "00:00:54.5"),
-    ]
-    for name, ts in ru_stamps:
+    for name, ts in stamps:
         subprocess.run(
             [ffmpeg, "-y", "-ss", ts, "-i", str(ru_mp4), "-frames:v", "1", str(VERIFY_DIR / name)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-
-    # 2 frames each from refreshed GIFs
-    for gif_name, prefix in (
-        ("cleanbot_front_cv_live.gif", "gif_front_cv"),
-        ("cleanbot_campus_vacuum_3d.gif", "gif_campus"),
-    ):
-        im = Image.open(MEDIA_DIR / gif_name)
-        n = getattr(im, "n_frames", 1)
-        for tag, idx in (("a", n // 4), ("b", (3 * n) // 4)):
-            im.seek(idx)
-            im.convert("RGB").save(VERIFY_DIR / f"{prefix}_{tag}.png")
-
-    print(f"[verify] Extracted verification frames to {VERIFY_DIR}")
+    for name, ts in (("v2_en_01_hook.png", "00:00:02.5"), ("v2_en_03_split.png", "00:00:18.5"), ("v2_en_07_endcard.png", "00:00:53.0")):
+        subprocess.run(
+            [ffmpeg, "-y", "-ss", ts, "-i", str(en_mp4), "-frames:v", "1", str(VERIFY_DIR / name)],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    print(f"[verify] Extracted v2 verification frames to {VERIFY_DIR}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build CleanBot S1 H.264 showcase videos & optimize README GIFs")
+    parser = argparse.ArgumentParser(description="Build CleanBot S1 commercial cinema H.264+AAC showcase reels")
     parser.add_argument("--lang", choices=["all", "en", "ru"], default="all")
-    parser.add_argument("--skip-gifs", action="store_true")
-    parser.add_argument("--crf", type=int, default=20)
+    parser.add_argument("--crf", type=int, default=19)
+    parser.add_argument("--regen-audio", action="store_true")
     args = parser.parse_args()
 
+    if args.regen_audio or not AUDIO_WAV.is_file():
+        from generate_showcase_audio import generate_showcase_wav
+        generate_showcase_wav(AUDIO_WAV, duration_s=56.0)
+
     assets = ShowcaseAssets()
-
-    if not args.skip_gifs:
-        cv_all = sorted((RAW_ROOT / "02_e1_front_cv").glob("frame_*.jpg"))
-        cv_slice = cv_all[14:110] if len(cv_all) > 110 else cv_all[10:]
-        build_optimized_gif_ffmpeg(cv_slice, MEDIA_DIR / "cleanbot_front_cv_live.gif", width=700, fps=9, max_frames=56)
-
-        camp_all = sorted((RAW_ROOT / "06_campus").glob("frame_*.jpg"))
-        camp_slice = camp_all[:106] if len(camp_all) > 106 else camp_all
-        build_optimized_gif_ffmpeg(camp_slice, MEDIA_DIR / "cleanbot_campus_vacuum_3d.gif", width=700, fps=9, max_frames=54)
-
     en_mp4 = OUT_DIR / "cleanbot_s1_linkedin_en.mp4"
     ru_mp4 = OUT_DIR / "cleanbot_s1_client_ru.mp4"
     preview_mp4 = MEDIA_DIR / "cleanbot_s1_demo_preview.mp4"
 
     if args.lang in ("all", "en"):
-        build_video("en", assets, en_mp4, crf=args.crf)
+        build_video("en", assets, en_mp4, AUDIO_WAV, crf=args.crf)
     if args.lang in ("all", "ru"):
-        build_video("ru", assets, ru_mp4, crf=args.crf)
+        build_video("ru", assets, ru_mp4, AUDIO_WAV, crf=args.crf)
 
-    # Compact 720p preview (< 12 MB) for GitHub README (matches Russian README)
-    src_for_preview = ru_mp4 if ru_mp4.is_file() else en_mp4
-    if src_for_preview.is_file():
-        build_compact_720p_preview(src_for_preview, preview_mp4, crf=23)
+    src_prev = ru_mp4 if ru_mp4.is_file() else en_mp4
+    if src_prev.is_file():
+        build_compact_720p_preview(src_prev, preview_mp4, crf=23)
 
     if en_mp4.is_file() and ru_mp4.is_file():
         extract_verification_frames(en_mp4, ru_mp4)

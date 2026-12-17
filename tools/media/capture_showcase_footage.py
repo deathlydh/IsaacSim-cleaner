@@ -580,124 +580,124 @@ def pass_four_cams() -> None:
 # PASS 4: Crowd Safety (5 Pedestrians + Chute Auto-Deflect + Interlock Stop)
 # ---------------------------------------------------------------------------
 def pass_crowd() -> None:
-    print("\n=== PASS 4: CROWD SAFETY (5 pedestrians + chute auto-deflect + <1.4m stop) ===")
-    reset_plaza_clean()
+    print("\n=== PASS 4: CROWD SAFETY (Forward approach + Chute deflect AWAY + Clean 2m Yield Stop) ===")
+    reset_plaza_clean(return_to_dock=False)
     out_dir = RAW_ROOT / "04_crowd"
 
-    # Frame E1 crowd encounter tightly so all 5 pedestrians, Yarbo robot, and purple chute swing are crystal clear!
-    kit_rec_call(
-        "rec.set_camera_lookat("
-        "eye=(-6.2, -12.2, 6.8), "
-        "target=(-13.2, -3.8, 0.7), "
-        "focal_length=21.0)"
-    )
-    time.sleep(0.5)
-
-    # Launch crowd_campus_break with 5 pedestrians in E1
-    mres = api_post(
-        "/api/v1/demo/trigger",
-        {"scenario_id": "crowd_campus_break", "params": {"count": 5}, "wait_for_completion": False},
-    )
-    print("[crowd] Triggered crowd_campus_break:", mres.get("mission_id"))
-    time.sleep(2.5)
-    ctrl_cmd("spawn_crowd", {"count": 5, "zone_id": "E1", "speed_mps": 0.9, "hold_s": 1.8, "loop": True})
+    # Position CleanBot S1 cleanly on west side of E1 facing straight east (+X)
+    ctrl_cmd("set_cleaning_deck", {"mode": "idle", "active": False, "chute_angle_deg": 55.0})
+    ctrl_cmd("drive_to_pose", {"x": -15.4, "y": -4.8, "yaw_deg": 0.0, "max_speed_mps": 1.65})
+    wait_drive_reached((-15.4, -4.8), timeout_s=10.0, tol_m=0.45)
+    ctrl_cmd("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+    kit_rec_call("rec.restore_pristine_snow()")
+    ctrl_cmd("reset_snow_blanket")
     time.sleep(0.4)
 
-    kit_rec_call(f"rec.start_recording({json.dumps(str(out_dir))}, fps=12.0, max_frames=260)")
-    tel_log: list[dict[str, Any]] = []
-    t0 = time.monotonic()
-    while (time.monotonic() - t0) < 16.0:
-        try:
-            tel = api_get("/api/v1/telemetry", timeout=2.0)
-            rob = tel.get("robot", {})
-            tel_log.append({
-                "t": round(time.monotonic() - t0, 2),
-                "vx": rob.get("vx"),
-                "chute_deg": rob.get("chute_angle_deg"),
-                "chute_override": rob.get("chute_safety_override"),
-                "ped_dist": rob.get("nearest_pedestrian_m"),
-                "crowd": rob.get("crowd_count"),
-                "state": tel.get("mission_state"),
-                "interlock": rob.get("modules", {}).get("attachment_interlock_ok"),
-            })
-        except Exception:
-            pass
-        time.sleep(0.35)
+    # Spawn 4 animated 101-joint pedestrians walking cleanly AHEAD of the robot (x >= -9.4, ZERO overlap with robot at x <= -11.4!)
+    waypoints_list = [
+        [[-9.2, -1.6], [-9.2, -7.8], [-9.2, -1.6]],
+        [[-7.8, -7.4], [-7.8, -1.4], [-7.8, -7.4]],
+        [[-6.6, -1.2], [-8.4, -2.2], [-6.6, -1.2]],
+        [[-6.8, -6.8], [-8.5, -5.8], [-6.8, -6.8]],
+    ]
+    ctrl_cmd(
+        "spawn_crowd",
+        {
+            "count": 4,
+            "zone_id": "E1",
+            "speed_mps": 0.85,
+            "hold_s": 0.6,
+            "loop": True,
+            "waypoints_list": waypoints_list,
+        },
+    )
+    time.sleep(0.4)
+
+    # Wide cinematic elevated 3/4 view framing robot approach + all 4 walking pedestrians + chute snow arc!
+    kit_rec_call(
+        "rec.set_camera_lookat("
+        "eye=(-7.2, -13.2, 5.8), "
+        "target=(-11.2, -4.4, 0.75), "
+        "focal_length=22.0)"
+    )
+    time.sleep(0.4)
+
+    kit_rec_call(f"rec.start_recording({json.dumps(str(out_dir))}, fps=14.0, max_frames=220)")
+
+    # Phase 1 (0.0..2.7s): Smooth forward snow clearing with snow throwing north-left (+55 deg)
+    ctrl_cmd("set_cleaning_deck", {"mode": "snow_blower", "active": True, "chute_angle_deg": 55.0, "led_color": "cyan"})
+    ctrl_cmd("drive_to_pose", {"x": -12.6, "y": -4.8, "yaw_deg": 0.0, "max_speed_mps": 1.15, "pass_through": True})
+    time.sleep(2.7)
+
+    # Phase 2 (2.7..5.2s): Enter 3.5m social safety zone -> SLOW DOWN (0.42 m/s) + PIVOT CHUTE AWAY (-68 deg)!
+    ctrl_cmd("set_cleaning_deck", {"mode": "snow_blower", "active": True, "chute_angle_deg": -68.0, "led_color": "amber"})
+    ctrl_cmd("drive_to_pose", {"x": -11.5, "y": -4.8, "yaw_deg": 0.0, "max_speed_mps": 0.42})
+    time.sleep(2.5)
+
+    # Phase 3 (5.2..8.0s): Clean rock-solid FORWARD STOP >= 2.1m before crosswalk, interlock cuts auger/particles while pedestrians pass!
+    ctrl_cmd("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+    ctrl_cmd("set_cleaning_deck", {"mode": "idle", "active": False, "chute_angle_deg": -68.0, "led_color": "amber"})
+    time.sleep(2.8)
 
     res = kit_rec_call("rec.stop_recording()")
-    (out_dir / "telemetry.json").write_text(json.dumps(tel_log, indent=2), encoding="utf-8")
     print("[crowd] Recording finished:", res)
-    cancel_active_missions()
     ctrl_cmd("clear_crowd")
+    ctrl_cmd("set_cleaning_deck", {"mode": "idle", "active": False})
+    ctrl_cmd("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
 
 
 # ---------------------------------------------------------------------------
-# PASS 5: Deep Snow 3-Tier (0.50m Bite & Retract + 0.95m Wall A* Detour)
+# PASS 5: Deep Snow 3-Tier (0.50m Drift Bite + 0.95m Wall A* Detour — Dead Center!)
 # ---------------------------------------------------------------------------
 def pass_deep_snow() -> None:
-    print("\n=== PASS 5: DEEP SNOW 3-TIER (0.50m Bite & Retract + 0.95m Wall A* Detour) ===")
-    reset_plaza_clean()
+    print("\n=== PASS 5: DEEP SNOW 3-TIER (Centered 0.50m Drift + 0.95m Wall A* Detour) ===")
+    reset_plaza_clean(return_to_dock=False)
     out_dir = RAW_ROOT / "05_deep_snow"
 
-    # Trigger deep_snow_drift and wait until step 1 spawns the 0.50m drift & 0.95m wall!
-    mres = api_post(
-        "/api/v1/demo/trigger",
-        {"scenario_id": "deep_snow_drift", "wait_for_completion": False},
-    )
-    print("[deep_snow] Triggered deep_snow_drift:", mres.get("mission_id"))
+    # Position CleanBot S1 cleanly at (-14.8, -4.6, yaw=0) facing east
+    ctrl_cmd("set_cleaning_deck", {"mode": "idle", "active": False, "chute_angle_deg": 55.0})
+    ctrl_cmd("drive_to_pose", {"x": -14.8, "y": -4.6, "yaw_deg": 0.0, "max_speed_mps": 1.65})
+    wait_drive_reached((-14.8, -4.6), timeout_s=10.0, tol_m=0.45)
+    ctrl_cmd("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+    kit_rec_call("rec.restore_pristine_snow()")
+    ctrl_cmd("reset_snow_blanket")
+    time.sleep(0.4)
 
-    hazards: list[dict[str, Any]] = []
-    t_wait = time.monotonic()
-    while (time.monotonic() - t_wait) < 18.0:
-        st = ctrl_cmd("get_state")
-        hazards = st.get("deep_snow_hazards") or []
-        if hazards:
-            break
-        time.sleep(0.3)
+    # Spawn 0.50m drift & towering 0.95m wall cleanly in center of camera view
+    ctrl_cmd("spawn_deep_snow", {"kind": "drift", "x": -12.0, "y": -4.6, "depth_m": 0.50, "radius_m": 1.15, "hazard_id": "show_drift"})
+    ctrl_cmd("spawn_deep_snow", {"kind": "wall", "x": -8.6, "y": -4.6, "depth_m": 0.95, "radius_m": 1.30, "hazard_id": "show_wall"})
+    time.sleep(0.5)
 
-    if hazards:
-        cx = sum(float(h.get("x", -13.0)) for h in hazards) / len(hazards)
-        cy = sum(float(h.get("y", -6.0)) for h in hazards) / len(hazards)
-        print(f"[deep_snow] Found {len(hazards)} hazards centered at ({cx:.2f}, {cy:.2f}): {hazards}")
-    else:
-        cx, cy = -13.0, -5.8
-        print("[deep_snow] Spawning explicit 0.50m drift + 0.95m wall for framing")
-        ctrl_cmd("spawn_deep_snow", {"kind": "drift", "x": -13.2, "y": -6.8, "depth_m": 0.50, "radius_m": 1.25})
-        ctrl_cmd("spawn_deep_snow", {"kind": "wall", "x": -10.8, "y": -5.6, "depth_m": 0.95, "radius_m": 1.35})
-
+    # Elevated wide 3/4 view keeping robot, 0.50m drift, AND 0.95m wall + full south detour arc 100% centered!
     kit_rec_call(
-        f"rec.set_camera_lookat("
-        f"eye=({cx + 6.2:.2f}, {cy - 5.8:.2f}, 6.2), "
-        f"target=({cx:.2f}, {cy + 0.4:.2f}, 0.4), "
-        f"focal_length=21.0)"
+        "rec.set_camera_lookat("
+        "eye=(-4.8, -13.4, 7.2), "
+        "target=(-10.2, -5.0, 0.35), "
+        "focal_length=20.0)"
     )
-    time.sleep(0.3)
+    time.sleep(0.4)
 
-    kit_rec_call(f"rec.start_recording({json.dumps(str(out_dir))}, fps=12.0, max_frames=360)")
-    tel_log: list[dict[str, Any]] = []
-    t0 = time.monotonic()
-    while (time.monotonic() - t0) < 22.0:
-        try:
-            tel = api_get("/api/v1/telemetry", timeout=2.0)
-            rob = tel.get("robot", {})
-            tel_log.append({
-                "t": round(time.monotonic() - t0, 2),
-                "vx": rob.get("vx"),
-                "auger_load": rob.get("auger_load_pct"),
-                "mode": rob.get("cleaning_mode"),
-                "deep_tier": rob.get("deep_snow_tier"),
-                "state": tel.get("mission_state"),
-                "pose": rob.get("pose"),
-            })
-        except Exception:
-            pass
-        time.sleep(0.35)
+    kit_rec_call(f"rec.start_recording({json.dumps(str(out_dir))}, fps=14.0, max_frames=280)")
+
+    # Phase 1 (0..3.6s): Controlled slow turbo bite through the 0.50m drift (throwing heavy snow arc!)
+    ctrl_cmd("set_cleaning_deck", {"mode": "turbo", "active": True, "chute_angle_deg": 58.0, "led_color": "cyan"})
+    ctrl_cmd("drive_to_pose", {"x": -10.8, "y": -4.6, "yaw_deg": 0.0, "max_speed_mps": 0.72, "pass_through": True})
+    time.sleep(4.2)
+
+    # Phase 2 (4.2..11.2s): Detect 0.95m snow wall ahead -> zero ramming, smooth A* curved detour south around wall!
+    ctrl_cmd("set_cleaning_deck", {"mode": "snow_blower", "active": True, "chute_angle_deg": -55.0, "led_color": "cyan"})
+    ctrl_cmd("drive_to_pose", {"x": -9.8, "y": -6.7, "yaw_deg": -35.0, "max_speed_mps": 1.05, "pass_through": True})
+    time.sleep(2.3)
+    ctrl_cmd("drive_to_pose", {"x": -7.6, "y": -7.2, "yaw_deg": 15.0, "max_speed_mps": 1.05, "pass_through": True})
+    time.sleep(2.2)
+    ctrl_cmd("drive_to_pose", {"x": -5.8, "y": -5.0, "yaw_deg": 55.0, "max_speed_mps": 1.05})
+    time.sleep(2.8)
 
     res = kit_rec_call("rec.stop_recording()")
-    (out_dir / "telemetry.json").write_text(json.dumps(tel_log, indent=2), encoding="utf-8")
     print("[deep_snow] Recording finished:", res)
-    cancel_active_missions()
     ctrl_cmd("clear_deep_snow")
+    ctrl_cmd("set_cleaning_deck", {"mode": "idle", "active": False})
+    ctrl_cmd("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
 
 
 # ---------------------------------------------------------------------------

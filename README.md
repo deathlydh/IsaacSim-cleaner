@@ -257,7 +257,7 @@ React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS архитектур
 | `planner/`, `mission/` | `CoveragePlanner` (плотная змейка + желоб), A* `ObstacleAvoider`, `SocialSafetySupervisor` (толпа + 3-уровневый глубокий снег), 16-состояний FSM, `PersistentOutbox`, **9 демо-сценариев** |
 | `frontend/` | SCADA-пульт (React 18 + TS + Vite + Tailwind + Recharts + 60 FPS Canvas, панель «Службы», 4 камеры, Watchdog/Slip/CV, Чёрный ящик, Lightbox; сборка в `frontend/dist/`) |
 | `tools/blender/`, `tools/isaac/`, `scenes/`, `assets/` | Headless Blender 5.0 генератор мешей и превью, OpenUSD-сцены (`street_plaza.usda`, `campus_hall.usda`, `cleanbot_s1.usda`), 101-суставные пешеходы, `live_scene_controller.py` (`:8227`/`:8765`), `run_in_kit.py` |
-| `tools/media/` | Живой захват 3D/4-кам/SCADA футажей (`capture_showcase_footage.py`) и воспроизводимый монтаж шоурил-видео H.264 (`build_showcase_video.py`) |
+| `tools/media/` | Живой захват 3D/4-кам/SCADA футажей (`capture_showcase_footage.py`), синтез саундтрека и foley (`generate_showcase_audio.py`) и монтаж шоурил-видео H.264 + AAC (`build_showcase_video.py`) |
 | `tools/ros/` | WSL2 ROS 2 Humble стек (`cleanbot_nav2.launch.py`, `cleanbot_nav2.yaml`, `cleanbot_slam.yaml`, `cleanbot_fastdds_udp.xml`, `wsl_cleanbot_relay.py`, `cleanbot_nav2.sh`) |
 | `tests/` | 10 тестовых модулей (**128** автотестов, 100% офлайн без запуска Kit/WSL) |
 
