@@ -16,7 +16,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from adapters.base import AttachmentType, CleaningMode
+from adapters.base import VALID_CAMERAS, AttachmentType, CleaningMode
 from adapters.mock_cleaner import MockCleanerAdapter
 from adapters.real_cleaner import RealCleanerAdapter
 from adapters.resource_sim import ResourceSimulator
@@ -649,6 +649,468 @@ class TestRealAndSimAdapters(unittest.TestCase):
         self.assertEqual(sim_off.clear_crowd()["crowd_count"], 0)
         self.assertTrue(sim_off.spawn_deep_snow(kind="wall", depth_m=0.95)["ok"])
         self.assertEqual(sim_off.clear_deep_snow()["remaining"], 0)
+
+
+class TestStage6CamerasWatchdogAndSlip(unittest.TestCase):
+    def test_four_cameras_mock_sim_and_live_controller_http_server(self) -> None:
+        import io
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        from PIL import Image
+
+        from adapters.sim_cleaner import LOCKED_KIT_COMMANDS
+
+        root = Path(__file__).resolve().parents[1]
+        isaac_dir = root / "tools" / "isaac"
+        if str(isaac_dir) not in sys.path:
+            sys.path.insert(0, str(isaac_dir))
+        from live_scene_controller import (
+            LOCKED_COMMANDS,
+            VALID_CAMERAS as KIT_VALID_CAMERAS,
+            CleanerCameraHttpServer,
+            LiveCleanerController,
+        )
+        from usd_env import import_pxr
+
+        self.assertEqual(VALID_CAMERAS, ("front", "left", "right", "floor"))
+        self.assertEqual(KIT_VALID_CAMERAS, ("front", "left", "right", "floor"))
+        self.assertIn("set_active_camera", LOCKED_COMMANDS)
+        self.assertIn("set_active_camera", LOCKED_KIT_COMMANDS)
+
+        # Verify zero RenderProduct destruction or viewport pausing in live_scene_controller.py
+        ctrl_src = (isaac_dir / "live_scene_controller.py").read_text(encoding="utf-8")
+        self.assertNotIn("destroy.render_product", ctrl_src)
+        self.assertNotIn("destroy_render_product", ctrl_src)
+
+        # 1. MockCleanerAdapter: all 4 cameras selectable & synthesize pairwise distinguishable RGB frames
+        mock_ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        self.assertEqual(mock_ad.get_active_camera(), "front")
+        self.assertEqual(mock_ad.get_telemetry().active_camera, "front")
+        with self.assertRaises(ValueError):
+            mock_ad.set_active_camera("rear_invalid")
+        with self.assertRaises(ValueError):
+            mock_ad.capture_frame(camera_role="rear_invalid")
+
+        mock_frames: dict[str, np.ndarray] = {}
+        for cam in VALID_CAMERAS:
+            self.assertEqual(mock_ad.set_active_camera(cam), cam)
+            self.assertEqual(mock_ad.get_active_camera(), cam)
+            self.assertEqual(mock_ad.get_telemetry().active_camera, cam)
+            fr = mock_ad.capture_frame(camera_role=cam)
+            self.assertEqual(fr.camera_role, cam)
+            self.assertEqual(fr.image_rgb.shape, (720, 1280, 3))
+            mock_frames[cam] = fr.image_rgb
+
+        for i, c1 in enumerate(VALID_CAMERAS):
+            for c2 in VALID_CAMERAS[i + 1 :]:
+                diff = float(np.mean(np.abs(mock_frames[c1].astype(np.float32) - mock_frames[c2].astype(np.float32))))
+                self.assertGreater(diff, 5.0, f"Mock cameras {c1!r} and {c2!r} must be visually distinct (diff={diff:.2f})")
+
+        # 2. SimCleanerAdapter with mocked Kit TCP + 4-camera HTTP server
+        cam_bgr_colors: dict[str, tuple[int, int, int]] = {
+            "front": (30, 30, 230),   # RGB red
+            "left": (30, 225, 30),    # RGB green
+            "right": (30, 220, 225),  # RGB yellow
+            "floor": (230, 40, 30),   # RGB blue
+        }
+        requested_http_cams: list[str] = []
+
+        class _FourCamHttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/health":
+                    body = json.dumps({"ok": True, "cameras": list(VALID_CAMERAS)}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path in ("/frame.jpg", "/latest.jpg"):
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    cam_q = (qs.get("camera") or ["front"])[0]
+                    requested_http_cams.append(cam_q)
+                    bgr = cam_bgr_colors.get(cam_q)
+                    if bgr is None:
+                        self.send_response(400)
+                        self.end_headers()
+                        return
+                    img = np.full((90, 160, 3), bgr, dtype=np.uint8)
+                    ok, enc = cv2.imencode(".jpg", img)
+                    data = enc.tobytes() if ok else b""
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        tcp_srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockKitHandler)
+        tcp_srv.commands = []  # type: ignore[attr-defined]
+        tcp_srv.sim_state = {"x": -15.0, "y": -6.0, "yaw_deg": 0.0, "vx": 0.0, "wz": 0.0, "goal": None, "drive_status": "idle"}  # type: ignore[attr-defined]
+        http_srv = ThreadingHTTPServer(("127.0.0.1", 0), _FourCamHttpHandler)
+        t1 = threading.Thread(target=tcp_srv.serve_forever, daemon=True)
+        t2 = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=tcp_srv.server_address[1],
+                    camera_port=http_srv.server_address[1],
+                    timeout_s=1.0,
+                )
+            )
+            self.assertTrue(sim.connect())
+            with self.assertRaises(ValueError):
+                sim.set_active_camera("top_invalid")
+            with self.assertRaises(ValueError):
+                sim.get_live_camera_jpeg("top_invalid")
+
+            for cam, exp_rgb_dom in (("front", (220, 40, 40)), ("left", (40, 215, 40)), ("right", (215, 210, 40)), ("floor", (40, 45, 220))):
+                self.assertEqual(sim.set_active_camera(cam), cam)
+                self.assertEqual(sim.get_active_camera(), cam)
+                self.assertEqual(sim.get_telemetry().active_camera, cam)
+                jpeg = sim.get_live_camera_jpeg(cam)
+                self.assertIsNotNone(jpeg)
+                assert jpeg is not None
+                self.assertTrue(jpeg.startswith(b"\xff\xd8"))
+                fr = sim.capture_frame(camera_role=cam)
+                self.assertEqual(fr.camera_role, cam)
+                mean_rgb = fr.image_rgb.mean(axis=(0, 1))
+                for ch_i in range(3):
+                    self.assertAlmostEqual(float(mean_rgb[ch_i]), float(exp_rgb_dom[ch_i]), delta=28.0)
+
+            cam_cmds = [c for c in tcp_srv.commands if c["cmd"] == "set_active_camera"]  # type: ignore[attr-defined]
+            self.assertEqual([c["camera"] for c in cam_cmds], list(VALID_CAMERAS))
+            for cam in VALID_CAMERAS:
+                self.assertIn(cam, requested_http_cams)
+        finally:
+            tcp_srv.shutdown()
+            tcp_srv.server_close()
+            http_srv.shutdown()
+            http_srv.server_close()
+
+        # 3. Offline LiveCleanerController + CleanerCameraHttpServer for all 4 cameras
+        _Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(root / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=root)
+        r_bad = ctrl.handle_command({"cmd": "set_active_camera", "camera": "invalid_cam"})
+        self.assertFalse(r_bad["ok"])
+        self.assertEqual(r_bad["cameras"], list(VALID_CAMERAS))
+
+        for cam in VALID_CAMERAS:
+            r_ok = ctrl.handle_command({"cmd": "set_active_camera", "camera": cam})
+            self.assertTrue(r_ok["ok"])
+            self.assertEqual(r_ok["active_camera"], cam)
+            self.assertEqual(r_ok["cameras"], list(VALID_CAMERAS))
+            st_cam = ctrl.handle_command({"cmd": "get_state"})
+            self.assertEqual(st_cam["active_camera"], cam)
+
+        # Verify _ensure_camera_prim creates missing LeftCamera (+90 deg) & RightCamera (-90 deg) on session layer
+        min_stage = Usd.Stage.CreateInMemory()
+        UsdGeom.Xform.Define(min_stage, "/World/Robot/PerceptionDeck")
+        min_ctrl = LiveCleanerController(stage=min_stage, root=root)
+        for cam, exp_yaw in (("left", 90.0), ("right", -90.0)):
+            r_m = min_ctrl.handle_command({"cmd": "set_active_camera", "camera": cam})
+            self.assertTrue(r_m["ok"])
+            c_prim = min_stage.GetPrimAtPath(r_m["camera_prim"])
+            self.assertTrue(c_prim and c_prim.IsValid())
+            self.assertEqual(c_prim.GetTypeName(), "Camera")
+            self.assertAlmostEqual(float(c_prim.GetAttribute("cleaner:yawDeg").Get()), exp_yaw, places=2)
+
+        # CleanerCameraHttpServer serves all 4 slots + health + synthetic fallback + rejects invalid camera
+        cam_srv = CleanerCameraHttpServer(host="127.0.0.1", port=0, fps=10.0)
+        st_srv = cam_srv.start(attach_kit_stream=False)
+        self.assertTrue(st_srv["ok"] and st_srv["running"])
+        cport = int(st_srv["port"])
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{cport}/health", timeout=2.0) as resp:
+                h = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(h["ok"])
+                for cam in VALID_CAMERAS:
+                    self.assertIn(cam, h["cameras"])
+
+            with self.assertRaises(urllib.error.HTTPError) as err_400:
+                urllib.request.urlopen(f"http://127.0.0.1:{cport}/frame.jpg?camera=bogus", timeout=2.0)
+            self.assertEqual(err_400.exception.code, 400)
+
+            palette = {
+                "front": (220, 30, 30),
+                "left": (30, 220, 40),
+                "right": (225, 210, 30),
+                "floor": (30, 50, 225),
+            }
+            for cam, col in palette.items():
+                arr = np.full((120, 200, 3), col, dtype=np.uint8)
+                self.assertTrue(cam_srv.update_frame(arr, camera=cam))
+
+            for cam, col in palette.items():
+                for ep in ("frame.jpg", "latest.jpg"):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{cport}/{ep}?camera={cam}", timeout=2.0) as resp:
+                        self.assertEqual(resp.status, 200)
+                        dec = np.asarray(Image.open(io.BytesIO(resp.read())).convert("RGB"))
+                        self.assertEqual(dec.shape, (120, 200, 3))
+                        mean_c = dec.mean(axis=(0, 1))
+                        for idx_c in range(3):
+                            self.assertAlmostEqual(float(mean_c[idx_c]), float(col[idx_c]), delta=25.0)
+        finally:
+            cam_srv.stop()
+
+        # Synthetic fallback server serves distinct labeled JPEGs for all 4 cameras with zero RTX annotators
+        fb_srv = CleanerCameraHttpServer(host="127.0.0.1", port=0, fps=10.0, synthetic_fallback=True)
+        fb_st = fb_srv.start(attach_kit_stream=False)
+        fb_port = int(fb_st["port"])
+        try:
+            synth_imgs: dict[str, np.ndarray] = {}
+            for cam in VALID_CAMERAS:
+                with urllib.request.urlopen(f"http://127.0.0.1:{fb_port}/frame.jpg?camera={cam}", timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    synth_imgs[cam] = np.asarray(Image.open(io.BytesIO(resp.read())).convert("RGB"))
+            for i, c1 in enumerate(VALID_CAMERAS):
+                for c2 in VALID_CAMERAS[i + 1 :]:
+                    d = float(np.mean(np.abs(synth_imgs[c1].astype(np.float32) - synth_imgs[c2].astype(np.float32))))
+                    self.assertGreater(d, 5.0)
+        finally:
+            fb_srv.stop()
+
+    def test_hardware_safety_watchdog_500ms_trip_and_recovery(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        isaac_dir = root / "tools" / "isaac"
+        if str(isaac_dir) not in sys.path:
+            sys.path.insert(0, str(isaac_dir))
+        from live_scene_controller import LiveCleanerController
+        from usd_env import import_pxr
+
+        # 1. MockCleanerAdapter: no false alarm at rest; trips at >= 500 ms; recovers on stop / clear_safe_stop / set_velocity / feed_watchdog
+        ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0, watchdog_timeout_s=0.5)
+        t_rest = ad.get_telemetry()
+        self.assertTrue(t_rest.watchdog_ok)
+        self.assertEqual(t_rest.watchdog_age_ms, 0.0)
+        self.assertTrue(ad.check_watchdog(now_monotonic=time.monotonic() + 30.0))
+        self.assertTrue(ad.get_telemetry().watchdog_ok)
+        self.assertEqual(ad.get_telemetry().watchdog_age_ms, 0.0)
+
+        ad.set_cleaning_mode(CleaningMode.SNOW_BLOWER, chute_angle_deg=35.0)
+        self.assertTrue(ad.set_velocity(0.65, 0.0, 0.0, duration_s=2.0))
+        t_feed = ad._watchdog_last_feed_mono
+        assert t_feed is not None
+        self.assertTrue(ad.check_watchdog(now_monotonic=t_feed + 0.20))
+        tel_ok = ad.get_telemetry()
+        self.assertTrue(tel_ok.watchdog_ok)
+        self.assertTrue(tel_ok.modules.attachment_interlock_ok)
+        self.assertTrue(tel_ok.auger_active)
+        self.assertTrue(tel_ok.plow_down)
+
+        # Trip after > 500 ms silence
+        self.assertFalse(ad.check_watchdog(now_monotonic=t_feed + 0.62))
+        tel_trip = ad.get_telemetry()
+        self.assertFalse(tel_trip.watchdog_ok)
+        self.assertGreaterEqual(tel_trip.watchdog_age_ms, 500.0)
+        self.assertEqual(tel_trip.vx, 0.0)
+        self.assertEqual(tel_trip.vy, 0.0)
+        self.assertEqual(tel_trip.wz, 0.0)
+        self.assertFalse(tel_trip.modules.attachment_interlock_ok)
+        self.assertFalse(tel_trip.modules.attachment_active)
+        self.assertFalse(tel_trip.auger_active)
+        self.assertFalse(tel_trip.plow_down)
+        self.assertFalse(tel_trip.brushes_active)
+
+        # Recover via explicit stop()
+        ad.stop()
+        self.assertTrue(ad.get_telemetry().watchdog_ok)
+        self.assertEqual(ad.get_telemetry().watchdog_age_ms, 0.0)
+
+        # Trip again -> recover via clear_safe_stop()
+        ad.set_velocity(0.5, 0.0, 0.0, duration_s=2.0)
+        self.assertFalse(ad.check_watchdog(now_monotonic=(ad._watchdog_last_feed_mono or time.monotonic()) + 0.55))
+        self.assertFalse(ad.watchdog_ok)
+        ad.clear_safe_stop()
+        self.assertTrue(ad.get_telemetry().watchdog_ok)
+
+        # Trip again -> recover via fresh valid set_velocity(...) and feed_watchdog()
+        ad.set_velocity(0.5, 0.0, 0.0, duration_s=2.0)
+        self.assertFalse(ad.check_watchdog(now_monotonic=(ad._watchdog_last_feed_mono or time.monotonic()) + 0.55))
+        self.assertTrue(ad.set_velocity(0.45, 0.0, 0.0, duration_s=2.0))
+        tel_rec = ad.get_telemetry()
+        self.assertTrue(tel_rec.watchdog_ok)
+        self.assertTrue(tel_rec.modules.attachment_interlock_ok)
+        self.assertTrue(tel_rec.auger_active)
+        self.assertFalse(ad.check_watchdog(now_monotonic=(ad._watchdog_last_feed_mono or time.monotonic()) + 0.55))
+        ad.feed_watchdog()
+        self.assertTrue(ad.get_telemetry().watchdog_ok)
+
+        # 2. SimCleanerAdapter connected to mock Kit TCP
+        tcp_srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _MockKitHandler)
+        tcp_srv.commands = []  # type: ignore[attr-defined]
+        tcp_srv.sim_state = {"x": -15.0, "y": -6.0, "yaw_deg": 0.0, "vx": 0.0, "wz": 0.0, "goal": None, "drive_status": "idle"}  # type: ignore[attr-defined]
+        t_tcp = threading.Thread(target=tcp_srv.serve_forever, daemon=True)
+        t_tcp.start()
+        try:
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(host="127.0.0.1", kit_port=tcp_srv.server_address[1], timeout_s=1.0, watchdog_timeout_s=0.5)
+            )
+            self.assertTrue(sim.connect())
+            self.assertTrue(sim.get_telemetry().watchdog_ok)
+            self.assertEqual(sim.get_telemetry().watchdog_age_ms, 0.0)
+
+            sim.set_cleaning_mode(CleaningMode.SNOW_BLOWER)
+            self.assertTrue(sim.set_velocity(0.7, 0.0, 0.0))
+            self.assertTrue(sim.get_telemetry().modules.attachment_interlock_ok)
+            t_s = sim._watchdog_last_feed_mono
+            assert t_s is not None
+            tcp_srv.commands.clear()  # type: ignore[attr-defined]
+            self.assertFalse(sim.check_watchdog(now_monotonic=t_s + 0.65))
+            tel_st = sim.get_telemetry()
+            self.assertFalse(tel_st.watchdog_ok)
+            self.assertGreaterEqual(tel_st.watchdog_age_ms, 500.0)
+            self.assertEqual(tel_st.vx, 0.0)
+            self.assertEqual(tel_st.wz, 0.0)
+            self.assertFalse(tel_st.modules.attachment_interlock_ok)
+            self.assertFalse(tel_st.auger_active)
+            vel_cmds = [c for c in tcp_srv.commands if c["cmd"] == "set_robot_velocity"]  # type: ignore[attr-defined]
+            self.assertTrue(vel_cmds and vel_cmds[-1]["vx"] == 0.0 and vel_cmds[-1]["wz"] == 0.0)
+            deck_cmds = [c for c in tcp_srv.commands if c["cmd"] == "set_cleaning_deck"]  # type: ignore[attr-defined]
+            self.assertTrue(deck_cmds and deck_cmds[-1]["active"] is False)
+
+            sim.stop()
+            self.assertTrue(sim.get_telemetry().watchdog_ok)
+        finally:
+            tcp_srv.shutdown()
+            tcp_srv.server_close()
+
+        # 3. Offline LiveCleanerController watchdog
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(root / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=root, watchdog_timeout_s=0.5)
+        st0 = ctrl.handle_command({"cmd": "get_state"})
+        self.assertTrue(st0["watchdog_ok"])
+        self.assertEqual(st0["watchdog_age_ms"], 0.0)
+
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.9, "wz": 0.0})
+        st_mov = ctrl.handle_command({"cmd": "get_state"})
+        self.assertTrue(st_mov["watchdog_ok"])
+        self.assertTrue(st_mov["modules"]["attachment_interlock_ok"])
+        self.assertTrue(st_mov["attachment_active"])
+
+        t_k = ctrl._watchdog_last_feed_mono
+        assert t_k is not None
+        self.assertFalse(ctrl.check_watchdog(now_monotonic=t_k + 0.58, stage=stage))
+        st_trip = ctrl.handle_command({"cmd": "get_state"})
+        self.assertFalse(st_trip["watchdog_ok"])
+        self.assertGreaterEqual(st_trip["watchdog_age_ms"], 500.0)
+        self.assertEqual(st_trip["vx"], 0.0)
+        self.assertEqual(st_trip["wz"], 0.0)
+        self.assertFalse(st_trip["attachment_active"])
+        self.assertFalse(st_trip["modules"]["attachment_interlock_ok"])
+        self.assertEqual(st_trip["drive_status"], "watchdog_stop")
+
+        # Recovery on fresh set_robot_velocity
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.6, "wz": 0.0})
+        st_rec = ctrl.handle_command({"cmd": "get_state"})
+        self.assertTrue(st_rec["watchdog_ok"])
+        self.assertTrue(st_rec["modules"]["attachment_interlock_ok"])
+
+    def test_4wd_wheel_slip_model_across_surfaces_mock_sim_and_kit(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        isaac_dir = root / "tools" / "isaac"
+        if str(isaac_dir) not in sys.path:
+            sys.path.insert(0, str(isaac_dir))
+        from live_scene_controller import LiveCleanerController
+        from usd_env import import_pxr
+
+        # 1. MockCleanerAdapter: stationary -> indoor -> dry snow -> wet_snow -> deep_snow_bite -> ice_patch
+        ad = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        self.assertEqual(ad.get_telemetry().wheel_slip_pct, 0.0)
+
+        # Indoor campus_hall low slip (~1-3%)
+        ad.set_site("campus_hall")
+        ad.set_velocity(0.6, 0.0, 0.0, duration_s=2.0)
+        slip_indoor = ad.get_telemetry().wheel_slip_pct
+        self.assertGreaterEqual(slip_indoor, 1.0)
+        self.assertLessEqual(slip_indoor, 3.5)
+
+        # Outdoor street_plaza clear / dry snow (~2-7%)
+        ad.set_site("street_plaza")
+        ad.set_velocity(0.6, 0.0, 0.0, duration_s=2.0)
+        slip_dry = ad.get_telemetry().wheel_slip_pct
+        self.assertGreaterEqual(slip_dry, 2.0)
+        self.assertLessEqual(slip_dry, 7.0)
+
+        # wet_snow target (~14-24%)
+        ad.stop()
+        ad.inject_fault("spawn_target", {"id": "slip_wet", "kind": "wet_snow", "x": ad._pose.x, "y": ad._pose.y, "radius_m": 1.2})
+        ad.set_velocity(0.6, 0.0, 0.0, duration_s=2.0)
+        slip_wet = ad.get_telemetry().wheel_slip_pct
+        self.assertGreaterEqual(slip_wet, 14.0)
+        self.assertLessEqual(slip_wet, 24.0)
+
+        # deep_snow_bite (~20-34%)
+        ad.stop()
+        ad.spawn_deep_snow(kind="drift", x=ad._pose.x, y=ad._pose.y, depth_m=0.50, radius_m=1.4, hazard_id="slip_drift")
+        ad.set_velocity(0.6, 0.0, 0.0, duration_s=2.0)
+        slip_bite = ad.get_telemetry().wheel_slip_pct
+        self.assertGreaterEqual(slip_bite, 20.0)
+        self.assertLessEqual(slip_bite, 34.0)
+
+        # ice_patch (~28-45%, strictly clamped <= 45.0)
+        ad.stop()
+        ad.inject_fault("spawn_target", {"id": "slip_ice", "kind": "ice_patch", "x": ad._pose.x, "y": ad._pose.y, "radius_m": 1.4})
+        ad.set_velocity(0.6, 0.0, 0.0, duration_s=2.0)
+        slip_ice = ad.get_telemetry().wheel_slip_pct
+        self.assertGreaterEqual(slip_ice, 28.0)
+        self.assertLessEqual(slip_ice, 45.0)
+
+        # Strict monotonic progression & hard 45% ceiling at max speed + turn
+        self.assertLess(0.0, slip_indoor)
+        self.assertLess(slip_indoor, slip_dry)
+        self.assertLess(slip_dry, slip_wet)
+        self.assertLess(slip_wet, slip_bite)
+        self.assertLess(slip_bite, slip_ice)
+        ad.set_velocity(1.85, 0.0, 2.20, duration_s=2.0)
+        self.assertLessEqual(ad.get_telemetry().wheel_slip_pct, 45.0)
+        ad.stop()
+        self.assertEqual(ad.get_telemetry().wheel_slip_pct, 0.0)
+
+        # 2. SimCleanerAdapter offline wheel slip parity
+        sim = SimCleanerAdapter(site_id="street_plaza")
+        self.assertEqual(sim.get_telemetry().wheel_slip_pct, 0.0)
+        sim.set_velocity(0.7, 0.0, 0.0)
+        s_dry = sim.get_telemetry().wheel_slip_pct
+        self.assertTrue(2.0 <= s_dry <= 7.0)
+        sim.spawn_target("s_wet", "wet_snow", sim._pose.x, sim._pose.y, 1.2)
+        s_wet = sim.get_telemetry().wheel_slip_pct
+        self.assertTrue(14.0 <= s_wet <= 24.0)
+        sim.spawn_deep_snow(kind="drift", x=sim._pose.x, y=sim._pose.y, depth_m=0.50, radius_m=1.4, hazard_id="s_drift")
+        s_bite = sim.get_telemetry().wheel_slip_pct
+        self.assertTrue(20.0 <= s_bite <= 34.0)
+        sim.spawn_target("s_ice", "ice_patch", sim._pose.x, sim._pose.y, 1.4)
+        s_ice = sim.get_telemetry().wheel_slip_pct
+        self.assertTrue(28.0 <= s_ice <= 45.0)
+        sim.stop()
+        self.assertEqual(sim.get_telemetry().wheel_slip_pct, 0.0)
+
+        # 3. LiveCleanerController get_state wheel_slip_pct parity
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(root / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=root)
+        self.assertEqual(ctrl.handle_command({"cmd": "get_state"})["wheel_slip_pct"], 0.0)
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.8, "wz": 0.0})
+        k_dry = float(ctrl.handle_command({"cmd": "get_state"})["wheel_slip_pct"])
+        self.assertTrue(2.0 <= k_dry <= 7.0)
+        ctrl.handle_command({"cmd": "spawn_target", "target_id": "k_ice", "kind": "ice_patch", "x": ctrl.pose[0], "y": ctrl.pose[1], "radius_m": 1.3})
+        k_ice = float(ctrl.handle_command({"cmd": "get_state"})["wheel_slip_pct"])
+        self.assertTrue(28.0 <= k_ice <= 45.0)
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": 0.0, "wz": 0.0})
+        self.assertEqual(ctrl.handle_command({"cmd": "get_state"})["wheel_slip_pct"], 0.0)
 
 
 if __name__ == "__main__":

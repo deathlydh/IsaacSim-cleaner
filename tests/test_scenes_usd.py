@@ -667,13 +667,14 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
             self.assertTrue(r_site["ok"])
             self.assertEqual(r_site["attachment_type"], "indoor_vacuum")
 
-            self.assertEqual(len(LOCKED_COMMANDS), 19)
+            self.assertEqual(len(LOCKED_COMMANDS), 20)
             for req_cmd in (
                 "reset_snow_blanket",
                 "spawn_crowd",
                 "clear_crowd",
                 "spawn_deep_snow",
                 "clear_deep_snow",
+                "set_active_camera",
             ):
                 self.assertIn(req_cmd, LOCKED_COMMANDS)
         finally:

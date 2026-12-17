@@ -1,4 +1,4 @@
-"""Live Isaac Sim 6.1 Scene Controller (TCP :8227 JSON) & Dual-Camera HTTP Server (:8765).
+"""Live Isaac Sim 6.1 Scene Controller (TCP :8227 JSON) & 4-Camera HTTP Server (:8765).
 
 Design invariants (NVIDIA Isaac Sim 6.1):
   - All USD mutations are written strictly on `stage.GetSessionLayer()` so base `.usda`
@@ -11,11 +11,12 @@ Design invariants (NVIDIA Isaac Sim 6.1):
 Locked TCP `:8227` newline-delimited JSON commands:
   `ping`, `get_state`, `set_robot_velocity`, `drive_to_pose`, `set_site`, `set_attachment`,
   `set_cleaning_deck`, `clear_target`, `spawn_target`, `reset_snow_blanket`, `set_lighting`,
-  `start_pedestrian_patrol`, `stop_pedestrian_patrol`, `safe_stop`, `clear_safe_stop`.
+  `start_pedestrian_patrol`, `stop_pedestrian_patrol`, `spawn_crowd`, `clear_crowd`,
+  `spawn_deep_snow`, `clear_deep_snow`, `set_active_camera`, `safe_stop`, `clear_safe_stop`.
 
 Locked HTTP `:8765` endpoints:
-  `GET /frame.jpg?camera=front|floor` (alias `/latest.jpg`),
-  `GET /stream.mjpg?camera=front|floor`,
+  `GET /frame.jpg?camera=front|left|right|floor` (alias `/latest.jpg`),
+  `GET /stream.mjpg?camera=front|left|right|floor`,
   `GET /health` (alias `/status`).
 """
 from __future__ import annotations
@@ -39,7 +40,7 @@ from typing import Any, Callable
 import urllib.parse
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 ISAAC_DIR = Path(__file__).resolve().parent
 ROOT = ISAAC_DIR.parents[1]
@@ -47,7 +48,13 @@ for _p in (str(ROOT), str(ISAAC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from build_cleanbot import LED_COLOR_PALETTE, VALID_ATTACHMENTS, set_robot_attachment
+from build_cleanbot import (
+    LED_COLOR_PALETTE,
+    VALID_ATTACHMENTS,
+    camera_orientation_wxyz,
+    focal_length_for_hfov,
+    set_robot_attachment,
+)
 from humanoid_actor import (
     CROWD_ACTOR_IDS,
     DEFAULT_PEDESTRIAN_PRIM_PATH,
@@ -71,8 +78,46 @@ DEFAULT_HTTP_PORT = 8765
 
 VALID_LIGHTING_PRESETS = ("day", "dusk", "night")
 VALID_SITES = ("street_plaza", "campus_hall")
+VALID_CAMERAS: tuple[str, ...] = ("front", "left", "right", "floor")
+DEFAULT_WATCHDOG_TIMEOUT_S: float = 0.5
 STREET_PLAZA_PED_PARK_POS: tuple[float, float, float] = (-7.2, 12.2, 0.0)
 STREET_PLAZA_PED_PARK_YAW_DEG: float = -90.0
+
+_CAMERA_SPECS: dict[str, dict[str, Any]] = {
+    "front": {
+        "name": "FrontCamera",
+        "mount_xyz": (0.46, 0.25, 0.725),
+        "yaw_deg": 0.0,
+        "pitch_deg": -18.0,
+        "hfov_deg": 78.0,
+        "resolution": (1280, 720),
+    },
+    "left": {
+        "name": "LeftCamera",
+        "mount_xyz": (0.12, 0.34, 0.72),
+        "yaw_deg": 90.0,
+        "pitch_deg": -15.0,
+        "hfov_deg": 92.0,
+        "resolution": (640, 360),
+    },
+    "right": {
+        "name": "RightCamera",
+        "mount_xyz": (0.12, -0.34, 0.72),
+        "yaw_deg": -90.0,
+        "pitch_deg": -15.0,
+        "hfov_deg": 92.0,
+        "resolution": (640, 360),
+    },
+    "floor": {
+        "name": "FloorCamera",
+        "mount_xyz": (0.94, 0.24, 0.56),
+        "yaw_deg": 0.0,
+        "pitch_deg": -42.0,
+        "hfov_deg": 74.0,
+        "resolution": (640, 360),
+    },
+}
+
 LOCKED_COMMANDS = (
     "ping",
     "get_state",
@@ -91,6 +136,7 @@ LOCKED_COMMANDS = (
     "clear_crowd",
     "spawn_deep_snow",
     "clear_deep_snow",
+    "set_active_camera",
     "safe_stop",
     "clear_safe_stop",
 )
@@ -109,6 +155,77 @@ def _encode_rgb_to_jpeg(rgb: np.ndarray, quality: int = 84) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=q)
     return buf.getvalue()
+
+
+def render_synthetic_camera_frame(
+    camera_role: str = "front",
+    *,
+    site_id: str = "street_plaza",
+    pose: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    lighting: str = "day",
+    width: int = 640,
+    height: int = 360,
+) -> np.ndarray:
+    """Synthesize a clean, clearly labeled fallback RGB frame for any of the 4 camera roles."""
+    cam = str(camera_role).strip().lower()
+    if cam not in VALID_CAMERAS:
+        cam = "front"
+    w = max(160, int(width))
+    h = max(90, int(height))
+
+    palettes: dict[str, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int], str]] = {
+        "front": ((28, 42, 66), (62, 72, 86), (56, 152, 248), "CAM: FRONT (0 deg)"),
+        "left": ((22, 54, 62), (52, 78, 84), (34, 211, 238), "CAM: LEFT (+90 deg)"),
+        "right": ((56, 40, 26), (78, 66, 56), (251, 191, 36), "CAM: RIGHT (-90 deg)"),
+        "floor": ((36, 30, 56), (70, 68, 82), (168, 85, 247), "CAM: FLOOR (-42 deg)"),
+    }
+    sky_c, gnd_c, accent_c, label = palettes[cam]
+    light_mul = 1.0 if lighting == "day" else (0.72 if lighting == "dusk" else 0.54)
+    if site_id == "campus_hall":
+        gnd_c = (min(235, gnd_c[0] + 92), min(230, gnd_c[1] + 88), min(225, gnd_c[2] + 82))
+
+    sky = tuple(int(max(8, min(255, round(c * light_mul)))) for c in sky_c)
+    gnd = tuple(int(max(10, min(255, round(c * light_mul)))) for c in gnd_c)
+
+    img = Image.new("RGB", (w, h), gnd)
+    draw = ImageDraw.Draw(img)
+    horizon_y = int(h * (0.10 if cam == "floor" else (0.34 if cam == "front" else 0.30)))
+    if horizon_y > 0:
+        draw.rectangle([0, 0, w, horizon_y], fill=sky)
+        draw.line([0, horizon_y, w, horizon_y], fill=accent_c, width=2)
+
+    # Perspective ground grid lines distinct per camera viewpoint
+    vanish_x = int(w * (0.50 if cam in ("front", "floor") else (0.30 if cam == "left" else 0.70)))
+    grid_col = tuple(max(0, c - 20) for c in gnd)
+    for k in range(-6, 7):
+        bx = int(vanish_x + k * (w * 0.14))
+        draw.line([vanish_x, horizon_y, bx, h], fill=grid_col, width=1)
+    for gy in range(horizon_y + 24, h, max(18, (h - horizon_y) // 6)):
+        draw.line([0, gy, w, gy], fill=grid_col, width=1)
+
+    # Subtle chassis / wheel-arch perspective cue on side cameras and scoop lip on front/floor
+    if cam == "left":
+        draw.polygon([(w - 115, h), (w, h - 120), (w, h)], fill=(120, 28, 36))
+    elif cam == "right":
+        draw.polygon([(0, h - 120), (115, h), (0, h)], fill=(120, 28, 36))
+    elif cam == "front":
+        draw.rectangle([int(w * 0.22), h - 22, int(w * 0.78), h], fill=(92, 42, 148))
+    elif cam == "floor":
+        draw.rectangle([int(w * 0.12), h - 28, int(w * 0.88), h], fill=(82, 38, 134))
+
+    # Crisp HUD badge
+    badge_h = 34
+    badge_w = min(w - 24, 330)
+    bx0, by0 = 12, h - badge_h - 10
+    draw.rectangle([bx0, by0, bx0 + badge_w, by0 + badge_h], fill=(12, 18, 28), outline=accent_c, width=1)
+    draw.rectangle([bx0, by0, bx0 + 6, by0 + badge_h], fill=accent_c)
+    draw.text((bx0 + 14, by0 + 5), label, fill=(242, 248, 255))
+    draw.text(
+        (bx0 + 14, by0 + 19),
+        f"{site_id} | x={pose[0]:.1f} y={pose[1]:.1f} yaw={pose[2]:.0f}",
+        fill=(158, 178, 204),
+    )
+    return np.asarray(img, dtype=np.uint8)
 
 
 def _wrap_angle_deg(angle: float) -> float:
@@ -282,7 +399,7 @@ class _PedestrianSkelSampler:
 
 
 # ---------------------------------------------------------------------------
-# Dual-Camera HTTP JPEG / MJPEG Server (port 8765)
+# 4-Camera HTTP JPEG / MJPEG Server (port 8765: front, left, right, floor)
 # ---------------------------------------------------------------------------
 class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -290,9 +407,10 @@ class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class CleanerCameraHttpServer:
-    """Thread-safe dual-camera HTTP server (`front` & `floor`) on `:8765`.
+    """Thread-safe 4-camera HTTP server (`front`, `left`, `right`, `floor`) on `:8765`.
 
-    Strictly read-only with respect to Isaac Sim camera render products.
+    Strictly non-destructive with respect to Isaac Sim 6.1 camera render products:
+    NEVER pauses the viewport and NEVER destroys/closes/recreates active RenderProducts.
     """
 
     def __init__(
@@ -303,18 +421,24 @@ class CleanerCameraHttpServer:
         fps: float = 10.0,
         quality: int = 84,
         camera_providers: dict[str, Callable[[], Any]] | None = None,
+        synthetic_fallback: bool = False,
     ) -> None:
         self.host = str(host)
         self.port = int(port)
         self.target_fps = max(1.0, min(30.0, float(fps)))
         self.quality = max(10, min(98, int(quality)))
         self._providers: dict[str, Callable[[], Any]] = dict(camera_providers or {})
+        self._synthetic_fallback: bool = bool(synthetic_fallback)
 
         self._lock = threading.Lock()
         self._buffers: dict[str, dict[str, Any]] = {
-            "front": {"jpeg": None, "width": 0, "height": 0, "frames": 0, "ts": None},
-            "floor": {"jpeg": None, "width": 0, "height": 0, "frames": 0, "ts": None},
+            cam: {"jpeg": None, "width": 0, "height": 0, "frames": 0, "ts": None}
+            for cam in VALID_CAMERAS
         }
+        self._active_camera: str = "front"
+        self._requested_cameras: set[str] = set()
+        self._rtx_attach_attempted: set[str] = set()
+        self._kit_attached: bool = False
         self._last_poll_ts = 0.0
         self._poll_toggle = 0
         self._pending_rgb: dict[str, np.ndarray] = {}
@@ -330,6 +454,8 @@ class CleanerCameraHttpServer:
     def begin_stage_switch(self) -> None:
         """Pause read-only camera polling during a planned scene switch without closing HTTP :8765."""
         self._switching_stage = True
+        with self._lock:
+            self._rtx_attach_attempted.clear()
         setattr(sys, "_cleanbot_cameras", {})
 
     def end_stage_switch(self) -> None:
@@ -341,8 +467,23 @@ class CleanerCameraHttpServer:
     def running(self) -> bool:
         return bool(self._running and self._httpd is not None)
 
+    def set_active_camera(self, camera: str) -> str:
+        cam_key = str(camera).strip().lower()
+        if cam_key not in VALID_CAMERAS:
+            raise ValueError(f"Unsupported camera {camera!r}; expected one of {VALID_CAMERAS}")
+        with self._lock:
+            self._active_camera = cam_key
+            self._requested_cameras.add(cam_key)
+        return cam_key
+
+    def get_active_camera(self) -> str:
+        with self._lock:
+            return self._active_camera
+
     def update_frame(self, rgb: np.ndarray, camera: str = "front") -> bool:
-        cam_key = "floor" if str(camera).lower() == "floor" else "front"
+        cam_key = str(camera).strip().lower()
+        if cam_key not in VALID_CAMERAS:
+            return False
         if rgb is None:
             return False
         arr = np.asarray(rgb)
@@ -360,15 +501,32 @@ class CleanerCameraHttpServer:
         return True
 
     def get_latest_jpeg(self, camera: str = "front") -> bytes | None:
-        cam_key = "floor" if str(camera).lower() == "floor" else "front"
+        cam_key = str(camera).strip().lower()
+        if cam_key not in VALID_CAMERAS:
+            return None
         with self._lock:
-            return self._buffers[cam_key]["jpeg"]
+            self._requested_cameras.add(cam_key)
+            jpeg = self._buffers[cam_key]["jpeg"]
+            synth_ok = self._synthetic_fallback
+        if jpeg is None and synth_ok:
+            ctrl = getattr(sys, _CTRL_SYS_ATTR, None)
+            site_id = str(getattr(ctrl, "site_id", "street_plaza")) if ctrl is not None else "street_plaza"
+            lighting = str(getattr(ctrl, "lighting", "day")) if ctrl is not None else "day"
+            raw_pose = getattr(ctrl, "pose", [0.0, 0.0, 0.0]) if ctrl is not None else [0.0, 0.0, 0.0]
+            pose_t = (float(raw_pose[0]), float(raw_pose[1]), float(raw_pose[2]))
+            rgb = render_synthetic_camera_frame(cam_key, site_id=site_id, pose=pose_t, lighting=lighting)
+            self.update_frame(rgb, camera=cam_key)
+            with self._lock:
+                jpeg = self._buffers[cam_key]["jpeg"]
+        return jpeg
 
     def health(self) -> dict[str, Any]:
         now = time.monotonic()
         cams: dict[str, Any] = {}
         with self._lock:
-            for k, slot in self._buffers.items():
+            active_cam = self._active_camera
+            for k in VALID_CAMERAS:
+                slot = self._buffers[k]
                 age = round(max(0.0, now - slot["ts"]), 3) if slot["ts"] is not None else None
                 cams[k] = {
                     "frames": int(slot["frames"]),
@@ -383,6 +541,8 @@ class CleanerCameraHttpServer:
             "host": self.host,
             "port": int(self.port),
             "fps": float(self.target_fps),
+            "active_camera": active_cam,
+            "valid_cameras": list(VALID_CAMERAS),
             "cameras": cams,
         }
 
@@ -400,6 +560,90 @@ class CleanerCameraHttpServer:
                 except Exception:
                     pass
 
+    def _maybe_attach_live_rtx_camera(
+        self,
+        cam_key: str,
+        *,
+        stage: Any | None = None,
+        prim_path: str | None = None,
+    ) -> Any | None:
+        """Lazily attach a lightweight RTX Camera ONCE on Kit's main thread (never destroys RenderProducts)."""
+        if cam_key not in VALID_CAMERAS or self._switching_stage:
+            return None
+        live_reg = getattr(sys, "_cleanbot_cameras", None)
+        if isinstance(live_reg, dict) and cam_key in live_reg:
+            return live_reg[cam_key]
+        with self._lock:
+            if cam_key in self._rtx_attach_attempted:
+                return None
+            self._rtx_attach_attempted.add(cam_key)
+
+        spec = _CAMERA_SPECS[cam_key]
+        ctrl = getattr(sys, _CTRL_SYS_ATTR, None)
+        st = stage
+        if st is None and ctrl is not None and callable(getattr(ctrl, "get_stage", None)):
+            st = ctrl.get_stage()
+        if st is None:
+            try:
+                import omni.usd
+
+                st = omni.usd.get_context().get_stage()
+            except Exception:
+                st = None
+
+        target_path = prim_path
+        if target_path is None and st is not None:
+            if ctrl is not None and callable(getattr(ctrl, "_ensure_camera_prim", None)):
+                target_path = ctrl._ensure_camera_prim(st, cam_key)
+            else:
+                cand = f"/World/Robot/PerceptionDeck/Sensors/{spec['name']}"
+                if st.GetPrimAtPath(cand).IsValid():
+                    target_path = cand
+
+        if st is not None and target_path and st.GetPrimAtPath(target_path).IsValid():
+            try:
+                from isaacsim.sensors.camera import Camera
+
+                # Author canonical physical exposure on session layer before RTX attach
+                try:
+                    _Gf, Sdf, Usd, *_ = import_pxr()
+                    session = st.GetSessionLayer() or st.GetRootLayer()
+                    with Usd.EditContext(st, session):
+                        cprim = st.GetPrimAtPath(target_path)
+                        if cprim and cprim.IsValid():
+                            cprim.CreateAttribute("exposure:fStop", Sdf.ValueTypeNames.Float).Set(5.0)
+                            cprim.CreateAttribute("exposure:iso", Sdf.ValueTypeNames.Float).Set(100.0)
+                            cprim.CreateAttribute("exposure:time", Sdf.ValueTypeNames.Float).Set(0.02)
+                            cprim.CreateAttribute("exposure:responsivity", Sdf.ValueTypeNames.Float).Set(1.1026709)
+                except Exception:
+                    pass
+
+                cam_obj = Camera(prim_path=target_path, resolution=tuple(spec["resolution"]), frequency=10)
+                cam_obj.initialize()
+                if not isinstance(live_reg, dict):
+                    live_reg = {}
+                    setattr(sys, "_cleanbot_cameras", live_reg)
+                live_reg[cam_key] = cam_obj
+                return cam_obj
+            except Exception:
+                pass
+
+        # Clean labeled synthetic fallback only if Kit RTX attach is unavailable for requested side cameras
+        if cam_key in ("left", "right") and (self._kit_attached or self._synthetic_fallback):
+            site_id = str(getattr(ctrl, "site_id", "street_plaza")) if ctrl is not None else "street_plaza"
+            lighting = str(getattr(ctrl, "lighting", "day")) if ctrl is not None else "day"
+            raw_pose = getattr(ctrl, "pose", [0.0, 0.0, 0.0]) if ctrl is not None else [0.0, 0.0, 0.0]
+            self.update_frame(
+                render_synthetic_camera_frame(
+                    cam_key,
+                    site_id=site_id,
+                    pose=(float(raw_pose[0]), float(raw_pose[1]), float(raw_pose[2])),
+                    lighting=lighting,
+                ),
+                camera=cam_key,
+            )
+        return None
+
     def poll_cameras_once(self, *, force: bool = False) -> None:
         if not self._running or self._switching_stage:
             return
@@ -409,11 +653,33 @@ class CleanerCameraHttpServer:
             return
         self._last_poll_ts = now
         live_reg = getattr(sys, "_cleanbot_cameras", None)
+        with self._lock:
+            active_cam = self._active_camera
+            req_cams = set(self._requested_cameras)
+
+        # Build ordered candidate list of active/available cameras across all 4 roles
+        available: list[str] = []
+        for k in VALID_CAMERAS:
+            has_prov = k in self._providers
+            has_live = isinstance(live_reg, dict) and (k in live_reg)
+            is_base = k in ("front", "floor")
+            is_wanted = (k == active_cam) or (k in req_cams)
+            if has_prov or has_live or is_base or is_wanted:
+                available.append(k)
+        if not available:
+            available = ["front", "floor"]
+
         if force:
-            keys: tuple[str, ...] = ("front", "floor")
+            keys: tuple[str, ...] = tuple(available)
         else:
-            keys = ("front",) if (self._poll_toggle % 2 == 0) else ("floor",)
+            # Poll active camera on even ticks, round-robin remaining cameras on odd ticks
+            if (self._poll_toggle % 2 == 0) and (active_cam in available):
+                keys = (active_cam,)
+            else:
+                others = [k for k in available if k != active_cam] or available
+                keys = (others[(self._poll_toggle // 2) % len(others)],)
             self._poll_toggle += 1
+
         for cam_key in keys:
             cam = None
             if cam_key in self._providers:
@@ -421,8 +687,12 @@ class CleanerCameraHttpServer:
                     cam = self._providers[cam_key]()
                 except Exception:
                     cam = None
-            elif isinstance(live_reg, dict):
+            elif isinstance(live_reg, dict) and cam_key in live_reg:
                 cam = live_reg.get(cam_key)
+            elif self._kit_attached and (cam_key == active_cam or cam_key in req_cams):
+                cam = self._maybe_attach_live_rtx_camera(cam_key)
+                live_reg = getattr(sys, "_cleanbot_cameras", None)
+
             if cam is not None and callable(getattr(cam, "get_rgb", None)):
                 try:
                     rgb = cam.get_rgb()
@@ -463,9 +733,22 @@ class CleanerCameraHttpServer:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
                 qs = urllib.parse.parse_qs(parsed.query)
-                cam = (qs.get("camera") or ["front"])[0]
+                cam = (qs.get("camera") or ["front"])[0].strip().lower()
                 try:
                     if path in ("/frame.jpg", "/latest.jpg"):
+                        if cam not in VALID_CAMERAS:
+                            body = json.dumps(
+                                {"ok": False, "error": f"invalid_camera:{cam}", "cameras": list(VALID_CAMERAS)}
+                            ).encode("utf-8")
+                            self.send_response(400)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
                         jpeg = owner.get_latest_jpeg(cam)
                         if jpeg is None:
                             body = json.dumps({"ok": False, "error": "no_frame_yet", "camera": cam}).encode("utf-8")
@@ -489,6 +772,19 @@ class CleanerCameraHttpServer:
                         return
 
                     if path == "/stream.mjpg":
+                        if cam not in VALID_CAMERAS:
+                            body = json.dumps(
+                                {"ok": False, "error": f"invalid_camera:{cam}", "cameras": list(VALID_CAMERAS)}
+                            ).encode("utf-8")
+                            self.send_response(400)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
                         self.send_response(200)
                         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                         self.send_header("Cache-Control", "no-store")
@@ -584,6 +880,7 @@ class CleanerCameraHttpServer:
             target=httpd.serve_forever, kwargs={"poll_interval": 0.15}, name=f"cleanbot-cam-http-{self.port}", daemon=True
         )
         self._thread.start()
+        self._kit_attached = bool(attach_kit_stream)
         if attach_kit_stream:
             self._attach_kit_hooks()
         self.poll_cameras_once(force=True)
@@ -594,6 +891,7 @@ class CleanerCameraHttpServer:
     def stop(self) -> dict[str, Any]:
         was_running = self._running or self._httpd is not None
         self._running = False
+        self._kit_attached = False
         self._enc_event.set()
         self._update_sub = None
         self._stage_closing_sub = None
@@ -684,6 +982,7 @@ class LiveCleanerController:
         site_switch_callback: Callable[[str], Any] | None = None,
         physics_mode: bool | None = None,
         command_dispatch_timeout_s: float = 10.0,
+        watchdog_timeout_s: float = DEFAULT_WATCHDOG_TIMEOUT_S,
     ) -> None:
         self.root = Path(root).resolve()
         self.robot_path = robot_path
@@ -692,6 +991,7 @@ class LiveCleanerController:
         self._site_switch_callback = site_switch_callback
         self._physics_mode_override = physics_mode
         self.command_dispatch_timeout_s = max(0.2, float(command_dispatch_timeout_s))
+        self.watchdog_timeout_s = max(0.05, float(watchdog_timeout_s))
         self._lock = threading.RLock()
 
         # Main-thread command dispatch queue (enabled when attach_kit_stream=True)
@@ -718,6 +1018,12 @@ class LiveCleanerController:
         self.chute_angle_deg: float = 35.0
         self.led_color: str = "blue"
         self.estop_active: bool = False
+        self.active_camera: str = "front"
+        self._watchdog_armed: bool = False
+        self._watchdog_tripped: bool = False
+        self._watchdog_ok: bool = True
+        self._watchdog_last_feed_mono: float | None = None
+        self._watchdog_age_ms: float = 0.0
         self._auger_angle_deg: float = 0.0
         self._brush_angle_deg: float = 0.0
         self._wheel_angle_left_deg: float = 0.0
@@ -875,6 +1181,7 @@ class LiveCleanerController:
             self._cmd_wz = 0.0
             self.vx = 0.0
             self.wz = 0.0
+            self._reset_watchdog_unlocked()
             self._prev_physx_pose = None
             self._ped_running = False
             self._ped_sampler = None
@@ -919,6 +1226,7 @@ class LiveCleanerController:
             self._cmd_wz = 0.0
             self.vx = 0.0
             self.wz = 0.0
+            self._reset_watchdog_unlocked()
             self._last_lidar_pose = None
             self._crowd = {}
             self._clear_snow_field_buffers()
@@ -1806,20 +2114,234 @@ class LiveCleanerController:
     def _session_layer(self, stage: Any) -> Any:
         return stage.GetSessionLayer() or stage.GetRootLayer()
 
+    # ------------------------------------------------------------------
+    # Stage 6: 4-Camera USD Prim Helper, 0.5 s Safety Watchdog, 4WD Wheel Slip
+    # ------------------------------------------------------------------
+    @property
+    def watchdog_ok(self) -> bool:
+        with self._lock:
+            return bool(self._watchdog_ok)
+
+    @property
+    def watchdog_age_ms(self) -> float:
+        with self._lock:
+            return float(self._watchdog_age_ms)
+
+    def _reset_watchdog_unlocked(self) -> None:
+        self._watchdog_armed = False
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_last_feed_mono = None
+        self._watchdog_age_ms = 0.0
+
+    def _feed_watchdog_unlocked(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        arm: bool | None = None,
+    ) -> None:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_age_ms = 0.0
+        if arm is not None:
+            self._watchdog_armed = bool(arm)
+        if self._watchdog_armed:
+            self._watchdog_last_feed_mono = now
+        else:
+            self._watchdog_last_feed_mono = None
+
+    def feed_watchdog(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        arm: bool | None = None,
+    ) -> dict[str, Any]:
+        """Reset/feed the 0.5 s hardware safety watchdog (accepts injectable monotonic clock)."""
+        with self._lock:
+            self._feed_watchdog_unlocked(now_monotonic=now_monotonic, arm=arm)
+            return {
+                "watchdog_ok": bool(self._watchdog_ok),
+                "watchdog_age_ms": float(self._watchdog_age_ms),
+                "armed": bool(self._watchdog_armed),
+            }
+
+    def check_watchdog(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        stage: Any | None = None,
+    ) -> bool:
+        """Evaluate 0.5 s streaming-velocity watchdog; trips hard STOP & disengages attachment on timeout."""
+        with self._lock:
+            now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+            if self._watchdog_tripped:
+                self._watchdog_ok = False
+                if self._watchdog_last_feed_mono is not None:
+                    elapsed_ms = max(0.0, (now - self._watchdog_last_feed_mono) * 1000.0)
+                    self._watchdog_age_ms = round(
+                        max(self._watchdog_age_ms, self.watchdog_timeout_s * 1000.0, elapsed_ms), 1
+                    )
+                self._cmd_vx = 0.0
+                self._cmd_wz = 0.0
+                self.vx = 0.0
+                self.wz = 0.0
+                return False
+
+            if not self._watchdog_armed:
+                self._watchdog_ok = True
+                self._watchdog_age_ms = 0.0
+                return True
+
+            ref_mono = self._watchdog_last_feed_mono if self._watchdog_last_feed_mono is not None else now
+            elapsed_s = max(0.0, now - ref_mono)
+            self._watchdog_age_ms = round(elapsed_s * 1000.0, 1)
+            if elapsed_s >= self.watchdog_timeout_s:
+                self._watchdog_tripped = True
+                self._watchdog_armed = False
+                self._watchdog_ok = False
+                self._watchdog_age_ms = round(max(self.watchdog_timeout_s * 1000.0, elapsed_s * 1000.0), 1)
+                self._cmd_vx = 0.0
+                self._cmd_wz = 0.0
+                self.vx = 0.0
+                self.wz = 0.0
+                self._drive_goal = None
+                self._drive_pass_through = False
+                self._drive_pivoting = False
+                self._drive_aligning_yaw = False
+                self._pass_through_coast_s = 0.0
+                self._pass_through_coast_vx = 0.0
+                self._drive_status = "watchdog_stop"
+                self._last_attachment_active = False
+                st = stage if stage is not None else self.get_stage()
+                if st is not None:
+                    self._apply_wheel_drives(st, 0.0, 0.0, use_skid_steer_scale=self._is_physx_active())
+                    self._apply_cleaning_deck_visuals(st, attachment_active=False, force=True)
+                    self._apply_led_color(st, "red")
+                    self._hide_ejecta_particles(st)
+                else:
+                    self.led_color = "red"
+                return False
+
+            self._watchdog_ok = True
+            return True
+
+    def _ensure_camera_prim(self, stage: Any | None, cam_role: str) -> str | None:
+        """Ensure PerceptionDeck USD Camera prim exists on session layer without touching any RenderProduct."""
+        cam = str(cam_role).strip().lower()
+        if cam not in VALID_CAMERAS:
+            return None
+        spec = _CAMERA_SPECS[cam]
+        sensors_path = f"{self.robot_path}/PerceptionDeck/Sensors/{spec['name']}"
+        direct_path = f"{self.robot_path}/PerceptionDeck/{spec['name']}"
+        if stage is None:
+            return sensors_path
+        for cand in (sensors_path, direct_path):
+            prim = stage.GetPrimAtPath(cand)
+            if prim and prim.IsValid():
+                return cand
+        pd_prim = stage.GetPrimAtPath(f"{self.robot_path}/PerceptionDeck")
+        if not pd_prim or not pd_prim.IsValid():
+            return None
+        Gf, Sdf, Usd, UsdGeom, *_ = import_pxr()
+        with Usd.EditContext(stage, self._session_layer(stage)):
+            stage.DefinePrim(f"{self.robot_path}/PerceptionDeck/Sensors", "Xform")
+            cam_prim = UsdGeom.Camera.Define(stage, sensors_path)
+            xf = UsdGeom.Xformable(cam_prim)
+            xf.AddTranslateOp(UsdGeom.XformOp.PrecisionDouble).Set(
+                Gf.Vec3d(*[float(v) for v in spec["mount_xyz"]])
+            )
+            qw, qx, qy, qz = camera_orientation_wxyz(float(spec["pitch_deg"]), float(spec["yaw_deg"]))
+            xf.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(Gf.Quatd(qw, Gf.Vec3d(qx, qy, qz)))
+            h_ap = 36.0
+            w_px, h_px = int(spec["resolution"][0]), int(spec["resolution"][1])
+            v_ap = h_ap * (float(h_px) / max(1.0, float(w_px)))
+            focal = focal_length_for_hfov(float(spec["hfov_deg"]), h_ap)
+            cam_prim.CreateProjectionAttr("perspective")
+            cam_prim.CreateHorizontalApertureAttr(h_ap)
+            cam_prim.CreateVerticalApertureAttr(v_ap)
+            cam_prim.CreateFocalLengthAttr(focal)
+            cam_prim.CreateClippingRangeAttr(Gf.Vec2f(0.05, 80.0))
+            p = cam_prim.GetPrim()
+            p.CreateAttribute("cleaner:yawDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(spec["yaw_deg"]))
+            p.CreateAttribute("cleaner:pitchDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(spec["pitch_deg"]))
+            p.CreateAttribute("cleaner:hfovDeg", Sdf.ValueTypeNames.Double, custom=True).Set(float(spec["hfov_deg"]))
+            p.CreateAttribute("cleaner:resolution", Sdf.ValueTypeNames.Int2, custom=True).Set(Gf.Vec2i(w_px, h_px))
+            p.CreateAttribute("exposure:fStop", Sdf.ValueTypeNames.Float).Set(5.0)
+            p.CreateAttribute("exposure:iso", Sdf.ValueTypeNames.Float).Set(100.0)
+            p.CreateAttribute("exposure:time", Sdf.ValueTypeNames.Float).Set(0.02)
+            p.CreateAttribute("exposure:responsivity", Sdf.ValueTypeNames.Float).Set(1.1026709)
+        return sensors_path
+
+    def _compute_wheel_slip_pct(self, stage: Any | None = None) -> float:
+        """Compute 4WD wheel slip percentage strictly clamped in [0.0, 45.0]%."""
+        if self.estop_active or (not self._watchdog_ok) or (abs(self.vx) <= 0.03 and abs(self.wz) <= 0.05):
+            return 0.0
+        speed_ratio = min(1.0, abs(self.vx) / 1.5)
+        turn_ratio = min(1.0, abs(self.wz) / 2.0)
+        motion_factor = min(1.0, 0.55 * speed_ratio + 0.45 * turn_ratio + 0.20)
+
+        rx, ry = float(self.pose[0]), float(self.pose[1])
+        on_ice = False
+        on_wet = False
+        on_deep_bite = False
+
+        for haz in self._deep_snow_hazards.values():
+            depth = float(haz.get("depth_m", 0.50))
+            rad = float(haz.get("radius_m", 1.25))
+            if 0.30 < depth <= 0.65 and math.hypot(float(haz["x"]) - rx, float(haz["y"]) - ry) <= rad + 1.1:
+                on_deep_bite = True
+                break
+
+        st = stage if stage is not None else self.get_stage()
+        if st is not None:
+            _Gf, _Sdf, _Usd, UsdGeom, *_ = import_pxr()
+            t_root = st.GetPrimAtPath("/World/Targets")
+            if t_root and t_root.IsValid():
+                for child in t_root.GetChildren():
+                    c_attr = child.GetAttribute("cleaner:cleared")
+                    if c_attr and bool(c_attr.Get()):
+                        continue
+                    k_attr = child.GetAttribute("cleaner:kind")
+                    kind = str(k_attr.Get()) if (k_attr and k_attr.Get()) else ""
+                    if kind not in ("ice_patch", "wet_snow", "wet_hazard"):
+                        continue
+                    tr, *_ = UsdGeom.XformCommonAPI(child).GetXformVectors(0)
+                    r_attr = child.GetAttribute("cleaner:radiusM")
+                    rad = float(r_attr.Get()) if (r_attr and r_attr.Get()) else 0.9
+                    if math.hypot(float(tr[0]) - rx, float(tr[1]) - ry) <= rad + 0.65:
+                        if kind == "ice_patch":
+                            on_ice = True
+                        else:
+                            on_wet = True
+
+        if on_ice:
+            slip = 30.0 + 13.5 * motion_factor
+        elif on_deep_bite:
+            slip = 21.0 + 11.5 * motion_factor
+        elif on_wet:
+            slip = 15.0 + 8.0 * motion_factor
+        elif self.site_id == "campus_hall":
+            slip = 1.2 + 1.6 * motion_factor
+        else:
+            slip = 2.4 + 4.0 * motion_factor
+        return round(max(0.0, min(45.0, slip)), 2)
+
     def _compute_module_status(self) -> dict[str, Any]:
         """Strict 3-module hardware interlock (DriveBase -> PerceptionDeck -> CleaningAttachment)."""
-        moving = (abs(self.vx) > 0.03 or abs(self.wz) > 0.05) and not self.estop_active
+        healthy = (not self.estop_active) and bool(self._watchdog_ok)
+        moving = (abs(self.vx) > 0.03 or abs(self.wz) > 0.05) and healthy
         interlock_ok = bool(
             moving
             and self.attachment_coupled
             and self.cleaning_mode != "idle"
-            and not self.estop_active
+            and healthy
         )
         attachment_active = bool(self.cleaning_requested_active and interlock_ok)
         return {
             "drive_base_moving": moving,
-            "drive_base_ok": not self.estop_active,
-            "perception_analyzing": bool(moving and not self.estop_active),
+            "drive_base_ok": healthy,
+            "perception_analyzing": bool(moving and healthy),
             "perception_ok": True,
             "perception_snow_fouled": False,
             "attachment_type": self.attachment_type,
@@ -1939,6 +2461,7 @@ class LiveCleanerController:
             self._cmd_wz = 0.0
             self.vx = 0.0
             self.wz = 0.0
+            self._reset_watchdog_unlocked()
             self._prev_physx_pose = (float(x), float(y), _wrap_angle_deg(yaw_deg))
             self._last_lidar_pose = None
             self._last_lidar_ts = 0.0
@@ -2398,8 +2921,9 @@ class LiveCleanerController:
             # 3. Refresh 360-degree 90-ray LiDAR scan
             scan = self.compute_lidar_scan(st)
 
-            # 4. Smooth Pure Pursuit controller for `drive_to_pose` (or direct velocity control)
-            if self.estop_active:
+            # 4. Hardware Safety Watchdog (0.5 s) + Smooth Pure Pursuit / direct velocity control
+            self.check_watchdog(stage=st)
+            if self.estop_active or (not self._watchdog_ok):
                 self._cmd_vx = 0.0
                 self._cmd_wz = 0.0
                 self.vx = 0.0
@@ -2410,7 +2934,7 @@ class LiveCleanerController:
                 self._drive_aligning_yaw = False
                 self._pass_through_coast_s = 0.0
                 self._pass_through_coast_vx = 0.0
-                self._drive_status = "estop"
+                self._drive_status = "estop" if self.estop_active else "watchdog_stop"
                 self._apply_wheel_drives(st, 0.0, 0.0, use_skid_steer_scale=physx_active)
             elif self._drive_goal is not None:
                 self._pass_through_coast_s = 0.0
@@ -2728,6 +3252,7 @@ class LiveCleanerController:
                 }
 
             if cmd == "get_state":
+                self.check_watchdog(stage=stage)
                 if stage is not None and self._is_physx_active():
                     wp = self._read_robot_world_pose(stage)
                     if wp is not None:
@@ -2741,6 +3266,8 @@ class LiveCleanerController:
                     "site_id": self.site_id,
                     "attachment_type": self.attachment_type,
                     "lighting": self.lighting,
+                    "active_camera": self.active_camera,
+                    "cameras": list(VALID_CAMERAS),
                     "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]},
                     "vx": round(self.vx, 4),
                     "wz": round(self.wz, 4),
@@ -2755,6 +3282,9 @@ class LiveCleanerController:
                     "chute_angle_deg": round(self.chute_angle_deg, 2),
                     "led_color": self.led_color,
                     "estop_active": self.estop_active,
+                    "watchdog_ok": bool(self._watchdog_ok),
+                    "watchdog_age_ms": float(self._watchdog_age_ms),
+                    "wheel_slip_pct": float(self._compute_wheel_slip_pct(stage)),
                     "modules": modules,
                     "lidar_points": scan["lidar_points"],
                     "lidar_source": scan["source"],
@@ -2773,6 +3303,30 @@ class LiveCleanerController:
                     "deep_snow_hazards": self._deep_snow_hazards_list(),
                     "targets": self._target_summary(stage),
                     "snow_blanket": self._snow_blanket_summary(),
+                }
+
+            if cmd == "set_active_camera":
+                cam = str(params.get("camera", "")).strip().lower()
+                if cam not in VALID_CAMERAS:
+                    return {
+                        "ok": False,
+                        "cmd": cmd,
+                        "error": f"invalid_camera:{cam}",
+                        "cameras": list(VALID_CAMERAS),
+                    }
+                self.active_camera = cam
+                cam_prim = self._ensure_camera_prim(stage, cam)
+                cam_srv = getattr(sys, _CAM_HTTP_SYS_ATTR, None)
+                if cam_srv is not None and isinstance(cam_srv, CleanerCameraHttpServer):
+                    cam_srv.set_active_camera(cam)
+                    if self._kit_attached:
+                        cam_srv._maybe_attach_live_rtx_camera(cam, stage=stage, prim_path=cam_prim)
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "active_camera": self.active_camera,
+                    "camera_prim": cam_prim,
+                    "cameras": list(VALID_CAMERAS),
                 }
 
             if cmd == "set_robot_velocity":
@@ -2794,25 +3348,39 @@ class LiveCleanerController:
                     return {"ok": False, "cmd": cmd, "error": "estop_active", "vx": 0.0, "wz": 0.0}
                 self._cmd_vx = max(-self.MAX_VX_MPS, min(self.MAX_VX_MPS, vx))
                 self._cmd_wz = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, wz))
+                is_moving_cmd = abs(self._cmd_vx) > 1e-3 or abs(self._cmd_wz) > 1e-3
+                if is_moving_cmd:
+                    self._feed_watchdog_unlocked(arm=True)
+                else:
+                    self._reset_watchdog_unlocked()
                 physx_active = self._is_physx_active()
                 if not physx_active:
                     self.vx = self._cmd_vx
                     self.wz = self._cmd_wz
-                elif abs(self._cmd_vx) < 1e-3 and abs(self._cmd_wz) < 1e-3:
+                elif not is_moving_cmd:
                     self.vx = 0.0
                     self.wz = 0.0
-                self._drive_status = "manual" if (abs(self._cmd_vx) > 1e-3 or abs(self._cmd_wz) > 1e-3) else "idle"
+                self._drive_status = "manual" if is_moving_cmd else "idle"
                 if stage is not None:
                     self._apply_wheel_drives(stage, self._cmd_vx, self._cmd_wz, use_skid_steer_scale=physx_active)
                     mods = self._compute_module_status()
                     att_now = bool(mods["attachment_active"])
                     self._apply_cleaning_deck_visuals(stage, attachment_active=att_now)
                     self._last_attachment_active = att_now
-                return {"ok": True, "cmd": cmd, "vx": self._cmd_vx, "wz": self._cmd_wz, "drive_status": self._drive_status}
+                return {
+                    "ok": True,
+                    "cmd": cmd,
+                    "vx": self._cmd_vx,
+                    "wz": self._cmd_wz,
+                    "drive_status": self._drive_status,
+                    "watchdog_ok": bool(self._watchdog_ok),
+                    "watchdog_age_ms": float(self._watchdog_age_ms),
+                }
 
             if cmd == "drive_to_pose":
                 if self.estop_active:
                     return {"ok": False, "cmd": cmd, "error": "estop_active", "pose": {"x": self.pose[0], "y": self.pose[1], "yaw_deg": self.pose[2]}}
+                self._reset_watchdog_unlocked()
                 x = float(params.get("x", self.pose[0]))
                 y = float(params.get("y", self.pose[1]))
                 yaw_raw = params.get("yaw_deg", None)
@@ -2890,6 +3458,7 @@ class LiveCleanerController:
                 self._cmd_wz = 0.0
                 self.vx = 0.0
                 self.wz = 0.0
+                self._reset_watchdog_unlocked()
 
                 def _build_site_resp(reloaded: bool) -> dict[str, Any]:
                     return {
@@ -3321,6 +3890,7 @@ class LiveCleanerController:
 
             if cmd == "safe_stop":
                 self.estop_active = True
+                self._reset_watchdog_unlocked()
                 self._drive_goal = None
                 self._drive_status = "estop"
                 self._drive_pass_through = False
@@ -3345,13 +3915,14 @@ class LiveCleanerController:
 
             if cmd == "clear_safe_stop":
                 self.estop_active = False
-                if self._drive_status == "estop":
+                self._reset_watchdog_unlocked()
+                if self._drive_status in ("estop", "watchdog_stop"):
                     self._drive_status = "idle"
                 if stage is not None:
                     self._apply_led_color(stage, "blue")
                 else:
                     self.led_color = "blue"
-                return {"ok": True, "cmd": cmd, "estop_active": False, "led_color": "blue"}
+                return {"ok": True, "cmd": cmd, "estop_active": False, "watchdog_ok": True, "led_color": "blue"}
 
             return {"ok": False, "cmd": cmd, "error": f"unknown_command:{cmd}", "supported": list(LOCKED_COMMANDS)}
 

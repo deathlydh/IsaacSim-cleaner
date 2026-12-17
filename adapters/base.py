@@ -18,6 +18,9 @@ from typing import Any
 import numpy as np
 
 
+VALID_CAMERAS: tuple[str, ...] = ("front", "left", "right", "floor")
+
+
 class AttachmentType(str, Enum):
     SNOW_PLOW_AUGER = "snow_plow_auger"  # Priority #1: Outdoor winter snow plow + rotary auger blower
     INDOOR_VACUUM = "indoor_vacuum"      # Module #2: Indoor campus brushes + vacuum + hopper
@@ -154,6 +157,11 @@ class CleanerTelemetry:
     nav2_wsl_connected: bool = False
     pedestrians: list[dict[str, Any]] = field(default_factory=list)
     deep_snow_hazards: list[dict[str, Any]] = field(default_factory=list)
+    # Stage 6: 4-camera selector, 0.5 s hardware safety watchdog, and 4WD wheel slip model
+    active_camera: str = "front"
+    watchdog_ok: bool = True
+    watchdog_age_ms: float = 0.0
+    wheel_slip_pct: float = 0.0
 
 
 @dataclass
@@ -184,7 +192,7 @@ class CapturedFrame:
     height: int
     timestamp_utc: str
     source: str  # mock_sim|isaac|real_cleanbot
-    camera_role: str = "front"  # front|floor
+    camera_role: str = "front"  # front|left|right|floor
     site_id: str = "street_plaza"
     lighting: str = "day"  # day|dusk|night
     pose: RobotPose | None = None
@@ -261,7 +269,20 @@ class CleanerHAL(ABC):
         zone_id: str | None = None,
         lighting: str = "day",
     ) -> CapturedFrame:
-        """Capture a fresh RGB uint8 frame from PerceptionDeck front or floor camera."""
+        """Capture a fresh RGB uint8 frame from PerceptionDeck camera (front|left|right|floor)."""
+
+    def set_active_camera(self, camera: str) -> str:
+        """Select active PerceptionDeck camera viewpoint ('front', 'left', 'right', or 'floor')."""
+        cam = str(camera).strip().lower()
+        if cam not in VALID_CAMERAS:
+            raise ValueError(f"Unsupported camera {camera!r}; expected one of {VALID_CAMERAS}")
+        self._active_camera = cam
+        return cam
+
+    def get_active_camera(self) -> str:
+        """Return currently selected PerceptionDeck camera viewpoint."""
+        cam = str(getattr(self, "_active_camera", "front")).strip().lower()
+        return cam if cam in VALID_CAMERAS else "front"
 
     @abstractmethod
     def dock_and_service(
