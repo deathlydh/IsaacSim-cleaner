@@ -13,7 +13,9 @@ from adapters.base import AttachmentType, CleanerHAL
 from adapters.mock_cleaner import MockCleanerAdapter
 from adapters.real_cleaner import RealCleanerAdapter
 from adapters.sim_cleaner import SimCleanerAdapter
+from backend.blackbox import MissionBlackbox
 from backend.database import DataService
+from backend.process_orchestrator import ProcessOrchestrator, VALID_SERVICES
 from mission._fallbacks import CV_REAL_LOADED, PLANNER_REAL_LOADED, SIM_REAL_LOADED, load_site_config
 from mission.manager import MissionManager
 
@@ -25,6 +27,7 @@ except ImportError:
 
 VALID_NAV_ENGINES = ("python_a_star", "ros2_nav2")
 VALID_DEEP_SNOW_MODES = ("normal", "deep_snow_bite", "deep_snow_wall")
+VALID_CAMERAS = ("front", "left", "right", "floor")
 
 
 def _call_adapter_hook(fn: Any, **kwargs: Any) -> Any:
@@ -59,6 +62,9 @@ class SystemManager:
         auto_monitor_interval_s: float = 2.0,
         probe_timeout_s: float = 0.35,
         initial_nav_engine: str | None = None,
+        process_orchestrator: ProcessOrchestrator | None = None,
+        blackbox: MissionBlackbox | None = None,
+        allow_real_spawn: bool = False,
     ) -> None:
         self._lock = threading.RLock()
         self.db = db
@@ -66,8 +72,10 @@ class SystemManager:
         self.mock_adapter = mock_adapter
         self.sim_adapter = sim_adapter or SimCleanerAdapter(site_id=mock_adapter.get_telemetry().site_id)
         self.real_adapter = real_adapter or RealCleanerAdapter(site_id=mock_adapter.get_telemetry().site_id, dry_run=True)
+        self.blackbox: MissionBlackbox | None = blackbox
 
         self._active_mode: str = "mock"
+        self._active_camera: str = "front"
         self._isaac_connected: bool = False
         self._auto_isaac_enabled: bool = bool(auto_isaac)
         self._auto_monitor_interval_s: float = max(0.05, float(auto_monitor_interval_s))
@@ -83,6 +91,9 @@ class SystemManager:
         self._nav_engine: str = eff_nav
         self._requested_nav_engine: str = eff_nav
         self._nav2_wsl_connected: bool = False
+        self._auto_nav2_enabled: bool = bool(eff_nav == "ros2_nav2")
+        self._nav2_starting: bool = False
+        self._nav2_auto_switched: bool = False
         self._nav2_bridge: Any | None = None
         if Ros2Nav2Bridge is not None:
             try:
@@ -97,6 +108,30 @@ class SystemManager:
 
         self._apply_nav_engine_to_adapters(eff_nav)
 
+        if process_orchestrator is not None:
+            self.process_orchestrator = process_orchestrator
+            self.process_orchestrator.set_callbacks(
+                on_service_started=self._on_service_started,
+                on_service_stopped=self._on_service_stopped,
+                auto_attach_provider=self._get_auto_attach_state,
+                nav2_probe=self._probe_nav2_for_orchestrator,
+                isaac_host=self.sim_adapter.cfg.host,
+                isaac_kit_port=self.sim_adapter.cfg.kit_port,
+                isaac_camera_port=self.sim_adapter.cfg.camera_port,
+            )
+        else:
+            self.process_orchestrator = ProcessOrchestrator(
+                allow_real_spawn=allow_real_spawn,
+                isaac_host=self.sim_adapter.cfg.host,
+                isaac_kit_port=self.sim_adapter.cfg.kit_port,
+                isaac_camera_port=self.sim_adapter.cfg.camera_port,
+                nav2_probe=self._probe_nav2_for_orchestrator,
+                probe_timeout_s=self._probe_timeout_s,
+                on_service_started=self._on_service_started,
+                on_service_stopped=self._on_service_stopped,
+                auto_attach_provider=self._get_auto_attach_state,
+            )
+
         self._last_probe: dict[str, Any] = {
             "reachable": False,
             "kit_tcp_ok": False,
@@ -110,17 +145,53 @@ class SystemManager:
         self._monitor_stop_event = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         if self._auto_isaac_enabled:
-            self._monitor_thread = threading.Thread(
-                target=self._monitor_isaac_loop,
-                name="cleanbot-isaac-watcher",
-                daemon=True,
-            )
-            self._monitor_thread.start()
+            self._ensure_monitor_thread_unlocked()
 
     @property
     def active_adapter(self) -> CleanerHAL:
         with self._lock:
             return self.mission_manager.adapter
+
+    def _ensure_monitor_thread_unlocked(self) -> None:
+        if self._monitor_stop_event.is_set():
+            return
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            return
+        self._monitor_thread = threading.Thread(
+            target=self._monitor_isaac_loop,
+            name="cleanbot-isaac-watcher",
+            daemon=True,
+        )
+        self._monitor_thread.start()
+
+    def _get_auto_attach_state(self) -> dict[str, bool]:
+        with self._lock:
+            return {
+                "isaac_active": bool(self._active_mode == "isaac" and self._isaac_connected),
+                "nav2_active": bool(self._nav_engine == "ros2_nav2" and self._nav2_wsl_connected),
+            }
+
+    def _on_service_started(self, service: str) -> None:
+        with self._lock:
+            if service == "isaac_sim":
+                self._user_pinned_mock = False
+                self._auto_isaac_enabled = True
+                self._isaac_starting = True
+                self._auto_switch_attempted_online = False
+                self._ensure_monitor_thread_unlocked()
+            elif service == "wsl_nav2":
+                self._auto_nav2_enabled = True
+                self._nav2_starting = True
+                self._ensure_monitor_thread_unlocked()
+
+    def _on_service_stopped(self, service: str) -> None:
+        with self._lock:
+            if service == "isaac_sim":
+                self._isaac_starting = False
+            elif service == "wsl_nav2":
+                self._nav2_starting = False
+                self._auto_nav2_enabled = False
+                self._nav2_wsl_connected = False
 
     def _is_watcher_alive_unlocked(self) -> bool:
         return bool(
@@ -147,11 +218,72 @@ class SystemManager:
             return
         while not self._monitor_stop_event.is_set():
             try:
-                self._monitor_isaac_once()
+                with self._lock:
+                    watch_isaac = bool(self._auto_isaac_enabled)
+                    watch_nav2 = bool(self._auto_nav2_enabled or self._nav2_starting)
+                if watch_isaac:
+                    self._monitor_isaac_once()
+                if watch_nav2:
+                    self._monitor_nav2_once()
             except Exception:
                 pass
             if self._monitor_stop_event.wait(timeout=self._auto_monitor_interval_s):
                 break
+
+    def _check_nav2_health_for_monitor(self) -> bool:
+        if self.process_orchestrator.has_custom_probe("wsl_nav2"):
+            return bool(self.process_orchestrator.probe_service_health("wsl_nav2"))
+        return bool(self._probe_nav2_bridge())
+
+    def _monitor_nav2_once(self) -> dict[str, Any]:
+        """Single non-blocking health probe for WSL2 ROS 2 Nav2; auto-switches nav_engine when online."""
+        connected = self._check_nav2_health_for_monitor()
+        if not connected:
+            with self._lock:
+                self._nav2_wsl_connected = False
+                starting = bool(self._nav2_starting)
+            return {"connected": False, "auto_switched": False, "nav2_starting": starting}
+
+        if self._nav2_bridge is not None and not self.process_orchestrator.has_custom_probe("wsl_nav2"):
+            start_fn = getattr(self._nav2_bridge, "start", None)
+            if callable(start_fn):
+                try:
+                    start_fn()
+                except Exception:
+                    pass
+
+        auto_switched = False
+        with self._lock:
+            if self._monitor_stop_event.is_set() or not (self._auto_nav2_enabled or self._nav2_starting):
+                return {"connected": True, "auto_switched": False, "nav2_starting": False}
+            already_active = bool(self._nav_engine == "ros2_nav2" and self._nav2_wsl_connected)
+            self._nav2_wsl_connected = True
+            self._nav2_starting = False
+            if not already_active:
+                self._requested_nav_engine = "ros2_nav2"
+                self._nav_engine = "ros2_nav2"
+                self._nav2_auto_switched = True
+                self._apply_nav_engine_to_adapters("ros2_nav2")
+                auto_switched = True
+
+        if auto_switched and not self._monitor_stop_event.is_set():
+            self.db.record_event(
+                category="system",
+                severity="info",
+                code="NAV2_AUTO_CONNECTED",
+                message=(
+                    "WSL2 ROS 2 Nav2 (UDP :19610/:19611) онлайн — навигационный движок "
+                    "автоматически переключён на ROS 2 Nav2"
+                ),
+                actor="system_auto",
+                payload={
+                    "nav_engine": "ros2_nav2",
+                    "requested_nav_engine": "ros2_nav2",
+                    "nav2_wsl_connected": True,
+                    "auto_switched": True,
+                },
+            )
+        return {"connected": True, "auto_switched": auto_switched, "nav2_starting": False}
 
     def _monitor_isaac_once(self) -> dict[str, Any]:
         """Single non-blocking ping check on :8227; auto-switches mock -> isaac when Kit comes online."""
@@ -246,6 +378,7 @@ class SystemManager:
             self.sim_adapter.set_site(cur_site)
             self.sim_adapter.set_attachment(cur_att)
             self.sim_adapter.set_lighting(cur_lighting)
+            self._sync_camera_to_adapter_unlocked(self.sim_adapter, self._active_camera)
 
             self._active_mode = "isaac"
             self._isaac_connected = True
@@ -299,6 +432,22 @@ class SystemManager:
                     )
                 except Exception:
                     pass
+
+    def _probe_nav2_for_orchestrator(self) -> bool:
+        """Safe Nav2 healthcheck for ProcessOrchestrator: avoids wsl.exe subprocess when real spawn is disabled."""
+        if self.process_orchestrator.allow_real_spawn:
+            return self._probe_nav2_bridge()
+        # In test/offline mode (allow_real_spawn=False), honor injected mock bridges without invoking wsl.exe
+        if self._nav2_bridge is not None and (
+            Ros2Nav2Bridge is None or not isinstance(self._nav2_bridge, Ros2Nav2Bridge)
+        ):
+            return self._probe_nav2_bridge()
+        if self._nav2_bridge is not None and callable(getattr(self._nav2_bridge, "is_connected", None)):
+            try:
+                return bool(self._nav2_bridge.is_connected())
+            except Exception:
+                return False
+        return False
 
     def _probe_nav2_bridge(self) -> bool:
         """Probe optional WSL2 ROS 2 Nav2 bridge without crashing when module or relay is absent."""
@@ -553,14 +702,144 @@ class SystemManager:
             "deep_snow_hazards": deep_snow_hazards,
         }
 
+    def _resolve_cv_backend_active(self) -> str:
+        """Defensively determine active CV backend name ('onnx_yolo' vs 'opencv_pixel_v1')."""
+        try:
+            import cv.pipeline as cv_pipe  # type: ignore[import-not-found]
+
+            getter = getattr(cv_pipe, "get_active_cv_backend_name", None)
+            if callable(getter):
+                val = str(getter() or "").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+        last_cv = getattr(self.mission_manager, "_last_cv", None)
+        if isinstance(last_cv, dict):
+            for key in ("cv_backend_active", "backend_active", "backend_name", "engine"):
+                val = str(last_cv.get(key) or "").strip()
+                if val:
+                    return val
+        return "opencv_pixel_v1"
+
+    def _sync_camera_to_adapter_unlocked(self, adapter: Any, camera: str) -> bool:
+        """Forward active camera to an adapter (and Kit :8227 for SimCleanerAdapter if connected)."""
+        fn = getattr(adapter, "set_active_camera", None)
+        if adapter is self.sim_adapter:
+            overridden = callable(fn) and (
+                getattr(type(adapter), "set_active_camera", None)
+                is not getattr(CleanerHAL, "set_active_camera", None)
+            )
+            if overridden and callable(fn):
+                try:
+                    res = fn(camera)
+                    if isinstance(res, dict):
+                        return bool(res.get("isaac_synced", res.get("ok", False)))
+                    return bool(self._isaac_connected or getattr(self.sim_adapter.kit, "connected", False))
+                except Exception:
+                    return False
+            if self._isaac_connected or self._active_mode == "isaac":
+                try:
+                    resp = self.sim_adapter.kit.send_command("set_active_camera", {"camera": camera})
+                    ok = bool(isinstance(resp, dict) and resp.get("ok"))
+                    if ok:
+                        self._isaac_connected = True
+                    return ok
+                except Exception:
+                    return False
+            return False
+
+        if callable(fn):
+            try:
+                fn(camera)
+            except Exception:
+                pass
+        return False
+
+    def _collect_stage6_telemetry_unlocked(
+        self,
+        tel: Any,
+        robot_dict: dict[str, Any] | None = None,
+        mission_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Defensively resolve Stage 6 telemetry fields (4 cameras, watchdog, 4WD slip, blackbox, CV engine)."""
+        r = robot_dict or {}
+        ad = self.active_adapter
+
+        raw_cam = r.get("active_camera") if "active_camera" in r else getattr(tel, "active_camera", None)
+        if isinstance(raw_cam, str) and raw_cam in VALID_CAMERAS:
+            active_camera = raw_cam
+        else:
+            getter_cam = getattr(ad, "get_active_camera", None)
+            got_cam = None
+            if callable(getter_cam):
+                try:
+                    got_cam = getter_cam()
+                except Exception:
+                    got_cam = None
+            active_camera = got_cam if (isinstance(got_cam, str) and got_cam in VALID_CAMERAS) else self._active_camera
+
+        raw_wd_ok = r.get("watchdog_ok") if "watchdog_ok" in r else getattr(tel, "watchdog_ok", None)
+        watchdog_ok = bool(raw_wd_ok) if raw_wd_ok is not None else True
+
+        raw_wd_age = r.get("watchdog_age_ms") if "watchdog_age_ms" in r else getattr(tel, "watchdog_age_ms", None)
+        watchdog_age_ms = round(max(0.0, float(raw_wd_age)), 1) if raw_wd_age is not None else 0.0
+
+        raw_slip = r.get("wheel_slip_pct") if "wheel_slip_pct" in r else getattr(tel, "wheel_slip_pct", None)
+        wheel_slip_pct = round(max(0.0, min(45.0, float(raw_slip))), 1) if raw_slip is not None else 0.0
+
+        eff_mid = mission_id
+        if eff_mid is None:
+            eff_mid = self.mission_manager.get_active_mission_id()
+        if eff_mid is None:
+            eff_mid = getattr(self.mission_manager, "_active_mission_id", None)
+        blackbox_frames = (
+            self.blackbox.get_frame_count(eff_mid)
+            if (self.blackbox is not None and eff_mid is not None)
+            else 0
+        )
+
+        cv_backend_active = self._resolve_cv_backend_active()
+        return {
+            "active_camera": active_camera,
+            "watchdog_ok": watchdog_ok,
+            "watchdog_age_ms": watchdog_age_ms,
+            "wheel_slip_pct": wheel_slip_pct,
+            "blackbox_frames": int(blackbox_frames),
+            "cv_backend_active": cv_backend_active,
+        }
+
     def get_telemetry_payload(self) -> dict[str, Any]:
-        """Return enriched WS/REST telemetry payload guaranteed to include all Stage 5 fields."""
+        """Return enriched WS/REST telemetry payload guaranteed to include Stage 5 & Stage 6 fields."""
         payload = self.mission_manager.get_telemetry_payload()
         with self._lock:
             tel = self.active_adapter.get_telemetry()
             robot_dict = payload.setdefault("robot", {})
             stage5 = self._collect_stage5_telemetry_unlocked(tel, robot_dict)
             robot_dict.update(stage5)
+
+            mid = payload.get("mission_id")
+            stage6 = self._collect_stage6_telemetry_unlocked(tel, robot_dict, mission_id=mid)
+            robot_dict.update({
+                "active_camera": stage6["active_camera"],
+                "watchdog_ok": stage6["watchdog_ok"],
+                "watchdog_age_ms": stage6["watchdog_age_ms"],
+                "wheel_slip_pct": stage6["wheel_slip_pct"],
+                "blackbox_frames": stage6["blackbox_frames"],
+            })
+
+            mission_block = payload.setdefault("mission", {})
+            if isinstance(mission_block, dict):
+                mission_block["id"] = mid
+                mission_block["state"] = payload.get("mission_state", "idle")
+                mission_block["blackbox_frames"] = stage6["blackbox_frames"]
+
+            cv_dict = payload.setdefault("cv", {})
+            if isinstance(cv_dict, dict):
+                cv_dict["backend_active"] = stage6["cv_backend_active"]
+                cv_dict["cv_backend_active"] = stage6["cv_backend_active"]
+                if not cv_dict.get("engine"):
+                    cv_dict["engine"] = stage6["cv_backend_active"]
         return payload
 
     def clear_local_stage5_hazards(self) -> None:
@@ -585,6 +864,7 @@ class SystemManager:
                 and self._active_mode == "mock"
             )
             stage5 = self._collect_stage5_telemetry_unlocked(tel)
+            stage6 = self._collect_stage6_telemetry_unlocked(tel)
             nav_fallback_active = bool(
                 self._requested_nav_engine == "ros2_nav2" and not stage5["nav2_wsl_connected"]
             )
@@ -593,6 +873,7 @@ class SystemManager:
                 "backend_ready": True,
                 "cv_ready": True,
                 "cv_real_loaded": CV_REAL_LOADED,
+                "cv_backend_active": stage6["cv_backend_active"],
                 "sim_real_loaded": SIM_REAL_LOADED,
                 "planner_real_loaded": PLANNER_REAL_LOADED,
                 "isaac_connected": bool(self._isaac_connected),
@@ -604,6 +885,7 @@ class SystemManager:
                 "active_mode": self._active_mode,
                 "active_site_id": tel.site_id,
                 "active_attachment_type": tel.attachment_type,
+                "active_camera": stage6["active_camera"],
                 "lighting": lighting,
                 "active_user": active_user,
                 "outbox_pending": self.mission_manager.outbox.pending_count(),
@@ -613,13 +895,87 @@ class SystemManager:
                 "requested_nav_engine": self._requested_nav_engine,
                 "nav2_wsl_connected": stage5["nav2_wsl_connected"],
                 "nav_fallback_active": nav_fallback_active,
+                "nav2_starting": bool(self._nav2_starting and not stage5["nav2_wsl_connected"]),
+                "nav2_auto_switched": bool(self._nav2_auto_switched),
                 "auger_load_pct": stage5["auger_load_pct"],
                 "deep_snow_mode": stage5["deep_snow_mode"],
                 "crowd_count": stage5["crowd_count"],
                 "chute_safety_override": stage5["chute_safety_override"],
                 "pedestrians": stage5["pedestrians"],
                 "deep_snow_hazards": stage5["deep_snow_hazards"],
+                "watchdog_ok": stage6["watchdog_ok"],
+                "watchdog_age_ms": stage6["watchdog_age_ms"],
+                "wheel_slip_pct": stage6["wheel_slip_pct"],
+                "blackbox_frames": stage6["blackbox_frames"],
             }
+
+    def set_active_camera(self, camera: str) -> dict[str, Any]:
+        """Switch active camera view across ('front', 'left', 'right', 'floor') and sync with Kit."""
+        cam = str(camera or "").strip().lower()
+        if cam not in VALID_CAMERAS:
+            raise ValueError(f"Unsupported camera: {camera!r}. Valid: {VALID_CAMERAS}")
+
+        with self._lock:
+            self._active_camera = cam
+            isaac_synced = False
+            if self._isaac_connected or self._active_mode == "isaac":
+                isaac_synced = self._sync_camera_to_adapter_unlocked(self.sim_adapter, cam)
+            if self.active_adapter is not self.sim_adapter:
+                self._sync_camera_to_adapter_unlocked(self.active_adapter, cam)
+            if self.mock_adapter is not self.active_adapter:
+                self._sync_camera_to_adapter_unlocked(self.mock_adapter, cam)
+
+            self.db.record_event(
+                category="operator",
+                code="CAMERA_SWITCHED",
+                message=f"Активная камера переключена на {cam}",
+                actor=self.db.get_active_user()["username"],
+                payload={"active_camera": cam, "isaac_synced": isaac_synced},
+            )
+            return {
+                "ok": True,
+                "active_camera": self._active_camera,
+                "cameras": list(VALID_CAMERAS),
+                "isaac_synced": isaac_synced,
+            }
+
+    def get_services_status(self) -> dict[str, Any]:
+        """Return local service orchestrator status (isaac_sim, wsl_nav2, rviz2)."""
+        return self.process_orchestrator.get_services_status()
+
+    def start_service(self, service: str) -> dict[str, Any]:
+        """Start a local companion service via ProcessOrchestrator and arm background auto-pickup."""
+        svc = str(service or "").strip().lower()
+        if svc not in VALID_SERVICES:
+            raise ValueError(f"Unsupported service: {service!r}. Valid: {VALID_SERVICES}")
+        res = self.process_orchestrator.start_service(svc)
+        actor = self.db.get_active_user()["username"]
+        self.db.record_event(
+            category="operator",
+            severity="info" if res.get("ok") else "warning",
+            code="SERVICE_START_REQUESTED" if res.get("ok") else "SERVICE_START_FAILED",
+            message=str(res.get("message") or f"Запуск службы {svc}"),
+            actor=actor,
+            payload={"service": svc, "ok": bool(res.get("ok"))},
+        )
+        return res
+
+    def stop_service(self, service: str) -> dict[str, Any]:
+        """Stop a local companion service managed by ProcessOrchestrator."""
+        svc = str(service or "").strip().lower()
+        if svc not in VALID_SERVICES:
+            raise ValueError(f"Unsupported service: {service!r}. Valid: {VALID_SERVICES}")
+        res = self.process_orchestrator.stop_service(svc)
+        actor = self.db.get_active_user()["username"]
+        self.db.record_event(
+            category="operator",
+            severity="info",
+            code="SERVICE_STOPPED",
+            message=str(res.get("message") or f"Остановка службы {svc}"),
+            actor=actor,
+            payload={"service": svc, "stopped": bool(res.get("stopped"))},
+        )
+        return res
 
     def set_mode(self, mode: str, *, manual: bool = True, actor: str | None = None) -> dict[str, Any]:
         if mode not in ("mock", "isaac", "real_cleanbot"):
@@ -674,6 +1030,7 @@ class SystemManager:
             set_light = getattr(target, "set_lighting", None)
             if callable(set_light):
                 set_light(cur_lighting)
+            self._sync_camera_to_adapter_unlocked(target, self._active_camera)
             set_nav = getattr(target, "set_nav_engine", None)
             if callable(set_nav):
                 try:
@@ -967,6 +1324,15 @@ class SystemManager:
             self._nav2_wsl_connected = bool(connected)
             self._requested_nav_engine = req
             self._nav_engine = req
+            if req == "python_a_star":
+                self._auto_nav2_enabled = False
+                self._nav2_starting = False
+            else:
+                self._auto_nav2_enabled = True
+                if connected:
+                    self._nav2_starting = False
+                else:
+                    self._ensure_monitor_thread_unlocked()
             self._apply_nav_engine_to_adapters(req)
 
             fallback_active = bool(req == "ros2_nav2" and not connected)
@@ -1377,14 +1743,19 @@ class SystemManager:
             }
 
     def shutdown(self) -> None:
-        """Stop background :8227 watcher thread cleanly and disconnect SimCleanerAdapter if active."""
+        """Stop background watcher thread cleanly, finalize orchestrator, and disconnect SimCleanerAdapter."""
         self._monitor_stop_event.set()
         mon = self._monitor_thread
         if mon is not None and mon.is_alive() and mon is not threading.current_thread():
             mon.join(timeout=2.0)
         self._monitor_thread = None
+        try:
+            self.process_orchestrator.shutdown(stop_managed=False)
+        except Exception:
+            pass
         with self._lock:
             self._isaac_starting = False
+            self._nav2_starting = False
             if self._nav2_bridge is not None:
                 close_fn = getattr(self._nav2_bridge, "close", None)
                 if callable(close_fn):
