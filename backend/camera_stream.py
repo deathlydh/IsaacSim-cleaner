@@ -1,4 +1,8 @@
-"""Live Camera Stream manager: JPEG snapshot and MJPEG stream with optional CV overlay."""
+"""Live Camera Stream manager: JPEG snapshot and MJPEG stream with optional CV overlay.
+
+Supports all 4 CleanBot S1 cameras (`front`, `left`, `right`, `floor`) without collapsing
+lateral cameras into `front`.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -12,15 +16,21 @@ import numpy as np
 from mission._fallbacks import analyze_floor_frame, annotate_frame
 
 
+VALID_CAMERAS: tuple[str, ...] = ("front", "left", "right", "floor")
+
+
+def normalize_camera_role(camera: str | None) -> str:
+    cam = str(camera or "front").strip().lower()
+    return cam if cam in VALID_CAMERAS else "front"
+
+
 class CameraStreamManager:
     """Thread-safe camera frame server for /api/v1/camera/latest.jpg and /api/v1/camera/stream."""
 
     def __init__(self, adapter_getter: Callable[[], Any]) -> None:
         self._adapter_getter = adapter_getter
         self._lock = threading.RLock()
-        self._held_raw_rgb: np.ndarray | None = None
-        self._held_ann_rgb: np.ndarray | None = None
-        self._held_ts: float = 0.0
+        self._held_frames: dict[str, tuple[float, np.ndarray, np.ndarray]] = {}
         self._hold_s: float = 3.0
         self._overlay_cache: dict[str, tuple[float, np.ndarray]] = {}
 
@@ -28,25 +38,28 @@ class CameraStreamManager:
         self,
         raw_rgb: np.ndarray,
         annotated_rgb: np.ndarray | None = None,
+        camera: str = "front",
     ) -> None:
+        cam_role = normalize_camera_role(camera)
+        raw_copy = raw_rgb.copy()
+        ann_copy = annotated_rgb.copy() if annotated_rgb is not None else raw_rgb.copy()
         with self._lock:
-            self._held_raw_rgb = raw_rgb.copy()
-            self._held_ann_rgb = annotated_rgb.copy() if annotated_rgb is not None else raw_rgb.copy()
-            self._held_ts = time.monotonic()
+            self._held_frames[cam_role] = (time.monotonic(), raw_copy, ann_copy)
 
     def _get_held(self, overlay: bool, camera: str) -> np.ndarray | None:
-        if camera != "front":
-            return None
+        cam_role = normalize_camera_role(camera)
         with self._lock:
-            if self._held_raw_rgb is None:
+            entry = self._held_frames.get(cam_role)
+            if entry is None:
                 return None
-            if (time.monotonic() - self._held_ts) <= self._hold_s:
-                chosen = self._held_ann_rgb if (overlay and self._held_ann_rgb is not None) else self._held_raw_rgb
+            held_ts, raw_rgb, ann_rgb = entry
+            if (time.monotonic() - held_ts) <= self._hold_s:
+                chosen = ann_rgb if (overlay and ann_rgb is not None) else raw_rgb
                 return chosen.copy()
         return None
 
     def get_frame_rgb(self, *, overlay: bool = True, camera: str = "front") -> np.ndarray:
-        cam_role = "floor" if camera == "floor" else "front"
+        cam_role = normalize_camera_role(camera)
         held = self._get_held(overlay=overlay, camera=cam_role)
         if held is not None:
             return held
@@ -84,7 +97,7 @@ class CameraStreamManager:
         if not overlay:
             return rgb
 
-        # Cache annotated frame briefly (~0.18s) so MJPEG stays fast on CPU
+        # Cache annotated frame briefly (~0.18s) per camera so MJPEG stays fast on CPU
         now = time.monotonic()
         with self._lock:
             cached = self._overlay_cache.get(cam_role)
@@ -101,7 +114,7 @@ class CameraStreamManager:
             return rgb
 
     def get_latest_jpeg(self, *, overlay: bool = True, camera: str = "front", quality: int = 84) -> bytes:
-        cam_role = "floor" if camera == "floor" else "front"
+        cam_role = normalize_camera_role(camera)
         if not overlay:
             adapter = self._adapter_getter()
             live_jpeg_fn = getattr(adapter, "get_live_camera_jpeg", None)
@@ -129,6 +142,7 @@ class CameraStreamManager:
         request: Any = None,
         max_frames: int | None = None,
     ) -> AsyncGenerator[bytes, None]:
+        cam_role = normalize_camera_role(camera)
         target_fps = max(1.0, min(float(fps or 8.0), 20.0))
         sent = 0
         try:
@@ -136,7 +150,7 @@ class CameraStreamManager:
                 if request is not None and await request.is_disconnected():
                     break
                 t0 = time.monotonic()
-                jpeg = await asyncio.to_thread(self.get_latest_jpeg, overlay=overlay, camera=camera)
+                jpeg = await asyncio.to_thread(self.get_latest_jpeg, overlay=overlay, camera=cam_role)
                 if request is not None and await request.is_disconnected():
                     break
                 header = (

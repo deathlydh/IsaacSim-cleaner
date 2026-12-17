@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 from adapters.mock_cleaner import MockCleanerAdapter
 from adapters.sim_cleaner import SimCleanerAdapter, SimCleanerConfig
 from backend.main import create_app
+from backend.process_orchestrator import ProcessOrchestrator
 import launcher
 from tools.isaac import run_in_kit
 
@@ -43,11 +44,25 @@ class TestBackendAPI(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
         self.adapter = MockCleanerAdapter(site_id="street_plaza", step_sleep_s=0.0)
+        # Use unused ephemeral ports so unit tests NEVER touch a live Isaac Sim (:8227/:8765)
+        self.sim_adapter = SimCleanerAdapter(
+            SimCleanerConfig(
+                host="127.0.0.1",
+                kit_port=_pick_unused_local_port(),
+                camera_port=_pick_unused_local_port(),
+                timeout_s=0.15,
+                camera_timeout_s=0.15,
+            ),
+            site_id="street_plaza",
+        )
         self.app = create_app(
             db_path=root / "cleaner.db",
             media_dir=root / "media",
             outbox_path=root / "outbox.jsonl",
+            blackbox_dir=root / "blackbox",
             adapter=self.adapter,
+            sim_adapter=self.sim_adapter,
+            allow_real_spawn=False,
             seed_historical=True,
         )
         self._client_cm = TestClient(self.app)
@@ -660,6 +675,247 @@ class TestBackendAPI(unittest.TestCase):
             srv.server_close()
             t_srv.join(timeout=1.5)
 
+    def test_stage6_services_cameras_blackbox_and_telemetry(self) -> None:
+        # 1. Stage 6 fields present in /api/v1/system/status, /api/v1/telemetry, and /ws/telemetry
+        st0 = self.client.get("/api/v1/system/status").json()
+        for key in (
+            "active_camera",
+            "watchdog_ok",
+            "watchdog_age_ms",
+            "wheel_slip_pct",
+            "blackbox_frames",
+            "cv_backend_active",
+        ):
+            self.assertIn(key, st0)
+        self.assertEqual(st0["active_camera"], "front")
+        self.assertTrue(st0["watchdog_ok"])
+        self.assertEqual(st0["watchdog_age_ms"], 0.0)
+        self.assertEqual(st0["wheel_slip_pct"], 0.0)
+        self.assertTrue(st0["cv_backend_active"])
+
+        tel0 = self.client.get("/api/v1/telemetry").json()
+        for key in ("active_camera", "watchdog_ok", "watchdog_age_ms", "wheel_slip_pct", "blackbox_frames"):
+            self.assertIn(key, tel0["robot"])
+        self.assertIn("mission", tel0)
+        self.assertIn("blackbox_frames", tel0["mission"])
+        self.assertIn("backend_active", tel0["cv"])
+        self.assertIn("engine", tel0["cv"])
+
+        # 2. Default app refuses real OS process spawning (allow_real_spawn=False) and validates service names
+        r_svcs = self.client.get("/api/v1/system/services")
+        self.assertEqual(r_svcs.status_code, 200)
+        svcs_body = r_svcs.json()
+        self.assertTrue(svcs_body["ok"])
+        self.assertEqual(set(svcs_body["services"].keys()), {"isaac_sim", "wsl_nav2", "rviz2"})
+        self.assertEqual(svcs_body["auto_attach"], {"isaac_active": False, "nav2_active": False})
+
+        with mock.patch("backend.process_orchestrator.subprocess.Popen") as m_popen:
+            r_refused = self.client.post("/api/v1/system/services/isaac_sim/start")
+            self.assertEqual(r_refused.status_code, 200)
+            self.assertFalse(r_refused.json()["ok"])
+            r_refused_rviz = self.client.post("/api/v1/system/services/rviz2/start")
+            self.assertEqual(r_refused_rviz.status_code, 200)
+            self.assertFalse(r_refused_rviz.json()["ok"])
+            m_popen.assert_not_called()
+
+        self.assertEqual(self.client.post("/api/v1/system/services/invalid_svc/start").status_code, 400)
+        self.assertEqual(self.client.post("/api/v1/system/services/invalid_svc/stop").status_code, 400)
+
+        # 3. Mock orchestrator start/stop through REST endpoints (zero real spawns)
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.rc: int | None = None
+
+            def poll(self) -> int | None:
+                return self.rc
+
+            def terminate(self) -> None:
+                self.rc = 0
+
+        pid_counter = {"n": 7100}
+
+        def _mock_spawn(_svc: str, _cmd: list[str], _cwd: Path) -> _FakeProc:
+            pid_counter["n"] += 1
+            return _FakeProc(pid_counter["n"])
+
+        with tempfile.TemporaryDirectory() as tmp_orch:
+            root_o = Path(tmp_orch)
+            mock_orch = ProcessOrchestrator(
+                spawner=_mock_spawn,
+                health_probes={"isaac_sim": lambda: False, "wsl_nav2": lambda: False},
+                allow_real_spawn=False,
+            )
+            app_o = create_app(
+                db_path=root_o / "o.db",
+                media_dir=root_o / "m",
+                outbox_path=root_o / "outbox.jsonl",
+                blackbox_dir=root_o / "bb",
+                process_orchestrator=mock_orch,
+                allow_real_spawn=False,
+                seed_historical=False,
+            )
+            with TestClient(app_o) as co:
+                for svc_name in ("isaac_sim", "wsl_nav2", "rviz2"):
+                    rs = co.post(f"/api/v1/system/services/{svc_name}/start")
+                    self.assertEqual(rs.status_code, 200)
+                    self.assertTrue(rs.json()["ok"])
+                    self.assertTrue(rs.json()["service"]["running"])
+                    self.assertIsNotNone(rs.json()["service"]["pid"])
+                    rp = co.post(f"/api/v1/system/services/{svc_name}/stop")
+                    self.assertEqual(rp.status_code, 200)
+                    self.assertTrue(rp.json()["ok"])
+                    self.assertTrue(rp.json()["stopped"])
+                    self.assertEqual(rp.json()["service"]["state"], "stopped")
+
+        # 4. 4-camera switching + latest.jpg + MJPEG stream (verify left/right are NOT collapsed to front)
+        captured_roles: list[str] = []
+        orig_capture = self.adapter.capture_frame
+
+        def _spy_capture(camera_role: str = "front", *args: object, **kwargs: object):
+            captured_roles.append(camera_role)
+            return orig_capture(camera_role=camera_role, *args, **kwargs)  # type: ignore[misc]
+
+        with mock.patch.object(self.adapter, "capture_frame", side_effect=_spy_capture):
+            for cam_name in ("front", "left", "right", "floor"):
+                r_act = self.client.post("/api/v1/camera/active", json={"camera": cam_name})
+                self.assertEqual(r_act.status_code, 200)
+                body_act = r_act.json()
+                self.assertTrue(body_act["ok"])
+                self.assertEqual(body_act["active_camera"], cam_name)
+                self.assertEqual(body_act["cameras"], ["front", "left", "right", "floor"])
+                self.assertEqual(self.client.get("/api/v1/system/status").json()["active_camera"], cam_name)
+
+                r_jpg = self.client.get(f"/api/v1/camera/latest.jpg?overlay=1&camera={cam_name}")
+                self.assertEqual(r_jpg.status_code, 200)
+                self.assertTrue(r_jpg.content.startswith(b"\xff\xd8\xff"))
+
+            r_mjpeg_l = self.client.get("/api/v1/camera/stream?overlay=0&camera=left&max_frames=1")
+            self.assertEqual(r_mjpeg_l.status_code, 200)
+            self.assertIn(b"--frame", r_mjpeg_l.content)
+
+        self.assertIn("left", captured_roles)
+        self.assertIn("right", captured_roles)
+        self.assertIn("floor", captured_roles)
+        self.assertEqual(self.client.post("/api/v1/camera/active", json={"camera": "rear_roof"}).status_code, 422)
+        self.assertEqual(self.client.get("/api/v1/camera/latest.jpg?camera=rear_roof").status_code, 400)
+
+        # 5. Defensive passthrough of post-merge Stage 6 adapter telemetry on WS & status
+        orig_get_tel = self.adapter.get_telemetry
+
+        def _fake_stage6_tel():
+            base_tel = orig_get_tel()
+            base_tel.active_camera = "right"  # type: ignore[attr-defined]
+            base_tel.watchdog_ok = False  # type: ignore[attr-defined]
+            base_tel.watchdog_age_ms = 640.5  # type: ignore[attr-defined]
+            base_tel.wheel_slip_pct = 29.4  # type: ignore[attr-defined]
+            return base_tel
+
+        with mock.patch.object(self.adapter, "get_telemetry", side_effect=_fake_stage6_tel):
+            st6 = self.client.get("/api/v1/system/status").json()
+            self.assertEqual(st6["active_camera"], "right")
+            self.assertFalse(st6["watchdog_ok"])
+            self.assertAlmostEqual(st6["watchdog_age_ms"], 640.5, places=1)
+            self.assertAlmostEqual(st6["wheel_slip_pct"], 29.4, places=1)
+            with self.client.websocket_connect("/ws/telemetry") as ws6:
+                msg6 = ws6.receive_json()
+                self.assertEqual(msg6["robot"]["active_camera"], "right")
+                self.assertFalse(msg6["robot"]["watchdog_ok"])
+                self.assertAlmostEqual(msg6["robot"]["watchdog_age_ms"], 640.5, places=1)
+                self.assertAlmostEqual(msg6["robot"]["wheel_slip_pct"], 29.4, places=1)
+
+        # 6. Mission Blackbox endpoints (/blackbox summary & /blackbox.jsonl download + 404 guards)
+        self.assertEqual(self.client.get("/api/v1/missions/99999/blackbox").status_code, 404)
+        self.assertEqual(self.client.get("/api/v1/missions/99999/blackbox.jsonl").status_code, 404)
+
+        r_demo = self.client.post(
+            "/api/v1/demo/trigger",
+            json={"scenario_id": "winter_snow_clear", "wait_for_completion": True},
+        )
+        self.assertEqual(r_demo.status_code, 200)
+        mid = int(r_demo.json()["mission_id"])
+
+        # Trigger an explicit safety event on the mission blackbox to verify counts
+        self.app.state.services()["blackbox"].record_safety_event(
+            mid,
+            "chute_safety_override",
+            severity="warning",
+            message="Тест отворота жёлоба",
+        )
+
+        r_bb = self.client.get(f"/api/v1/missions/{mid}/blackbox")
+        self.assertEqual(r_bb.status_code, 200)
+        bb_sum = r_bb.json()
+        self.assertTrue(bb_sum["ok"])
+        self.assertTrue(bb_sum["exists"])
+        self.assertEqual(bb_sum["mission_id"], mid)
+        self.assertEqual(bb_sum["file_name"], f"mission_{mid}.jsonl")
+        self.assertGreaterEqual(bb_sum["total_frames"], 2)
+        self.assertGreaterEqual(bb_sum["telemetry_frames"], 1)
+        self.assertEqual(bb_sum["safety_event_counts"]["chute_safety_override"], 1)
+        self.assertEqual(bb_sum["download_url"], f"/api/v1/missions/{mid}/blackbox.jsonl")
+
+        r_dl = self.client.get(f"/api/v1/missions/{mid}/blackbox.jsonl")
+        self.assertEqual(r_dl.status_code, 200)
+        self.assertIn("application/x-ndjson", r_dl.headers["content-type"])
+        self.assertIn(f'mission_{mid}.jsonl', r_dl.headers["content-disposition"])
+        self.assertFalse(r_dl.content.startswith(b"\xef\xbb\xbf"))
+        parsed_lines = [json.loads(ln) for ln in r_dl.content.decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(parsed_lines), bb_sum["total_frames"])
+
+        # Status & WS reflect non-zero blackbox_frames for the mission
+        self.assertGreaterEqual(self.client.get("/api/v1/system/status").json()["blackbox_frames"], 2)
+        with self.client.websocket_connect("/ws/telemetry") as ws_bb:
+            msg_bb = ws_bb.receive_json()
+            self.assertGreaterEqual(msg_bb["robot"]["blackbox_frames"], 2)
+            self.assertGreaterEqual(msg_bb["mission"]["blackbox_frames"], 2)
+
+        # 7. Verify POST /api/v1/camera/active forwards set_active_camera over TCP :8227 in isaac mode
+        kit_port = _pick_unused_local_port()
+        unused_cam_port = _pick_unused_local_port()
+        kit_cmds: list[dict[str, object]] = []
+
+        class _CamKitHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                while True:
+                    raw = self.rfile.readline(65536)
+                    if not raw:
+                        break
+                    req = json.loads(raw.decode("utf-8"))
+                    kit_cmds.append(req)
+                    self.wfile.write((json.dumps({"ok": True, "cmd": req.get("cmd")}) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+        srv = _ReuseMockKitTcpServer(("127.0.0.1", kit_port), _CamKitHandler)
+        t_srv = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp_cam:
+                root_cam = Path(tmp_cam)
+                sim_cam = SimCleanerAdapter(
+                    SimCleanerConfig(host="127.0.0.1", kit_port=kit_port, camera_port=unused_cam_port, timeout_s=0.5, camera_timeout_s=0.15),
+                    site_id="street_plaza",
+                )
+                app_cam = create_app(
+                    db_path=root_cam / "cam.db",
+                    media_dir=root_cam / "m",
+                    outbox_path=root_cam / "o.jsonl",
+                    blackbox_dir=root_cam / "bb",
+                    sim_adapter=sim_cam,
+                    allow_real_spawn=False,
+                    seed_historical=False,
+                )
+                with TestClient(app_cam) as c_cam:
+                    self.assertEqual(c_cam.post("/api/v1/system/mode", json={"mode": "isaac"}).status_code, 200)
+                    r_sw = c_cam.post("/api/v1/camera/active", json={"camera": "left"})
+                    self.assertEqual(r_sw.status_code, 200)
+                    self.assertTrue(r_sw.json()["isaac_synced"])
+                self.assertTrue(any(c.get("cmd") == "set_active_camera" and c.get("camera") == "left" for c in kit_cmds))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=1.5)
+
 
 class _ReuseMockKitTcpServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -1148,10 +1404,11 @@ class TestLauncherRestartExistingGuard(unittest.TestCase):
             self.assertEqual(rc_fail, 1)
             fake_uvicorn_fail.run.assert_not_called()
 
-        # 4. Both .bat launch scripts must pass --restart-existing and remain UTF-8 without BOM
+        # 4. All .bat launch scripts must pass --restart-existing and remain UTF-8 without BOM
         for bat_name, expected_cmd in (
             ("Cleaner_Full_3D_Start.bat", "launcher.py --auto-isaac --restart-existing"),
             ("Cleaner_Mock_Start.bat", "launcher.py --mode mock --restart-existing"),
+            ("CleanBot_Start.bat", "launcher.py --auto-isaac --restart-existing"),
         ):
             bat_path = self.REPO_ROOT / bat_name
             self.assertTrue(bat_path.is_file(), f"{bat_name} must exist")
@@ -1159,6 +1416,11 @@ class TestLauncherRestartExistingGuard(unittest.TestCase):
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{bat_name} must be UTF-8 without BOM")
             txt = raw.decode("utf-8")
             self.assertIn(expected_cmd, txt)
+
+        unified_txt = (self.REPO_ROOT / "CleanBot_Start.bat").read_text(encoding="utf-8")
+        self.assertIn("CLEANBOT_ALLOW_REAL_SPAWN=1", unified_txt)
+        self.assertIn("Службы", unified_txt)
+        self.assertNotIn("start_cleaner_3d.bat", unified_txt)
 
 
 if __name__ == "__main__":

@@ -103,6 +103,10 @@ class SystemNavEngineRequest(BaseModel):
     nav_engine: Literal["python_a_star", "ros2_nav2"]
 
 
+class CameraActiveRequest(BaseModel):
+    camera: Literal["front", "left", "right", "floor"]
+
+
 class IsaacCrowdRequest(BaseModel):
     action: Literal["spawn", "clear"]
     count: int = 4

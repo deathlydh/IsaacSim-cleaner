@@ -9,6 +9,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
+import sys
 import threading
 from typing import Any
 
@@ -19,9 +20,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from adapters.mock_cleaner import MockCleanerAdapter
 from adapters.real_cleaner import RealCleanerAdapter
 from adapters.sim_cleaner import SimCleanerAdapter
-from backend.camera_stream import CameraStreamManager
+from backend.blackbox import MissionBlackbox
+from backend.camera_stream import CameraStreamManager, VALID_CAMERAS
 from backend.database import DataService
 from backend.models import (
+    CameraActiveRequest,
     CleaningModeRequest,
     CreateMissionRequest,
     DemoTriggerRequest,
@@ -39,6 +42,7 @@ from backend.models import (
     TeleopRequest,
     ZonesConfigRequest,
 )
+from backend.process_orchestrator import ProcessOrchestrator
 from backend.reports import (
     build_mission_report,
     render_mission_report_csv,
@@ -109,9 +113,13 @@ def create_app(
     db_path: str | Path | None = None,
     media_dir: str | Path | None = None,
     outbox_path: str | Path | None = None,
+    blackbox_dir: str | Path | None = None,
     adapter: MockCleanerAdapter | None = None,
     sim_adapter: SimCleanerAdapter | None = None,
     real_adapter: RealCleanerAdapter | None = None,
+    process_orchestrator: ProcessOrchestrator | None = None,
+    allow_real_spawn: bool | None = None,
+    blackbox_interval_s: float = 0.2,
     seed_historical: bool = True,
     frontend_dist_dir: str | Path = FRONTEND_DIST_DIR,
     initial_mode: str | None = None,
@@ -125,6 +133,12 @@ def create_app(
     eff_db = Path(db_path) if db_path else data_root / "cleaner.db"
     eff_media = Path(media_dir) if media_dir else data_root / "media"
     eff_outbox = Path(outbox_path) if outbox_path else data_root / "outbox.jsonl"
+    if blackbox_dir is not None:
+        eff_blackbox_dir = Path(blackbox_dir)
+    elif db_path is not None:
+        eff_blackbox_dir = eff_db.parent / "blackbox"
+    else:
+        eff_blackbox_dir = data_root / "blackbox"
     eff_dist = Path(frontend_dist_dir)
     eff_mode = initial_mode or os.environ.get("CLEANBOT_MODE", "mock")
     eff_nav_engine = initial_nav_engine or os.environ.get("CLEANBOT_NAV_ENGINE", "python_a_star")
@@ -132,6 +146,19 @@ def create_app(
         eff_auto_isaac = os.environ.get("CLEANBOT_AUTO_ISAAC", "").strip().lower() in ("1", "true", "yes", "on")
     else:
         eff_auto_isaac = bool(auto_isaac)
+
+    if os.environ.get("CLEANBOT_DISABLE_REAL_SPAWN", "").strip().lower() in ("1", "true", "yes", "on"):
+        eff_allow_real_spawn = False
+    elif allow_real_spawn is not None:
+        eff_allow_real_spawn = bool(allow_real_spawn)
+    else:
+        env_allow = os.environ.get("CLEANBOT_ALLOW_REAL_SPAWN", "").strip().lower()
+        if env_allow in ("1", "true", "yes", "on"):
+            eff_allow_real_spawn = True
+        elif env_allow in ("0", "false", "no", "off"):
+            eff_allow_real_spawn = False
+        else:
+            eff_allow_real_spawn = ("unittest" not in sys.modules) and ("pytest" not in sys.modules)
 
     state_holder: dict[str, Any] = {}
     event_hub = EventBroadcastHub()
@@ -142,6 +169,12 @@ def create_app(
         db = DataService(db_path=eff_db, media_dir=eff_media)
         seed_database_if_empty(db, include_historical=seed_historical)
         db.add_event_listener(event_hub.publish_from_thread)
+
+        blackbox = MissionBlackbox(
+            blackbox_dir=eff_blackbox_dir,
+            sample_interval_s=blackbox_interval_s,
+        )
+        db.add_event_listener(blackbox.on_system_event)
 
         active_site = db.get_active_site()
         start_site_id = active_site["id"] if active_site else "street_plaza"
@@ -160,6 +193,7 @@ def create_app(
             fault_controller=faults,
             on_frame_captured=cam_mgr.update_frames,
         )
+        blackbox.set_active_mission_getter(mm.get_active_mission_id)
         sys_mgr = SystemManager(
             db=db,
             mission_manager=mm,
@@ -170,11 +204,16 @@ def create_app(
             auto_monitor_interval_s=auto_monitor_interval_s,
             probe_timeout_s=probe_timeout_s,
             initial_nav_engine=eff_nav_engine,
+            process_orchestrator=process_orchestrator,
+            blackbox=blackbox,
+            allow_real_spawn=eff_allow_real_spawn,
         )
 
         state_holder.update({
             "initialized": True,
             "db": db,
+            "blackbox": blackbox,
+            "process_orchestrator": sys_mgr.process_orchestrator,
             "mock_adapter": mock_ad,
             "sim_adapter": sim_ad,
             "real_adapter": real_ad,
@@ -200,9 +239,35 @@ def create_app(
     async def lifespan(_app: FastAPI):
         _init_services()
         event_hub.bind_loop(asyncio.get_running_loop())
+        bb_stop = asyncio.Event()
+
+        async def _blackbox_sampler() -> None:
+            interval = max(0.05, float(blackbox_interval_s))
+            while not bb_stop.is_set():
+                try:
+                    s = svc()
+                    mm_local: MissionManager = s["mission_manager"]
+                    active_mid = mm_local.get_active_mission_id()
+                    if active_mid is not None:
+                        payload = s["system_manager"].get_telemetry_payload()
+                        s["blackbox"].record_telemetry(active_mid, payload)
+                except Exception:
+                    pass
+                try:
+                    await asyncio.wait_for(bb_stop.wait(), timeout=interval)
+                except asyncio.TimeoutError:
+                    continue
+
+        bb_task = asyncio.create_task(_blackbox_sampler())
         try:
             yield
         finally:
+            bb_stop.set()
+            bb_task.cancel()
+            try:
+                await bb_task
+            except (asyncio.CancelledError, Exception):
+                pass
             if state_holder.get("initialized"):
                 sys_mgr: SystemManager | None = state_holder.get("system_manager")
                 if sys_mgr is not None:
@@ -329,6 +394,24 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    @app.get("/api/v1/system/services")
+    def get_system_services() -> dict[str, Any]:
+        return svc()["system_manager"].get_services_status()
+
+    @app.post("/api/v1/system/services/{service}/start")
+    def post_system_service_start(service: str) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].start_service(service)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/system/services/{service}/stop")
+    def post_system_service_stop(service: str) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].stop_service(service)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     # -----------------------------------------------------------------------
     # 2. Map & Zones Endpoints
     # -----------------------------------------------------------------------
@@ -449,7 +532,8 @@ def create_app(
 
     @app.get("/api/v1/missions/{mission_id}")
     def get_mission_detail(mission_id: int) -> dict[str, Any]:
-        db: DataService = svc()["db"]
+        s = svc()
+        db: DataService = s["db"]
         mission = db.get_mission(mission_id)
         if mission is None:
             raise HTTPException(status_code=404, detail=f"Mission {mission_id} not found")
@@ -457,7 +541,32 @@ def create_app(
         out["incidents"] = db.list_incidents(mission_id=mission_id)
         out["service_cycles"] = db.list_service_cycles(mission_id)
         out["events"] = db.list_events(mission_id=mission_id, limit=100)
+        out["blackbox_frames"] = s["blackbox"].get_frame_count(mission_id)
         return out
+
+    @app.get("/api/v1/missions/{mission_id}/blackbox")
+    def get_mission_blackbox(
+        mission_id: int,
+        recent_limit: int = Query(default=25, ge=0, le=200),
+    ) -> dict[str, Any]:
+        s = svc()
+        if s["db"].get_mission(mission_id) is None:
+            raise HTTPException(status_code=404, detail=f"Mission {mission_id} not found")
+        return s["blackbox"].get_summary(mission_id, recent_limit=recent_limit)
+
+    @app.get("/api/v1/missions/{mission_id}/blackbox.jsonl")
+    def get_mission_blackbox_jsonl(mission_id: int) -> Response:
+        s = svc()
+        if s["db"].get_mission(mission_id) is None:
+            raise HTTPException(status_code=404, detail=f"Mission {mission_id} not found")
+        bb_path = s["blackbox"].get_file_path(mission_id)
+        if not bb_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Blackbox file for mission {mission_id} not found")
+        return Response(
+            content=bb_path.read_bytes(),
+            media_type="application/x-ndjson",
+            headers={"Content-Disposition": f'attachment; filename="mission_{mission_id}.jsonl"'},
+        )
 
     @app.post("/api/v1/missions")
     def post_create_mission(req: CreateMissionRequest) -> dict[str, Any]:
@@ -477,12 +586,22 @@ def create_app(
 
     @app.post("/api/v1/missions/{mission_id}/start")
     def post_start_mission(mission_id: int) -> dict[str, Any]:
+        s = svc()
         try:
-            return svc()["mission_manager"].start_mission(mission_id)
+            res = s["mission_manager"].start_mission(mission_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except InvalidTransitionError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
+        try:
+            s["blackbox"].record_telemetry(
+                mission_id,
+                s["system_manager"].get_telemetry_payload(),
+                force=True,
+            )
+        except Exception:
+            pass
+        return res
 
     @app.post("/api/v1/missions/{mission_id}/pause")
     def post_pause_mission(mission_id: int) -> dict[str, Any]:
@@ -642,6 +761,13 @@ def create_app(
     # -----------------------------------------------------------------------
     # 6. Camera Stream & Media Files
     # -----------------------------------------------------------------------
+    @app.post("/api/v1/camera/active")
+    def post_camera_active(req: CameraActiveRequest) -> dict[str, Any]:
+        try:
+            return svc()["system_manager"].set_active_camera(req.camera)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     @app.get("/api/v1/camera/stream")
     async def get_camera_stream(
         request: Request,
@@ -650,11 +776,14 @@ def create_app(
         fps: float | None = Query(default=None),
         max_frames: int | None = Query(default=None),
     ) -> StreamingResponse:
+        cam_role = str(camera or "front").strip().lower()
+        if cam_role not in VALID_CAMERAS:
+            raise HTTPException(status_code=400, detail=f"Unsupported camera {camera!r}. Valid: {VALID_CAMERAS}")
         cam: CameraStreamManager = svc()["camera_manager"]
         return StreamingResponse(
             cam.mjpeg_generator(
                 overlay=bool(overlay),
-                camera=camera,
+                camera=cam_role,
                 fps=fps,
                 request=request,
                 max_frames=max_frames,
@@ -668,8 +797,11 @@ def create_app(
         overlay: int = Query(default=1),
         camera: str = Query(default="front"),
     ) -> Response:
+        cam_role = str(camera or "front").strip().lower()
+        if cam_role not in VALID_CAMERAS:
+            raise HTTPException(status_code=400, detail=f"Unsupported camera {camera!r}. Valid: {VALID_CAMERAS}")
         cam: CameraStreamManager = svc()["camera_manager"]
-        jpeg = cam.get_latest_jpeg(overlay=bool(overlay), camera=camera)
+        jpeg = cam.get_latest_jpeg(overlay=bool(overlay), camera=cam_role)
         return Response(
             content=jpeg,
             media_type="image/jpeg",
@@ -735,15 +867,27 @@ def create_app(
 
     @app.post("/api/v1/demo/trigger")
     def post_demo_trigger(req: DemoTriggerRequest) -> dict[str, Any]:
+        s = svc()
         try:
             sid = req.resolved_scenario_id()
-            return svc()["mission_manager"].trigger_demo_scenario(
+            res = s["mission_manager"].trigger_demo_scenario(
                 sid,
                 params=req.params,
                 wait_for_completion=req.wait_for_completion,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        mid = res.get("mission_id")
+        if mid is not None:
+            try:
+                s["blackbox"].record_telemetry(
+                    int(mid),
+                    s["system_manager"].get_telemetry_payload(),
+                    force=True,
+                )
+            except Exception:
+                pass
+        return res
 
     @app.post("/api/v1/demo/reset")
     def post_demo_reset() -> dict[str, Any]:
