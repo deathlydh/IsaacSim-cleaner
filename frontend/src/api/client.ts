@@ -1,6 +1,8 @@
 import type {
   AdapterMode,
   AttachmentType,
+  CameraActiveResponse,
+  CameraRole,
   CleaningMode,
   DemoScenario,
   IncidentRecord,
@@ -11,11 +13,15 @@ import type {
   IsaacSpawnTargetResponse,
   LightingPreset,
   MapData,
+  MissionBlackboxSummary,
   MissionRecord,
   MissionReportDetail,
   NavEngine,
   NavEngineResponse,
   OperatorStatus,
+  ServiceActionResponse,
+  ServiceName,
+  ServicesStatusResponse,
   SiteId,
   SystemEvent,
   SystemStatus,
@@ -28,7 +34,9 @@ import {
   normalizeIncident,
   normalizeMapData,
   normalizeMission,
+  normalizeMissionBlackbox,
   normalizeMissionReport,
+  normalizeServicesStatus,
   normalizeSystemStatus,
   normalizeTelemetry,
   normalizeZone,
@@ -173,6 +181,38 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+
+  // Stage 6 Local Service Orchestrator
+  async getServicesStatus(): Promise<ServicesStatusResponse> {
+    const raw = await requestJson<unknown>('/system/services');
+    return normalizeServicesStatus(raw);
+  },
+
+  async startService(service: ServiceName): Promise<ServiceActionResponse> {
+    return requestJson(`/system/services/${service}/start`, { method: 'POST' });
+  },
+
+  async stopService(service: ServiceName): Promise<ServiceActionResponse> {
+    return requestJson(`/system/services/${service}/stop`, { method: 'POST' });
+  },
+
+  // Stage 6 4-Camera Switching
+  async setActiveCamera(camera: CameraRole): Promise<CameraActiveResponse> {
+    return requestJson('/camera/active', {
+      method: 'POST',
+      body: JSON.stringify({ camera }),
+    });
+  },
+
+  // Stage 6 Mission Blackbox
+  async getMissionBlackbox(missionId: number): Promise<MissionBlackboxSummary> {
+    const raw = await requestJson<unknown>(`/missions/${missionId}/blackbox`);
+    return normalizeMissionBlackbox(raw, missionId);
+  },
+
+  getMissionBlackboxDownloadUrl(missionId: number): string {
+    return `${API_BASE}/missions/${missionId}/blackbox.jsonl`;
   },
 
   // Map & Zones

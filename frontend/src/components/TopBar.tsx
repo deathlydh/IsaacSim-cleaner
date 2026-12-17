@@ -8,19 +8,26 @@ import {
   Box,
   Building2,
   ChevronDown,
+  ChevronRight,
   Cpu,
+  ExternalLink,
   Gauge,
   Loader2,
   Moon,
   Navigation,
   OctagonAlert,
+  Play,
   Radio,
+  RefreshCw,
   RotateCcw,
+  Server,
   ShieldAlert,
   Snowflake,
   Sparkles,
+  Square,
   Sun,
   Sunrise,
+  Terminal,
   Users,
 } from 'lucide-react';
 import { api } from '../api/client';
@@ -28,9 +35,17 @@ import {
   ADAPTER_MODE_META,
   DEEP_SNOW_MODE_META,
   LIGHTING_META,
+  SERVICE_ORDER,
 } from '../constants/cleaner';
 import { useApp } from '../context/AppContext';
-import type { AdapterMode, LightingPreset, NavEngine, SiteId } from '../types/api';
+import type {
+  AdapterMode,
+  LightingPreset,
+  LocalServiceStatus,
+  NavEngine,
+  ServiceName,
+  SiteId,
+} from '../types/api';
 
 export const TopBar: React.FC = () => {
   const {
@@ -40,14 +55,20 @@ export const TopBar: React.FC = () => {
     activeSiteId,
     activeAttachment,
     activeLighting,
+    servicesStatus,
+    servicesPanelOpen,
+    setServicesPanelOpen,
     setDemoDrawerOpen,
     switchSite,
     switchMode,
     switchLighting,
     switchNavEngine,
+    startLocalService,
+    stopLocalService,
     triggerEstop,
     clearEstop,
     refreshStatus,
+    refreshServices,
     pushToast,
   } = useApp();
 
@@ -56,6 +77,9 @@ export const TopBar: React.FC = () => {
   const [switchingNav, setSwitchingNav] = useState<NavEngine | null>(null);
   const [probingIsaac, setProbingIsaac] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [busyService, setBusyService] = useState<ServiceName | null>(null);
+  const [refreshingServices, setRefreshingServices] = useState(false);
+  const [logsExpanded, setLogsExpanded] = useState(true);
 
   const batteryPct = Math.round(telemetry.resources.battery_pct);
   const isCharging = telemetry.resources.charging;
@@ -89,6 +113,57 @@ export const TopBar: React.FC = () => {
     ? Boolean(telemetry.robot.chute_safety_override)
     : Boolean(systemStatus.chute_safety_override);
   const isSnowModule = activeAttachment === 'snow_plow_auger';
+
+  const serviceItems: LocalServiceStatus[] = SERVICE_ORDER.map(
+    (name) => servicesStatus.services[name]
+  );
+  const runningServicesCount = serviceItems.filter(
+    (s) => s.running || s.state === 'running'
+  ).length;
+  const startingServicesCount = serviceItems.filter((s) => s.state === 'starting').length;
+  const errorServicesCount = serviceItems.filter((s) => s.state === 'error').length;
+  const recentServiceLogs = servicesStatus.logs.slice(-6);
+
+  const handleServiceAction = async (service: ServiceName, action: 'start' | 'stop') => {
+    if (busyService !== null) return;
+    setBusyService(service);
+    try {
+      if (action === 'start') {
+        await startLocalService(service);
+      } else {
+        await stopLocalService(service);
+      }
+    } finally {
+      setBusyService(null);
+    }
+  };
+
+  const handleRefreshServices = async () => {
+    setRefreshingServices(true);
+    try {
+      await Promise.allSettled([refreshServices(), refreshStatus()]);
+    } finally {
+      setRefreshingServices(false);
+    }
+  };
+
+  const handleOpenService = async (service: ServiceName) => {
+    setBusyService(service);
+    try {
+      if (service === 'isaac_sim') {
+        await api.probeIsaac();
+        await switchMode('isaac');
+        await refreshServices();
+        setServicesPanelOpen(false);
+      } else if (service === 'wsl_nav2') {
+        await switchNavEngine('ros2_nav2');
+        await refreshServices();
+        setServicesPanelOpen(false);
+      }
+    } finally {
+      setBusyService(null);
+    }
+  };
 
   const BatteryIcon = isCharging
     ? BatteryCharging
@@ -343,7 +418,7 @@ export const TopBar: React.FC = () => {
                 augerOverload ? 'text-red-300' : augerLoadPct >= 65 ? 'text-amber-300' : 'text-violet-300'
               }`}
             />
-            <div className="w-7 h-1.5 rounded-full bg-slate-800 overflow-hidden hidden xl:block">
+            <div className="w-7 h-1.5 rounded-full bg-slate-800 overflow-hidden hidden 2xl:block">
               <div
                 className={`h-full transition-all duration-200 ${
                   augerOverload ? 'bg-red-400' : augerLoadPct >= 65 ? 'bg-amber-400' : 'bg-violet-400'
@@ -451,12 +526,303 @@ export const TopBar: React.FC = () => {
           </div>
         ) : null}
 
+        {/* Local Services Orchestrator Popover («Службы») */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setModeMenuOpen(false);
+              setServicesPanelOpen(!servicesPanelOpen);
+            }}
+            title="Управление локальными службами: Isaac Sim 6.1, WSL2 ROS 2 Nav2, RViz2"
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+              servicesPanelOpen
+                ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-100'
+                : errorServicesCount > 0
+                  ? 'bg-red-500/15 border-red-400/45 text-red-200 hover:bg-red-500/20'
+                  : runningServicesCount > 0
+                    ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-100 hover:bg-emerald-500/20'
+                    : startingServicesCount > 0
+                      ? 'bg-amber-500/15 border-amber-400/45 text-amber-100'
+                      : 'bg-slate-900/90 border-slate-700/80 text-slate-200 hover:bg-slate-800/90'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                errorServicesCount > 0
+                  ? 'bg-red-400 animate-pulse'
+                  : runningServicesCount > 0
+                    ? 'bg-emerald-400 animate-pulse'
+                    : startingServicesCount > 0
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-slate-500'
+              }`}
+            />
+            <Server className="w-3 h-3 shrink-0 text-cyan-300" />
+            <span>Службы</span>
+            {runningServicesCount > 0 && (
+              <span className="font-mono-num text-[10px] px-1 rounded bg-emerald-500/25 text-emerald-200">
+                {runningServicesCount}/3
+              </span>
+            )}
+            <ChevronDown className="w-3 h-3 opacity-75" />
+          </button>
+
+          {servicesPanelOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => setServicesPanelOpen(false)}
+              />
+              <div className="absolute right-0 mt-1.5 w-[430px] max-w-[calc(100vw-24px)] rounded-xl bg-[#0F172A] border border-slate-700/90 shadow-2xl p-3 z-50 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                  <div>
+                    <div className="flex items-center gap-1.5">
+                      <Server className="w-3.5 h-3.5 text-cyan-400" />
+                      <span className="text-xs font-bold text-white">
+                        Службы локального стенда
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">
+                      Управление процессами с автоподхватом Isaac 3D и ROS 2 Nav2
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono-num text-slate-300">
+                      {runningServicesCount}/3 активно
+                    </span>
+                    <button
+                      type="button"
+                      disabled={refreshingServices}
+                      onClick={() => void handleRefreshServices()}
+                      title="Обновить статусы служб"
+                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-300 transition-colors"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${refreshingServices ? 'animate-spin' : ''}`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* 3 Managed Local Services */}
+                <div className="space-y-2">
+                  {serviceItems.map((srv) => {
+                    const isBusy = busyService === srv.name;
+                    const isRunning = srv.state === 'running' || srv.running;
+                    const isStarting = srv.state === 'starting';
+                    const isError = srv.state === 'error';
+
+                    const stateBadgeClass = isRunning
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                      : isStarting
+                        ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                        : isError
+                          ? 'bg-red-500/20 border-red-400/50 text-red-200'
+                          : 'bg-slate-800 border-slate-700 text-slate-400';
+
+                    const stateLabel = isRunning
+                      ? 'Запущен'
+                      : isStarting
+                        ? 'Запускается...'
+                        : isError
+                          ? 'Ошибка'
+                          : 'Остановлен';
+
+                    const isaacAttached =
+                      servicesStatus.auto_attach.isaac_active ||
+                      (systemStatus.active_mode === 'isaac' && systemStatus.isaac_connected);
+                    const nav2Attached =
+                      servicesStatus.auto_attach.nav2_active || systemStatus.nav2_wsl_connected;
+
+                    const displayLabel =
+                      srv.name === 'isaac_sim'
+                        ? 'NVIDIA Isaac Sim 6.1'
+                        : srv.name === 'wsl_nav2'
+                          ? 'WSL2 ROS 2 Nav2'
+                          : 'RViz2 (Domain 47)';
+
+                    return (
+                      <div
+                        key={srv.name}
+                        className="rounded-lg bg-[#0A1120] border border-slate-800/95 p-2.5 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-slate-100">
+                                {displayLabel}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold ${stateBadgeClass}`}
+                              >
+                                {isStarting && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                                <span>{stateLabel}</span>
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                              {srv.name === 'isaac_sim' && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                    isaacAttached
+                                      ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
+                                      : 'bg-cyan-500/10 border-cyan-400/35 text-cyan-200'
+                                  }`}
+                                >
+                                  {isaacAttached ? 'Isaac 3D подключён' : 'Автоподхват :8227'}
+                                </span>
+                              )}
+
+                              {srv.name === 'wsl_nav2' && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                                    nav2Attached
+                                      ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
+                                      : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                                  }`}
+                                >
+                                  {nav2Attached ? 'ROS 2 Nav2 · Активен' : 'Резерв A*'}
+                                </span>
+                              )}
+
+                              {srv.ports.length > 0 && (
+                                <span className="text-[10px] font-mono text-slate-500">
+                                  {srv.ports.map((p) => `:${p}`).join(' ')}
+                                </span>
+                              )}
+                              {srv.pid !== null && (
+                                <span className="text-[10px] font-mono text-slate-500">
+                                  PID {srv.pid}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            {isRunning || isStarting ? (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleServiceAction(srv.name, 'stop')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-600/20 hover:bg-rose-600/35 border border-rose-400/45 text-rose-200 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Square className="w-2.5 h-2.5 fill-current" />
+                                )}
+                                <span>Остановить</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleServiceAction(srv.name, 'start')}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-400/45 text-emerald-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Play className="w-2.5 h-2.5 fill-current" />
+                                )}
+                                <span>Запустить</span>
+                              </button>
+                            )}
+
+                            {srv.name === 'isaac_sim' &&
+                              (isRunning || systemStatus.isaac_connected) && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleOpenService('isaac_sim')}
+                                  title="Переключить SCADA в живой режим Isaac Sim 3D"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/45 text-cyan-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Открыть</span>
+                                </button>
+                              )}
+
+                            {srv.name === 'wsl_nav2' &&
+                              (isRunning || nav2Attached) && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleOpenService('wsl_nav2')}
+                                  title="Активировать навигационный движок ROS 2 Nav2"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/45 text-cyan-100 text-[11px] font-semibold transition-colors disabled:opacity-50"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Открыть</span>
+                                </button>
+                              )}
+                          </div>
+                        </div>
+
+                        {srv.message && (
+                          <div className="text-[10px] text-slate-400 leading-snug truncate" title={srv.message}>
+                            {srv.message}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Collapsible Recent Orchestrator Logs */}
+                <div className="rounded-lg bg-[#070C17] border border-slate-800/90 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setLogsExpanded((v) => !v)}
+                    className="w-full px-2.5 py-1.5 flex items-center justify-between text-[10px] font-semibold text-slate-300 hover:bg-slate-800/50 transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Terminal className="w-3 h-3 text-cyan-400" />
+                      <span>Журнал оркестратора</span>
+                      <span className="font-mono-num text-slate-500">
+                        ({servicesStatus.logs.length})
+                      </span>
+                    </span>
+                    {logsExpanded ? (
+                      <ChevronDown className="w-3 h-3 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="w-3 h-3 text-slate-400" />
+                    )}
+                  </button>
+                  {logsExpanded && (
+                    <div className="px-2.5 pb-2 max-h-28 overflow-y-auto border-t border-slate-800/80 space-y-1 pt-1.5 font-mono text-[10px]">
+                      {recentServiceLogs.length === 0 ? (
+                        <div className="text-slate-500">
+                          Записи оркестратора появятся после запуска или проверки служб.
+                        </div>
+                      ) : (
+                        recentServiceLogs.map((line, idx) => (
+                          <div
+                            key={`${idx}-${line.slice(0, 24)}`}
+                            className="text-slate-300 leading-tight break-words"
+                          >
+                            {line}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
         {/* Mode dropdown */}
         <div className="relative">
           <button
             type="button"
             disabled={switchingMode}
-            onClick={() => setModeMenuOpen((v) => !v)}
+            onClick={() => {
+              setServicesPanelOpen(false);
+              setModeMenuOpen((v) => !v);
+            }}
             className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
               systemStatus.active_mode === 'isaac'
                 ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'

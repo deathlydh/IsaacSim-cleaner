@@ -1,6 +1,7 @@
 import type {
   AdapterMode,
   AttachmentType,
+  CameraRole,
   CleaningMode,
   DeepSnowMode,
   DemoScenario,
@@ -10,8 +11,71 @@ import type {
   MissionState,
   NavEngine,
   OperatorStatus,
+  ServiceName,
+  ServicesStatusResponse,
   SiteId,
 } from '../types/api';
+
+export const CAMERA_ROLE_ORDER: CameraRole[] = ['front', 'left', 'right', 'floor'];
+
+export const CAMERA_ROLE_META: Record<CameraRole, { short: string; ru: string }> = {
+  front: { short: 'Фронт', ru: 'Фронтальная' },
+  left: { short: 'Левая', ru: 'Левая бортовая' },
+  right: { short: 'Правая', ru: 'Правая бортовая' },
+  floor: { short: 'Пол', ru: 'Напольная / Ковш' },
+};
+
+export const SERVICE_ORDER: ServiceName[] = ['isaac_sim', 'wsl_nav2', 'rviz2'];
+
+export const INITIAL_SERVICES_STATUS: ServicesStatusResponse = {
+  ok: true,
+  services: {
+    isaac_sim: {
+      name: 'isaac_sim',
+      label: 'NVIDIA Isaac Sim 6.1',
+      state: 'stopped',
+      running: false,
+      healthy: false,
+      pid: null,
+      managed_by_orchestrator: false,
+      ports: [8227, 8765],
+      message: 'Остановлен',
+      started_at: null,
+      logs: [],
+    },
+    wsl_nav2: {
+      name: 'wsl_nav2',
+      label: 'WSL2 ROS 2 Nav2',
+      state: 'stopped',
+      running: false,
+      healthy: false,
+      pid: null,
+      managed_by_orchestrator: false,
+      ports: [19610, 19611],
+      message: 'Остановлен',
+      started_at: null,
+      logs: [],
+    },
+    rviz2: {
+      name: 'rviz2',
+      label: 'RViz2 (Domain 47)',
+      state: 'stopped',
+      running: false,
+      healthy: false,
+      pid: null,
+      managed_by_orchestrator: false,
+      ports: [],
+      message: 'Остановлен',
+      started_at: null,
+      logs: [],
+    },
+  },
+  logs: [],
+  auto_attach: {
+    isaac_active: false,
+    nav2_active: false,
+  },
+};
 
 export const NAV_ENGINE_META: Record<
   NavEngine,

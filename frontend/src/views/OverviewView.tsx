@@ -76,6 +76,15 @@ export const OverviewView: React.FC = () => {
 
   const occlusion = Math.round(telemetry.resources.sensor_occlusion_pct);
   const fouled = telemetry.robot.modules.perception_snow_fouled || occlusion >= 45;
+  const augerLoadPct = Math.max(
+    0,
+    Math.min(
+      100,
+      telemetry.robot.auger_load_pct !== undefined
+        ? telemetry.robot.auger_load_pct
+        : telemetry.resources.blade_snow_load_pct
+    )
+  );
 
   return (
     <div className="space-y-4">
@@ -284,14 +293,28 @@ export const OverviewView: React.FC = () => {
             </div>
             <div className="h-2 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-sky-400 to-violet-400 transition-all duration-300"
-                style={{ width: `${Math.min(100, telemetry.resources.blade_snow_load_pct)}%` }}
+                className={`h-full transition-all duration-300 ${
+                  augerLoadPct > 85
+                    ? 'bg-red-500'
+                    : augerLoadPct >= 65
+                      ? 'bg-amber-400'
+                      : 'bg-gradient-to-r from-sky-400 to-violet-400'
+                }`}
+                style={{ width: `${Math.min(100, augerLoadPct)}%` }}
               />
             </div>
             <div className="text-[11px] text-slate-400 flex items-center justify-between">
-              <span>Нагрузка на ковш/отвал</span>
-              <span className="font-mono-num text-slate-200">
-                {Math.round(telemetry.resources.blade_snow_load_pct)}%
+              <span>Нагрузка шнека / отвала</span>
+              <span
+                className={`font-mono-num ${
+                  augerLoadPct > 85
+                    ? 'text-red-300 font-bold'
+                    : augerLoadPct >= 65
+                      ? 'text-amber-300 font-semibold'
+                      : 'text-slate-200'
+                }`}
+              >
+                {Math.round(augerLoadPct)}%
               </span>
             </div>
           </div>

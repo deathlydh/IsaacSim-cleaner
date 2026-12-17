@@ -6,6 +6,9 @@ export type AttachmentType = 'snow_plow_auger' | 'indoor_vacuum';
 export type LightingPreset = 'day' | 'dusk' | 'night';
 export type NavEngine = 'python_a_star' | 'ros2_nav2';
 export type DeepSnowMode = 'normal' | 'deep_snow_bite' | 'deep_snow_wall';
+export type CameraRole = 'front' | 'left' | 'right' | 'floor';
+export type ServiceName = 'isaac_sim' | 'wsl_nav2' | 'rviz2';
+export type ServiceState = 'stopped' | 'starting' | 'running' | 'error';
 
 export type CleaningMode =
   | 'idle'
@@ -107,6 +110,81 @@ export interface SystemStatus {
   chute_safety_override: boolean;
   pedestrians: PedestrianTelemetry[];
   deep_snow_hazards: DeepSnowHazard[];
+  active_camera: CameraRole;
+  watchdog_ok: boolean;
+  watchdog_age_ms: number;
+  wheel_slip_pct: number;
+  blackbox_frames: number;
+  cv_backend_active: string;
+}
+
+export interface LocalServiceStatus {
+  name: ServiceName;
+  label: string;
+  state: ServiceState;
+  running: boolean;
+  healthy: boolean;
+  pid: number | null;
+  managed_by_orchestrator: boolean;
+  ports: number[];
+  message: string;
+  started_at: string | null;
+  logs: string[];
+}
+
+export interface ServicesStatusResponse {
+  ok: boolean;
+  services: Record<ServiceName, LocalServiceStatus>;
+  logs: string[];
+  auto_attach: {
+    isaac_active: boolean;
+    nav2_active: boolean;
+  };
+}
+
+export interface ServiceActionResponse {
+  ok: boolean;
+  service?: LocalServiceStatus;
+  services?: Record<ServiceName, LocalServiceStatus>;
+  logs?: string[];
+  auto_attach?: {
+    isaac_active: boolean;
+    nav2_active: boolean;
+  };
+  message?: string;
+  error?: string;
+}
+
+export interface CameraActiveResponse {
+  ok: boolean;
+  active_camera: CameraRole;
+  cameras: CameraRole[];
+  isaac_synced?: boolean;
+  message?: string;
+}
+
+export interface MissionBlackboxFrame {
+  type: 'telemetry' | 'safety_event' | string;
+  ts?: string;
+  mission_id?: number;
+  event_kind?: string;
+  severity?: string;
+  message?: string;
+  [key: string]: unknown;
+}
+
+export interface MissionBlackboxSummary {
+  ok: boolean;
+  mission_id: number;
+  file_name: string;
+  exists: boolean;
+  total_frames: number;
+  telemetry_frames: number;
+  safety_events_count: number;
+  safety_event_counts: Record<string, number>;
+  size_bytes: number;
+  download_url: string;
+  recent_frames: MissionBlackboxFrame[];
 }
 
 export interface NavEngineResponse {
@@ -211,6 +289,11 @@ export interface RobotTelemetry {
   nav2_wsl_connected: boolean;
   pedestrians: PedestrianTelemetry[];
   deep_snow_hazards: DeepSnowHazard[];
+  active_camera: CameraRole;
+  watchdog_ok: boolean;
+  watchdog_age_ms: number;
+  wheel_slip_pct: number;
+  blackbox_frames: number;
 }
 
 export interface ResourcesTelemetry {
@@ -244,6 +327,8 @@ export interface CvTelemetry {
   sensor_occlusion_pct: number;
   processing_ms: number;
   active_detections: number;
+  engine: string;
+  backend_active: string;
 }
 
 export interface TelemetryFrame {

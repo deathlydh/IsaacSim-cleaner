@@ -1,17 +1,25 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Cpu,
+  Download,
+  FileJson,
   Flame,
   Gamepad2,
+  Gauge,
   Home,
   OctagonAlert,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   RotateCw,
+  ShieldCheck,
+  ShieldOff,
   Snowflake,
   Square,
   Wind,
@@ -26,11 +34,28 @@ import {
   WINTER_MODES,
 } from '../constants/cleaner';
 import { useApp } from '../context/AppContext';
-import type { CleaningMode } from '../types/api';
+import type { CleaningMode, MissionBlackboxSummary } from '../types/api';
+
+const SAFETY_EVENT_LABELS: Record<string, string> = {
+  estop: 'E-STOP',
+  watchdog: 'Watchdog',
+  chute_safety_override: 'Автоотворот жёлоба',
+  deep_snow_wall: 'Завал >0.8 м',
+  crowd: 'Толпа',
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 Б';
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} МБ`;
+}
 
 export const ActiveOperationView: React.FC = () => {
   const {
     telemetry,
+    systemStatus,
+    missions,
     activeAttachment,
     toggleSensorHeater,
     triggerEstop,
@@ -45,6 +70,39 @@ export const ActiveOperationView: React.FC = () => {
   const [keyboardArmed, setKeyboardArmed] = useState(false);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [busyMode, setBusyMode] = useState<string | null>(null);
+  const [blackboxSummary, setBlackboxSummary] = useState<MissionBlackboxSummary | null>(null);
+  const [blackboxLoading, setBlackboxLoading] = useState(false);
+
+  const blackboxMissionId =
+    telemetry.mission_id ??
+    systemStatus.active_mission_id ??
+    (missions.length > 0 ? missions[0].id : null);
+
+  const loadBlackboxSummary = useCallback(async (id: number | null) => {
+    if (id === null) {
+      setBlackboxSummary(null);
+      return;
+    }
+    setBlackboxLoading(true);
+    try {
+      const summary = await api.getMissionBlackbox(id);
+      setBlackboxSummary(summary);
+    } catch {
+      // Keep last known summary or empty state when endpoint/mission not yet populated
+      setBlackboxSummary((prev) => (prev && prev.mission_id === id ? prev : null));
+    } finally {
+      setBlackboxLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadBlackboxSummary(blackboxMissionId);
+    if (blackboxMissionId === null) return;
+    const t = window.setInterval(() => {
+      void loadBlackboxSummary(blackboxMissionId);
+    }, 3500);
+    return () => window.clearInterval(t);
+  }, [blackboxMissionId, loadBlackboxSummary]);
 
   useEffect(() => {
     setChuteDraft(Math.round(telemetry.robot.chute_angle_deg));
@@ -154,6 +212,37 @@ export const ActiveOperationView: React.FC = () => {
   }, [keyboardArmed, sendTeleop]);
 
   const occlusion = Math.round(telemetry.resources.sensor_occlusion_pct);
+  const watchdogOk = telemetry.robot.watchdog_ok;
+  const watchdogAgeMs = Math.round(telemetry.robot.watchdog_age_ms);
+  const wheelSlipPct = Math.max(0, Math.min(100, telemetry.robot.wheel_slip_pct));
+  const cvBackendRaw =
+    telemetry.cv.backend_active ||
+    telemetry.cv.engine ||
+    systemStatus.cv_backend_active ||
+    'opencv_pixel_v1';
+  const isOnnxActive = cvBackendRaw.toLowerCase().includes('onnx');
+
+  const isViewingActiveMission =
+    blackboxMissionId !== null &&
+    (blackboxMissionId === telemetry.mission_id ||
+      blackboxMissionId === systemStatus.active_mission_id);
+  const liveBlackboxFrames = isViewingActiveMission
+    ? Math.max(telemetry.robot.blackbox_frames, systemStatus.blackbox_frames)
+    : 0;
+  const totalBlackboxFrames = Math.max(
+    liveBlackboxFrames,
+    blackboxSummary?.total_frames ?? 0
+  );
+  const blackboxDownloadReady =
+    blackboxMissionId !== null &&
+    Boolean(blackboxSummary?.exists || totalBlackboxFrames > 0);
+  const blackboxDownloadUrl =
+    blackboxMissionId !== null
+      ? blackboxSummary?.download_url || api.getMissionBlackboxDownloadUrl(blackboxMissionId)
+      : '';
+  const safetyCountsEntries = Object.entries(
+    blackboxSummary?.safety_event_counts ?? {}
+  ).filter(([, count]) => count > 0);
 
   return (
     <div className="space-y-4">
@@ -237,35 +326,231 @@ export const ActiveOperationView: React.FC = () => {
         <div className="xl:col-span-7 space-y-3">
           <CameraFeed />
 
-          {/* CV & Coverage Telemetry Strip */}
-          <div className="scada-card rounded-xl p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
-              <div className="text-[10px] text-slate-400">Оценка чистоты CV</div>
-              <div className="font-mono-num text-base font-bold text-emerald-300 mt-0.5">
-                {Math.round(telemetry.cv.last_cleanliness_score)}%
+          {/* CV & Sim-to-Real Telemetry Strip */}
+          <div className="scada-card rounded-xl p-3.5 space-y-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Оценка чистоты CV</div>
+                <div className="font-mono-num text-base font-bold text-emerald-300 mt-0.5">
+                  {Math.round(telemetry.cv.last_cleanliness_score)}%
+                </div>
+              </div>
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Залепление оптики</div>
+                <div
+                  className={`font-mono-num text-base font-bold mt-0.5 ${
+                    occlusion >= 45 ? 'text-rose-400' : occlusion >= 25 ? 'text-amber-300' : 'text-cyan-300'
+                  }`}
+                >
+                  {occlusion}%
+                </div>
+              </div>
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Время кадра CV</div>
+                <div className="font-mono-num text-base font-bold text-slate-100 mt-0.5">
+                  {telemetry.cv.processing_ms.toFixed(1)} мс
+                </div>
+              </div>
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-400">Детекций в кадре</div>
+                <div className="font-mono-num text-base font-bold text-violet-300 mt-0.5">
+                  {telemetry.cv.active_detections}
+                </div>
               </div>
             </div>
-            <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
-              <div className="text-[10px] text-slate-400">Залепление оптики</div>
+
+            {/* Sim-to-Real Safety & Diagnostics Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1 border-t border-slate-800/80">
+              {/* Watchdog 0.5s */}
               <div
-                className={`font-mono-num text-base font-bold mt-0.5 ${
-                  occlusion >= 45 ? 'text-rose-400' : occlusion >= 25 ? 'text-amber-300' : 'text-cyan-300'
+                className={`rounded-lg px-3 py-2 border flex items-center justify-between gap-2 ${
+                  watchdogOk
+                    ? 'bg-[#0A1120] border-slate-800'
+                    : 'bg-red-950/50 border-red-500/60'
                 }`}
               >
-                {occlusion}%
+                <div className="min-w-0">
+                  <div className="text-[10px] text-slate-400 flex items-center gap-1">
+                    {watchdogOk ? (
+                      <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
+                    ) : (
+                      <ShieldOff className="w-3 h-3 text-red-400 shrink-0 animate-pulse" />
+                    )}
+                    <span>Watchdog 0.5 с</span>
+                  </div>
+                  <div
+                    className={`font-mono-num text-xs font-bold mt-0.5 ${
+                      watchdogOk ? 'text-emerald-300' : 'text-red-300 animate-pulse'
+                    }`}
+                  >
+                    {watchdogOk
+                      ? `OK · ${watchdogAgeMs} мс`
+                      : `STOP · ${watchdogAgeMs >= 500 ? `${watchdogAgeMs} мс` : '>500 мс'}`}
+                  </div>
+                </div>
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    watchdogOk ? 'bg-emerald-400' : 'bg-red-500 animate-ping'
+                  }`}
+                />
+              </div>
+
+              {/* 4WD Wheel Slip */}
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400">
+                  <span className="inline-flex items-center gap-1">
+                    <Gauge className="w-3 h-3 text-cyan-400 shrink-0" />
+                    <span>Пробуксовка 4WD</span>
+                  </span>
+                  <span
+                    className={`font-mono-num text-xs font-bold ${
+                      wheelSlipPct > 25
+                        ? 'text-red-300'
+                        : wheelSlipPct > 15
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                    }`}
+                  >
+                    {wheelSlipPct.toFixed(1)}%
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-200 ${
+                      wheelSlipPct > 25
+                        ? 'bg-red-500'
+                        : wheelSlipPct > 15
+                          ? 'bg-amber-400'
+                          : 'bg-cyan-400'
+                    }`}
+                    style={{ width: `${Math.min(100, (wheelSlipPct / 45) * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              {/* Active CV Engine */}
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10px] text-slate-400 flex items-center gap-1">
+                    <Cpu className="w-3 h-3 text-violet-400 shrink-0" />
+                    <span>CV-движок</span>
+                  </div>
+                  <div
+                    className={`text-xs font-bold mt-0.5 ${
+                      isOnnxActive ? 'text-violet-200' : 'text-cyan-200'
+                    }`}
+                  >
+                    {isOnnxActive ? 'ONNX YOLO' : 'OpenCV CPU'}
+                  </div>
+                </div>
+                <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-400 truncate max-w-[96px]">
+                  {cvBackendRaw}
+                </span>
               </div>
             </div>
-            <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
-              <div className="text-[10px] text-slate-400">Время кадра CV</div>
-              <div className="font-mono-num text-base font-bold text-slate-100 mt-0.5">
-                {telemetry.cv.processing_ms.toFixed(1)} мс
+          </div>
+
+          {/* Mission Blackbox Card («Чёрный ящик миссии») */}
+          <div className="scada-card rounded-xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                <FileJson className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                    Чёрный ящик миссии
+                  </h2>
+                  <div className="text-[10px] text-slate-400 font-mono">
+                    {blackboxMissionId !== null
+                      ? `Миссия #${blackboxMissionId} · ${blackboxSummary?.file_name ?? `mission_${blackboxMissionId}.jsonl`}`
+                      : 'Активная или последняя миссия не найдена'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {blackboxMissionId !== null && (
+                  <button
+                    type="button"
+                    disabled={blackboxLoading}
+                    onClick={() => void loadBlackboxSummary(blackboxMissionId)}
+                    title="Обновить сводку чёрного ящика"
+                    className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-slate-300"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${blackboxLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+
+                {blackboxDownloadReady ? (
+                  <a
+                    href={blackboxDownloadUrl}
+                    download={blackboxSummary?.file_name ?? `mission_${blackboxMissionId}.jsonl`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/45 text-cyan-100 text-xs font-semibold transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Скачать blackbox.jsonl</span>
+                  </a>
+                ) : (
+                  <button
+                    type="button"
+                    disabled
+                    title="Нет записанных кадров чёрного ящика — запустите миссию уборки"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-500 text-xs font-semibold cursor-not-allowed"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Скачать blackbox.jsonl</span>
+                  </button>
+                )}
               </div>
             </div>
-            <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-3 py-2">
-              <div className="text-[10px] text-slate-400">Детекций в кадре</div>
-              <div className="font-mono-num text-base font-bold text-violet-300 mt-0.5">
-                {telemetry.cv.active_detections}
+
+            <div className="grid grid-cols-3 gap-2">
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-2.5 py-1.5">
+                <div className="text-[10px] text-slate-400">Записано кадров</div>
+                <div className="font-mono-num text-sm font-bold text-slate-100 mt-0.5">
+                  {totalBlackboxFrames}
+                </div>
               </div>
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-2.5 py-1.5">
+                <div className="text-[10px] text-slate-400">Событий безопасности</div>
+                <div
+                  className={`font-mono-num text-sm font-bold mt-0.5 ${
+                    (blackboxSummary?.safety_events_count ?? 0) > 0
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                  }`}
+                >
+                  {blackboxSummary?.safety_events_count ?? 0}
+                </div>
+              </div>
+              <div className="rounded-lg bg-[#0A1120] border border-slate-800 px-2.5 py-1.5">
+                <div className="text-[10px] text-slate-400">Размер NDJSON</div>
+                <div className="font-mono-num text-sm font-bold text-cyan-200 mt-0.5">
+                  {formatBytes(blackboxSummary?.size_bytes ?? 0)}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] pt-0.5">
+              {safetyCountsEntries.length > 0 ? (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {safetyCountsEntries.map(([kind, count]) => (
+                    <span
+                      key={kind}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-200 font-mono-num"
+                    >
+                      <Activity className="w-2.5 h-2.5" />
+                      <span>{SAFETY_EVENT_LABELS[kind] ?? kind}:</span>
+                      <strong>{count}</strong>
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-slate-500">
+                  {blackboxDownloadReady
+                    ? 'Событий безопасности в журнале не зафиксировано (5 Гц телеметрия активна).'
+                    : 'Запись 5 Гц телеметрии и событий безопасности начнётся автоматически при запуске миссии.'}
+                </span>
+              )}
             </div>
           </div>
         </div>

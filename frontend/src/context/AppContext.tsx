@@ -1,13 +1,16 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { api, createEventsSocket, createTelemetrySocket } from '../api/client';
 import {
+  CAMERA_ROLE_META,
   FALLBACK_DEMO_SCENARIOS,
   FALLBACK_MAPS,
+  INITIAL_SERVICES_STATUS,
   LIGHTING_META,
 } from '../constants/cleaner';
 import type {
   AdapterMode,
   AttachmentType,
+  CameraRole,
   CleaningMode,
   DemoScenario,
   IncidentRecord,
@@ -17,6 +20,8 @@ import type {
   MissionRecord,
   NavEngine,
   NavView,
+  ServiceName,
+  ServicesStatusResponse,
   SiteId,
   SystemEvent,
   SystemStatus,
@@ -55,6 +60,12 @@ const INITIAL_STATUS: SystemStatus = {
   chute_safety_override: false,
   pedestrians: [],
   deep_snow_hazards: [],
+  active_camera: 'front',
+  watchdog_ok: true,
+  watchdog_age_ms: 0,
+  wheel_slip_pct: 0,
+  blackbox_frames: 0,
+  cv_backend_active: 'opencv_pixel_v1',
 };
 
 const INITIAL_TELEMETRY: TelemetryFrame = {
@@ -102,6 +113,11 @@ const INITIAL_TELEMETRY: TelemetryFrame = {
     nav2_wsl_connected: false,
     pedestrians: [],
     deep_snow_hazards: [],
+    active_camera: 'front',
+    watchdog_ok: true,
+    watchdog_age_ms: 0,
+    wheel_slip_pct: 0,
+    blackbox_frames: 0,
   },
   resources: {
     battery_pct: 94.0,
@@ -132,6 +148,8 @@ const INITIAL_TELEMETRY: TelemetryFrame = {
     sensor_occlusion_pct: 0,
     processing_ms: 21.0,
     active_detections: 0,
+    engine: 'opencv_pixel_v1',
+    backend_active: 'opencv_pixel_v1',
   },
 };
 
@@ -154,6 +172,10 @@ interface AppContextValue {
   activeSiteId: SiteId;
   activeAttachment: AttachmentType;
   activeLighting: LightingPreset;
+  activeCamera: CameraRole;
+  servicesStatus: ServicesStatusResponse;
+  servicesPanelOpen: boolean;
+  setServicesPanelOpen: (open: boolean) => void;
   mapData: MapData;
   zones: ZoneConfig[];
   missions: MissionRecord[];
@@ -164,6 +186,7 @@ interface AppContextValue {
   // Actions
   refreshAll: (siteOverride?: SiteId) => Promise<void>;
   refreshStatus: () => Promise<void>;
+  refreshServices: () => Promise<void>;
   refreshMap: (siteOverride?: SiteId) => Promise<void>;
   refreshZones: (siteOverride?: SiteId) => Promise<void>;
   refreshMissions: () => Promise<void>;
@@ -175,6 +198,9 @@ interface AppContextValue {
   switchMode: (mode: AdapterMode) => Promise<void>;
   switchLighting: (lighting: LightingPreset) => Promise<void>;
   switchNavEngine: (navEngine: NavEngine) => Promise<void>;
+  switchCamera: (camera: CameraRole) => Promise<void>;
+  startLocalService: (service: ServiceName) => Promise<void>;
+  stopLocalService: (service: ServiceName) => Promise<void>;
   triggerEstop: () => Promise<void>;
   clearEstop: () => Promise<void>;
   toggleSensorHeater: (enabled: boolean) => Promise<void>;
@@ -192,6 +218,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus>(INITIAL_STATUS);
   const [telemetry, setTelemetry] = useState<TelemetryFrame>(INITIAL_TELEMETRY);
+  const [servicesStatus, setServicesStatus] = useState<ServicesStatusResponse>(
+    INITIAL_SERVICES_STATUS
+  );
+  const [servicesPanelOpen, setServicesPanelOpen] = useState(false);
+  const [activeCamera, setActiveCameraState] = useState<CameraRole>('front');
   const [wsTelemetryConnected, setWsTelemetryConnected] = useState(false);
   const [wsEventsConnected, setWsEventsConnected] = useState(false);
 
@@ -206,6 +237,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const lastTelemetrySiteRef = useRef<SiteId>('street_plaza');
   const lastMissionStateRef = useRef<string>('idle');
   const lastClearedTargetsRef = useRef<number>(0);
+  const lastBackendCameraRef = useRef<CameraRole>('front');
+  const cameraSwitchGuardUntilRef = useRef<number>(0);
 
   const activeSiteId: SiteId = systemStatus.active_site_id;
   const activeAttachment: AttachmentType = systemStatus.active_attachment_type;
@@ -261,6 +294,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const prevSite = activeSiteRef.current;
       activeSiteRef.current = st.active_site_id;
       setSystemStatus(st);
+      if (
+        st.active_camera !== lastBackendCameraRef.current &&
+        Date.now() >= cameraSwitchGuardUntilRef.current
+      ) {
+        lastBackendCameraRef.current = st.active_camera;
+        setActiveCameraState(st.active_camera);
+      }
       if (prevSite !== st.active_site_id) {
         void refreshMap(st.active_site_id);
         void refreshZones(st.active_site_id);
@@ -269,6 +309,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSystemStatus((prev) => ({ ...prev, ok: false, backend_ready: false }));
     }
   }, [refreshMap, refreshZones]);
+
+  const refreshServices = useCallback(async () => {
+    try {
+      const svcs = await api.getServicesStatus();
+      setServicesStatus(svcs);
+    } catch {
+      // keep existing services state offline
+    }
+  }, []);
 
   const refreshMissions = useCallback(async () => {
     try {
@@ -314,6 +363,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         refreshMissions(),
         refreshIncidents(),
         refreshEvents(),
+        refreshServices(),
         api
           .getDemoScenarios()
           .then((list) => {
@@ -322,7 +372,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           .catch(() => {}),
       ]);
     },
-    [refreshEvents, refreshIncidents, refreshMap, refreshMissions, refreshZones]
+    [refreshEvents, refreshIncidents, refreshMap, refreshMissions, refreshServices, refreshZones]
   );
 
   // Initial load & periodic sync
@@ -342,11 +392,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [refreshAll, refreshIncidents, refreshMap, refreshMissions, refreshStatus]);
 
+  // Poll local services status faster while the Services panel is open (and gently in background)
+  useEffect(() => {
+    if (servicesPanelOpen) {
+      void refreshServices();
+    }
+    const intervalMs = servicesPanelOpen ? 2000 : 6000;
+    const t = window.setInterval(() => {
+      void refreshServices();
+    }, intervalMs);
+    return () => window.clearInterval(t);
+  }, [refreshServices, servicesPanelOpen]);
+
   // WebSockets (10 Hz telemetry + live events)
   useEffect(() => {
     const telemetrySocket = createTelemetrySocket(
       (frame) => {
         setTelemetry(frame);
+        if (
+          frame.robot.active_camera !== lastBackendCameraRef.current &&
+          Date.now() >= cameraSwitchGuardUntilRef.current
+        ) {
+          lastBackendCameraRef.current = frame.robot.active_camera;
+          setActiveCameraState(frame.robot.active_camera);
+        }
         if (frame.site_id !== lastTelemetrySiteRef.current) {
           lastTelemetrySiteRef.current = frame.site_id;
           activeSiteRef.current = frame.site_id;
@@ -565,6 +634,91 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushToast, refreshStatus]
   );
 
+  const switchCamera = useCallback(
+    async (camera: CameraRole) => {
+      cameraSwitchGuardUntilRef.current = Date.now() + 1800;
+      lastBackendCameraRef.current = camera;
+      setActiveCameraState(camera);
+      setTelemetry((prev) => ({
+        ...prev,
+        robot: { ...prev.robot, active_camera: camera },
+      }));
+      setSystemStatus((prev) => ({ ...prev, active_camera: camera }));
+      try {
+        const res = await api.setActiveCamera(camera);
+        if (res.active_camera) {
+          lastBackendCameraRef.current = res.active_camera;
+          setActiveCameraState(res.active_camera);
+        }
+      } catch (err) {
+        pushToast({
+          type: 'warning',
+          title: `Локальный вид: ${CAMERA_ROLE_META[camera].ru}`,
+          detail: err instanceof Error ? err.message : 'Сервер камер недоступен',
+        });
+      }
+    },
+    [pushToast]
+  );
+
+  const startLocalService = useCallback(
+    async (service: ServiceName) => {
+      try {
+        const res = await api.startService(service);
+        await Promise.allSettled([refreshServices(), refreshStatus()]);
+        const label = servicesStatus.services[service]?.label ?? service;
+        if (res.ok === false) {
+          pushToast({
+            type: 'warning',
+            title: `Служба «${label}» не запущена`,
+            detail: res.error || res.message || 'Запуск отклонён оркестратором',
+          });
+        } else {
+          pushToast({
+            type: 'success',
+            title: `Запуск службы: ${label}`,
+            detail:
+              res.message ||
+              (service === 'isaac_sim'
+                ? 'Ожидание :8227 — переключение в Isaac 3D выполнится автоматически.'
+                : service === 'wsl_nav2'
+                  ? 'Ожидание UDP-моста Nav2 — автоподхват активен.'
+                  : 'Окно RViz2 (Domain 47) запускается в WSL2.'),
+          });
+        }
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'Ошибка запуска службы',
+          detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+        });
+      }
+    },
+    [pushToast, refreshServices, refreshStatus, servicesStatus.services]
+  );
+
+  const stopLocalService = useCallback(
+    async (service: ServiceName) => {
+      try {
+        const res = await api.stopService(service);
+        await Promise.allSettled([refreshServices(), refreshStatus()]);
+        const label = servicesStatus.services[service]?.label ?? service;
+        pushToast({
+          type: res.ok === false ? 'warning' : 'info',
+          title: `Остановка службы: ${label}`,
+          detail: res.message || res.error || 'Команда остановки передана оркестратору.',
+        });
+      } catch (err) {
+        pushToast({
+          type: 'error',
+          title: 'Ошибка остановки службы',
+          detail: err instanceof Error ? err.message : 'Нет ответа от сервера',
+        });
+      }
+    },
+    [pushToast, refreshServices, refreshStatus, servicesStatus.services]
+  );
+
   const triggerEstop = useCallback(async () => {
     try {
       if (telemetry.mission_id) {
@@ -716,6 +870,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activeSiteId,
       activeAttachment,
       activeLighting,
+      activeCamera,
+      servicesStatus,
+      servicesPanelOpen,
+      setServicesPanelOpen,
       mapData,
       zones,
       missions,
@@ -724,6 +882,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       demoScenarios,
       refreshAll,
       refreshStatus,
+      refreshServices,
       refreshMap,
       refreshZones,
       refreshMissions,
@@ -734,6 +893,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       switchMode,
       switchLighting,
       switchNavEngine,
+      switchCamera,
+      startLocalService,
+      stopLocalService,
       triggerEstop,
       clearEstop,
       toggleSensorHeater,
@@ -742,6 +904,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }),
     [
       activeAttachment,
+      activeCamera,
       activeLighting,
       activeSiteId,
       activeView,
@@ -761,10 +924,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       refreshIncidents,
       refreshMap,
       refreshMissions,
+      refreshServices,
       refreshStatus,
       refreshZones,
+      servicesPanelOpen,
+      servicesStatus,
+      startLocalService,
       startQuickMission,
+      stopLocalService,
       switchAttachment,
+      switchCamera,
       switchLighting,
       switchMode,
       switchNavEngine,

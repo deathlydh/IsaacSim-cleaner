@@ -1,16 +1,28 @@
 """Comprehensive unit tests for pixel-only CV pipeline, occlusion detection, and scene simulator."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
 
 from cv.annotator import annotate_frame
-from cv.backends import DebrisDetectorBackend, OnnxYoloDebrisBackend, OpenCVDebrisBackend
-from cv.pipeline import analyze_floor_frame, compare_before_after
+from cv.backends import (
+    DebrisDetectorBackend,
+    OnnxYoloDebrisBackend,
+    OpenCVDebrisBackend,
+    discover_onnx_model_path,
+)
+from cv.pipeline import (
+    analyze_floor_frame,
+    compare_before_after,
+    create_default_backend,
+    get_active_cv_backend_name,
+)
 from sim.debris_simulator import DebrisSceneSimulator
 
 
@@ -238,15 +250,184 @@ class CvPipelineTest(unittest.TestCase):
         self.assertEqual(decoded[0]["kind"], "wet_hazard")
         self.assertTrue(decoded[0]["avoid_contact"])
 
-        # Fallback execution through analyze_floor_frame
+        # Fallback execution through analyze_floor_frame reports honest opencv_pixel_v1 metadata
+        raw_detect = backend.detect(frame, site_id="campus_hall")
+        self.assertEqual(raw_detect["engine"], "opencv_pixel_v1")
+        self.assertEqual(raw_detect["backend_name"], "opencv_pixel_v1")
+        self.assertEqual(raw_detect["cv_backend_active"], "opencv_pixel_v1")
+        self.assertIsInstance(raw_detect["inference_ms"], float)
+        self.assertGreaterEqual(raw_detect["inference_ms"], 0.0)
+
         res = analyze_floor_frame(frame, site_id="campus_hall", backend=backend)
-        self.assertEqual(res["engine"], "onnx_yolo_fallback_opencv")
+        self.assertEqual(res["engine"], "opencv_pixel_v1")
+        self.assertEqual(res["frame_quality"]["backend_name"], "opencv_pixel_v1")
+        self.assertEqual(res["frame_quality"]["cv_backend_active"], "opencv_pixel_v1")
+        self.assertGreaterEqual(res["frame_quality"]["inference_ms"], 0.0)
         self.assertIn("wet_hazard", [d["kind"] for d in res["detections"]])
 
         # Strict mode without fallback raises RuntimeError
         strict = OnnxYoloDebrisBackend(model_path="nonexistent_model.onnx", fallback_to_opencv=False)
         with self.assertRaises(RuntimeError):
             strict.detect(frame, site_id="campus_hall")
+
+    def test_onnx_yolo_letterbox_preprocess_math(self) -> None:
+        backend = OnnxYoloDebrisBackend(model_path="nonexistent.onnx", input_size=(640, 640))
+
+        # Landscape 1280x720 -> scale 0.5, resized 640x360, pad_x=0, pad_y=140
+        landscape = np.full((720, 1280, 3), 255, dtype=np.uint8)
+        tensor, scale, (pad_x, pad_y) = backend.preprocess(landscape)
+        self.assertEqual(tensor.shape, (1, 3, 640, 640))
+        self.assertEqual(tensor.dtype, np.float32)
+        self.assertAlmostEqual(scale, 0.5, places=5)
+        self.assertEqual((pad_x, pad_y), (0, 140))
+        self.assertGreaterEqual(float(tensor.min()), 0.0)
+        self.assertLessEqual(float(tensor.max()), 1.0)
+        # Top & bottom letterbox borders filled with 114 / 255
+        self.assertAlmostEqual(float(tensor[0, 0, 10, 320]), 114.0 / 255.0, places=3)
+        self.assertAlmostEqual(float(tensor[0, 0, 630, 320]), 114.0 / 255.0, places=3)
+        # Active center region is 1.0
+        self.assertAlmostEqual(float(tensor[0, 0, 320, 320]), 1.0, places=3)
+
+        # Portrait 640x320 (H=640, W=320) -> scale 1.0, pad_x=160, pad_y=0
+        portrait = np.full((640, 320, 3), 200, dtype=np.uint8)
+        tensor_p, scale_p, (px_p, py_p) = backend.preprocess(portrait)
+        self.assertEqual(tensor_p.shape, (1, 3, 640, 640))
+        self.assertAlmostEqual(scale_p, 1.0, places=5)
+        self.assertEqual((px_p, py_p), (160, 0))
+        self.assertAlmostEqual(float(tensor_p[0, 0, 320, 10]), 114.0 / 255.0, places=3)
+
+    def test_onnx_yolo_postprocess_coco_84_and_nms(self) -> None:
+        backend = OnnxYoloDebrisBackend(
+            model_path="nonexistent.onnx",
+            conf_threshold=0.35,
+            iou_threshold=0.45,
+        )
+        # Scale=0.5, pad=(0, 140) corresponding to 1280x720
+        scale = 0.5
+        pad = (0, 140)
+        orig_shape = (720, 1280)
+
+        # 5 predictions in YOLOv8/YOLO11 [1, 84, N] format:
+        # 0: COCO person (class 0) high conf 0.92
+        # 1: Duplicate overlapping person (class 0) lower conf 0.71 -> MUST be suppressed by NMS
+        # 2: COCO bench (class 13) conf 0.85 -> large_obstacle / cone_obstacle
+        # 3: COCO bottle (class 39) conf 0.78 -> dry_trash / debris
+        # 4: Below threshold person conf 0.15 -> filtered out
+        raw = np.zeros((1, 84, 5), dtype=np.float32)
+        raw[0, 0:4, 0] = [160.0, 320.0, 80.0, 180.0]
+        raw[0, 4 + 0, 0] = 0.92
+
+        raw[0, 0:4, 1] = [164.0, 322.0, 82.0, 178.0]
+        raw[0, 4 + 0, 1] = 0.71
+
+        raw[0, 0:4, 2] = [480.0, 360.0, 140.0, 70.0]
+        raw[0, 4 + 13, 2] = 0.85
+
+        raw[0, 0:4, 3] = [320.0, 440.0, 28.0, 46.0]
+        raw[0, 4 + 39, 3] = 0.78
+
+        raw[0, 0:4, 4] = [560.0, 260.0, 40.0, 80.0]
+        raw[0, 4 + 0, 4] = 0.15
+
+        decoded = backend.postprocess(raw, scale, pad, orig_shape)
+        self.assertEqual(len(decoded), 3, f"Expected 3 boxes after NMS, got {decoded}")
+
+        by_coco = {d["coco_class"]: d for d in decoded}
+        self.assertIn("person", by_coco)
+        self.assertIn("bench", by_coco)
+        self.assertIn("bottle", by_coco)
+
+        person = by_coco["person"]
+        self.assertEqual(person["kind"], "large_obstacle")
+        self.assertTrue(person["avoid_contact"])
+        self.assertEqual(person["semantic_category"], "person")
+        self.assertEqual(person["label_ru"], "Пешеход (ONNX)")
+        self.assertAlmostEqual(person["confidence"], 0.92, places=2)
+        # Unpadded coords: x1=(160-40)/0.5=240, y1=(320-90-140)/0.5=180, x2=400, y2=540
+        self.assertEqual(person["bbox"], [240, 180, 400, 540])
+
+        bench = by_coco["bench"]
+        self.assertEqual(bench["kind"], "large_obstacle")
+        self.assertTrue(bench["avoid_contact"])
+        self.assertEqual(bench["semantic_category"], "cone_obstacle")
+
+        bottle = by_coco["bottle"]
+        self.assertEqual(bottle["kind"], "dry_trash")
+        self.assertFalse(bottle["avoid_contact"])
+        self.assertEqual(bottle["semantic_category"], "debris")
+
+        # Also verify transposed [1, N, 84] layout yields identical count & classes
+        decoded_t = backend.postprocess(np.transpose(raw, (0, 2, 1)), scale, pad, orig_shape)
+        self.assertEqual(len(decoded_t), 3)
+        self.assertEqual({d["coco_class"] for d in decoded_t}, {"person", "bench", "bottle"})
+
+    def test_onnx_yolo_postprocess_end_to_end_6col_and_mock_session(self) -> None:
+        backend = OnnxYoloDebrisBackend(
+            model_path="nonexistent.onnx",
+            conf_threshold=0.35,
+            iou_threshold=0.45,
+        )
+        scale = 0.5
+        pad = (0, 140)
+        orig_shape = (720, 1280)
+
+        # End-to-end NMS exported YOLO [1, N, 6]: [x1, y1, x2, y2, conf, class_id]
+        raw_e2e = np.array(
+            [
+                [
+                    [100.0, 200.0, 220.0, 420.0, 0.94, 0.0],   # person
+                    [360.0, 300.0, 440.0, 420.0, 0.81, 10.0],  # fire hydrant -> large_obstacle
+                    [500.0, 380.0, 540.0, 430.0, 0.67, 41.0],  # cup -> dry_trash
+                    [20.0, 200.0, 60.0, 260.0, 0.12, 0.0],     # below conf threshold
+                ]
+            ],
+            dtype=np.float32,
+        )
+        decoded = backend.postprocess(raw_e2e, scale, pad, orig_shape)
+        self.assertEqual(len(decoded), 3)
+        by_coco = {d["coco_class"]: d for d in decoded}
+        self.assertEqual(by_coco["person"]["kind"], "large_obstacle")
+        self.assertEqual(by_coco["person"]["semantic_category"], "person")
+        self.assertTrue(by_coco["person"]["avoid_contact"])
+        self.assertEqual(by_coco["fire hydrant"]["kind"], "large_obstacle")
+        self.assertEqual(by_coco["fire hydrant"]["semantic_category"], "cone_obstacle")
+        self.assertEqual(by_coco["cup"]["kind"], "dry_trash")
+        self.assertFalse(by_coco["cup"]["avoid_contact"])
+
+        # Simulate active ONNX Runtime session without needing real model weights on disk
+        class _FakeInput:
+            name = "images"
+
+        class _FakeSession:
+            def get_inputs(self):
+                return [_FakeInput()]
+
+            def run(self, _out, feeds):
+                self.last_shape = feeds["images"].shape
+                return [raw_e2e]
+
+        fake_sess = _FakeSession()
+        backend._session = fake_sess
+        frame = self.sim.render_frame(site_id="street_plaza", lighting="day", cleaned=True)
+        res = analyze_floor_frame(frame, site_id="street_plaza", backend=backend)
+
+        self.assertEqual(fake_sess.last_shape, (1, 3, 640, 640))
+        self.assertEqual(res["engine"], "onnx_yolo")
+        self.assertEqual(res["frame_quality"]["backend_name"], "onnx_yolo")
+        self.assertEqual(res["frame_quality"]["cv_backend_active"], "onnx_yolo")
+        self.assertGreaterEqual(res["frame_quality"]["inference_ms"], 0.0)
+        self.assertEqual(res["recommended_action"], "bypass_obstacle")
+        self.assertEqual(get_active_cv_backend_name(backend), "onnx_yolo")
+
+    def test_onnx_model_discovery_and_default_backend_helpers(self) -> None:
+        with mock.patch.dict(os.environ, {"CLEANBOT_CV_ONNX_MODEL": "custom/path/yolo11n.onnx"}):
+            discovered = discover_onnx_model_path()
+            self.assertEqual(discovered, Path("custom/path/yolo11n.onnx"))
+
+        with mock.patch.dict(os.environ, {"CLEANBOT_CV_ONNX_MODEL": ""}):
+            default_backend = create_default_backend(model_path="definitely_missing_weights.onnx")
+            self.assertIsInstance(default_backend, OpenCVDebrisBackend)
+            self.assertEqual(get_active_cv_backend_name(default_backend), "opencv_pixel_v1")
 
 
 if __name__ == "__main__":
