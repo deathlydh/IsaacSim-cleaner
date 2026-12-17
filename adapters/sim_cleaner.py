@@ -227,6 +227,14 @@ class SimCleanerConfig:
     site_switch_timeout_s: float = 25.0
     nav_poll_interval_s: float = 0.08
     obstacle_wait_limit_s: float = 8.0
+    static_obstacle_wait_limit_s: float = 1.6
+    stuck_window_s: float = 2.5
+    stuck_min_progress_m: float = 0.08
+    reverse_escape_speed_mps: float = -0.38
+    reverse_escape_duration_s: float = 1.5
+    reverse_escape_distance_m: float = 0.60
+    remembered_obstacle_radius_m: float = 0.85
+    remembered_obstacle_ttl_s: float = 30.0
     watchdog_timeout_s: float = 0.5
     nav2_closed_loop: bool = False
 
@@ -438,6 +446,8 @@ class SimCleanerAdapter(CleanerHAL):
         self._obstacle_xy: tuple[float, float] | None = None
         self._obstacle_wait_elapsed_s: float = 0.0
         self._rerouting: bool = False
+        self._reversing_escape: bool = False
+        self._remembered_obstacles: list[dict[str, Any]] = []
         self._pedestrian_running: bool = False
         self._pedestrian_xy: tuple[float, float] | None = None
         self._crowd_pedestrians: list[dict[str, Any]] = []
@@ -492,6 +502,8 @@ class SimCleanerAdapter(CleanerHAL):
         moving = healthy and (abs(self._vx) > 0.03 or abs(self._wz) > 0.05)
         interlock_ok = bool(
             moving
+            and (not self._reversing_escape)
+            and (self._vx >= -0.05)
             and self._attachment_coupled
             and self._cleaning_mode != CleaningMode.IDLE.value
             and healthy
@@ -798,6 +810,57 @@ class SimCleanerAdapter(CleanerHAL):
                     return True
         return False
 
+    def _prune_remembered_obstacles_unlocked(self, now_mono: float | None = None) -> None:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        if self._remembered_obstacles:
+            self._remembered_obstacles = [
+                rec for rec in self._remembered_obstacles if float(rec.get("expires_at", 0.0)) > now
+            ]
+
+    def _remember_obstacle_unlocked(
+        self,
+        xy: tuple[float, float] | None,
+        *,
+        radius_m: float | None = None,
+        ttl_s: float | None = None,
+        now_mono: float | None = None,
+    ) -> tuple[float, float]:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        self._prune_remembered_obstacles_unlocked(now)
+        eff_rad = max(0.35, float(self.cfg.remembered_obstacle_radius_m if radius_m is None else radius_m))
+        eff_ttl = max(1.0, float(self.cfg.remembered_obstacle_ttl_s if ttl_s is None else ttl_s))
+
+        if xy is None:
+            if self._obstacle_xy is not None:
+                xy = (float(self._obstacle_xy[0]), float(self._obstacle_xy[1]))
+            else:
+                d_est = (
+                    float(self._obstacle_distance_m)
+                    if (self._obstacle_distance_m is not None and 0.25 <= float(self._obstacle_distance_m) <= 2.5)
+                    else 1.0
+                )
+                yaw_r = math.radians(self._pose.yaw_deg)
+                xy = (self._pose.x + d_est * math.cos(yaw_r), self._pose.y + d_est * math.sin(yaw_r))
+
+        ox, oy = round(float(xy[0]), 3), round(float(xy[1]), 3)
+        expires = now + eff_ttl
+        for rec in self._remembered_obstacles:
+            if math.hypot(float(rec["x"]) - ox, float(rec["y"]) - oy) <= 0.45:
+                rec["x"] = ox
+                rec["y"] = oy
+                rec["radius_m"] = max(float(rec["radius_m"]), eff_rad)
+                rec["expires_at"] = max(float(rec["expires_at"]), expires)
+                return (ox, oy)
+        self._remembered_obstacles.append({
+            "x": ox,
+            "y": oy,
+            "radius_m": eff_rad,
+            "expires_at": expires,
+        })
+        if len(self._remembered_obstacles) > 24:
+            self._remembered_obstacles = self._remembered_obstacles[-24:]
+        return (ox, oy)
+
     def _dynamic_obstacles_unlocked(self) -> list[dict[str, Any]]:
         dyn: list[dict[str, Any]] = []
         for t in self._targets:
@@ -816,6 +879,13 @@ class SimCleanerAdapter(CleanerHAL):
                 continue
             if h.get("kind") == "wall" or float(h.get("depth_m", 0.0)) > 0.65:
                 dyn.append({"x": float(h["x"]), "y": float(h["y"]), "radius_m": max(1.25, float(h.get("radius_m", 1.35)) + 0.75)})
+        self._prune_remembered_obstacles_unlocked()
+        for rec in self._remembered_obstacles:
+            dyn.append({
+                "x": float(rec["x"]),
+                "y": float(rec["y"]),
+                "radius_m": float(rec["radius_m"]),
+            })
         if self._obstacle_detected and self._obstacle_xy is not None:
             dyn.append({"x": self._obstacle_xy[0], "y": self._obstacle_xy[1], "radius_m": 0.55})
         return dyn
@@ -1425,6 +1495,8 @@ class SimCleanerAdapter(CleanerHAL):
             self._obstacle_xy = None
             self._obstacle_wait_elapsed_s = 0.0
             self._rerouting = False
+            self._reversing_escape = False
+            self._remembered_obstacles = []
             self._pedestrian_running = False
             self._pedestrian_xy = None
             self._crowd_pedestrians = []
@@ -1679,6 +1751,150 @@ class SimCleanerAdapter(CleanerHAL):
             self._res.step(dt_s, vx=0.0, wz=0.0, cleaning_mode=CleaningMode.IDLE.value, attachment_active=False)
             return self._res.snapshot().sensor_occlusion_pct
 
+    def _has_rear_pedestrian_unlocked(self, max_dist_m: float = 1.4) -> bool:
+        rx, ry, yaw_deg = self._pose.x, self._pose.y, self._pose.yaw_deg
+        for p in self._pedestrians_snapshot_unlocked():
+            if not p.get("active", True):
+                continue
+            px, py = float(p["x"]), float(p["y"])
+            d = math.hypot(px - rx, py - ry)
+            if d < max_dist_m:
+                rel_deg = _wrap_angle_deg(math.degrees(math.atan2(py - ry, px - rx)) - yaw_deg)
+                if abs(rel_deg) >= 90.0 or d < 0.85:
+                    return True
+        return False
+
+    def _plan_detour_waypoints_unlocked(
+        self,
+        goal_xy: tuple[float, float],
+        obs_xy: tuple[float, float] | None = None,
+    ) -> list[tuple[float, float]]:
+        dyn_obs = self._dynamic_obstacles_unlocked()
+        start_xy = (self._pose.x, self._pose.y)
+        waypoints = _simplify_waypoints(
+            self._avoider.plan_path(
+                start_xy,
+                goal_xy,
+                dynamic_obstacles=dyn_obs,
+            )
+        )
+        if len(waypoints) >= 3:
+            return waypoints
+        if obs_xy is not None:
+            seg_dist = _point_to_segment_distance(
+                obs_xy[0], obs_xy[1], start_xy[0], start_xy[1], goal_xy[0], goal_xy[1]
+            )
+            if (not waypoints) or seg_dist < 0.90:
+                dx = obs_xy[0] - start_xy[0]
+                dy = obs_xy[1] - start_xy[1]
+                norm = math.hypot(dx, dy)
+                if norm < 1e-3:
+                    yaw_r = math.radians(self._pose.yaw_deg)
+                    ux, uy = math.cos(yaw_r), math.sin(yaw_r)
+                else:
+                    ux, uy = dx / norm, dy / norm
+                bounds = self._site_cfg.get("bounds_m", {})
+                bx0 = float(bounds.get("x_min", -20.0)) + 1.0
+                bx1 = float(bounds.get("x_max", 20.0)) - 1.0
+                by0 = float(bounds.get("y_min", -14.0)) + 1.0
+                by1 = float(bounds.get("y_max", 14.0)) - 1.0
+                grid = self._avoider.build_occupancy_grid(dyn_obs)
+                best_side: tuple[float, float] | None = None
+                best_score = float("inf")
+                for sign in (1.0, -1.0):
+                    sx = max(bx0, min(bx1, start_xy[0] - uy * sign * 1.45))
+                    sy = max(by0, min(by1, start_xy[1] + ux * sign * 1.45))
+                    gx_c, gy_c = self._avoider._world_to_grid(sx, sy)
+                    blocked_pen = 50.0 if bool(grid[gy_c, gx_c]) else 0.0
+                    score = blocked_pen + math.hypot(goal_xy[0] - sx, goal_xy[1] - sy)
+                    if score < best_score:
+                        best_score = score
+                        best_side = (round(sx, 3), round(sy, 3))
+                if best_side is not None:
+                    return [start_xy, best_side, goal_xy]
+        return waypoints if waypoints else [start_xy, goal_xy]
+
+    def _execute_reverse_escape(
+        self,
+        *,
+        cancel_check: Any = None,
+        timeout_deadline: float | None = None,
+    ) -> str:
+        """Back away ~0.55-0.65 m from a static obstacle with watchdog heartbeats and auger OFF."""
+        with self._lock:
+            if self._estop_active:
+                return "estop"
+            if not self._connected:
+                return "disconnected"
+            if self._has_rear_pedestrian_unlocked(self._safety.pedestrian_stop_distance_m):
+                return "ok"
+            start_x, start_y = self._pose.x, self._pose.y
+            self._reversing_escape = True
+            self._auger_load_pct = 0.0
+            self._last_deck_signature = None
+            self.kit.send_command(
+                "set_cleaning_deck",
+                {
+                    "mode": CleaningMode.IDLE.value,
+                    "active": False,
+                    "chute_angle_deg": self._chute_angle_deg,
+                    "led_color": "amber",
+                },
+            )
+
+        rev_vx = -abs(float(self.cfg.reverse_escape_speed_mps))
+        rev_dur_s = max(0.25, float(self.cfg.reverse_escape_duration_s))
+        rev_target_m = max(0.35, float(self.cfg.reverse_escape_distance_m))
+        hb_sleep = min(0.12, max(0.015, float(self.cfg.nav_poll_interval_s)))
+        t_rev0 = time.monotonic()
+
+        try:
+            while True:
+                if callable(cancel_check):
+                    sig = cancel_check()
+                    if sig in ("cancelled", "paused"):
+                        return str(sig)
+                now_t = time.monotonic()
+                if timeout_deadline is not None and now_t > timeout_deadline:
+                    return "timeout"
+
+                with self._lock:
+                    if self._estop_active:
+                        return "estop"
+                    if not self._connected:
+                        return "disconnected"
+                    if self._has_rear_pedestrian_unlocked(self._safety.pedestrian_stop_distance_m):
+                        break
+                    self._vx = rev_vx
+                    self._wz = 0.0
+                    self._auger_load_pct = 0.0
+                    self._feed_watchdog_unlocked(arm=True)
+                    self.kit.send_command("set_robot_velocity", {"vx": rev_vx, "wz": 0.0})
+                    st_rev = self._refresh_state_from_kit_unlocked()
+                    if st_rev is None:
+                        return "disconnected"
+                    if self._estop_active:
+                        return "estop"
+                    backed_m = math.hypot(self._pose.x - start_x, self._pose.y - start_y)
+                    if backed_m >= rev_target_m:
+                        break
+
+                if (time.monotonic() - t_rev0) >= rev_dur_s:
+                    break
+                time.sleep(hb_sleep)
+            return "ok"
+        finally:
+            with self._lock:
+                self._reversing_escape = False
+                self._vx = 0.0
+                self._wz = 0.0
+                self._auger_load_pct = 0.0
+                self._reset_watchdog_unlocked()
+                if self._connected:
+                    self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+                    self._refresh_state_from_kit_unlocked()
+                    self._last_deck_signature = None
+
     def navigate_to(
         self,
         x: float,
@@ -1761,7 +1977,7 @@ class SimCleanerAdapter(CleanerHAL):
 
         wp_idx = 1 if len(waypoints) > 1 else 0
         reroute_count = 0
-        max_reroutes = 4
+        max_reroutes = 6
         poll_sleep = max(0.005, float(self.cfg.nav_poll_interval_s))
         swept_since_cb = 0.0
         zone_rect = self._zone_rect_unlocked(zone_id)
@@ -1857,6 +2073,9 @@ class SimCleanerAdapter(CleanerHAL):
                     )
 
             last_poll_t = time.monotonic()
+            progress_anchor_xy = (self._pose.x, self._pose.y)
+            progress_anchor_t = last_poll_t
+            last_static_obs_xy: tuple[float, float] | None = None
             paused_for_obstacle = False
             replanned_this_leg = False
             active_drive_speed = leg_speed
@@ -1898,6 +2117,9 @@ class SimCleanerAdapter(CleanerHAL):
                 fire_cb: Callable[[str], None] | None = None
                 fire_mode = self._cleaning_mode
                 leg_done = False
+                trigger_reroute = False
+                reroute_do_reverse = False
+                reroute_obs_xy: tuple[float, float] | None = None
 
                 with self._lock:
                     if self._estop_active:
@@ -2094,10 +2316,64 @@ class SimCleanerAdapter(CleanerHAL):
                                 error_message=str(sup["reason"]),
                             )
 
-                        if sup["action"] == "stop_wait" or drive_status == "obstacle_waiting":
+                        nearest_ped_m = sup.get("nearest_pedestrian_m")
+                        ped_nearby = (nearest_ped_m is not None) and (float(nearest_ped_m) < 2.5)
+                        if ped_nearby:
+                            progress_anchor_xy = (self._pose.x, self._pose.y)
+                            progress_anchor_t = now_t
+                        elif (
+                            math.hypot(self._pose.x - progress_anchor_xy[0], self._pose.y - progress_anchor_xy[1])
+                            >= float(self.cfg.stuck_min_progress_m)
+                        ):
+                            progress_anchor_xy = (self._pose.x, self._pose.y)
+                            progress_anchor_t = now_t
+
+                        if (not ped_nearby) and self._obstacle_xy is not None:
+                            last_static_obs_xy = self._obstacle_xy
+
+                        obstacle_blocked = (sup["action"] == "stop_wait") or (drive_status == "obstacle_waiting")
+                        static_wait_exceeded = (
+                            (not ped_nearby)
+                            and obstacle_blocked
+                            and ((self._obstacle_wait_elapsed_s + dt_step) >= float(self.cfg.static_obstacle_wait_limit_s))
+                        )
+                        progress_stuck = (
+                            (not ped_nearby)
+                            and (dist_wp > arrive_tol)
+                            and ((now_t - progress_anchor_t) >= float(self.cfg.stuck_window_s))
+                        )
+                        need_reroute = (sup["action"] == "reroute") or static_wait_exceeded or progress_stuck
+
+                        # PRIORITY 1: Reroute (+ Reverse Escape for static obstacles) MUST precede stop_wait / obstacle_waiting!
+                        if need_reroute and reroute_count < max_reroutes:
+                            reroute_count += 1
+                            rerouted = True
+                            self._rerouting = True
+                            self._obstacle_wait_elapsed_s = 0.0
+                            paused_for_obstacle = False
+                            trigger_reroute = True
+                            reroute_do_reverse = not ped_nearby
+                            reroute_obs_xy = self._obstacle_xy or last_static_obs_xy
+                            if reroute_do_reverse and reroute_obs_xy is None:
+                                d_est = (
+                                    float(self._obstacle_distance_m)
+                                    if (
+                                        self._obstacle_distance_m is not None
+                                        and 0.25 <= float(self._obstacle_distance_m) <= 2.5
+                                    )
+                                    else 1.0
+                                )
+                                yaw_r = math.radians(self._pose.yaw_deg)
+                                reroute_obs_xy = (
+                                    self._pose.x + d_est * math.cos(yaw_r),
+                                    self._pose.y + d_est * math.sin(yaw_r),
+                                )
+                        elif obstacle_blocked:
                             if not paused_for_obstacle:
-                                self._pedestrian_stop_events += 1
-                                self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+                                if ped_nearby:
+                                    self._pedestrian_stop_events += 1
+                                if ped_nearby or drive_status != "obstacle_waiting":
+                                    self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
                                 self._vx = 0.0
                                 self._wz = 0.0
                                 self._auger_load_pct = 0.0
@@ -2107,27 +2383,9 @@ class SimCleanerAdapter(CleanerHAL):
                             self._obstacle_wait_elapsed_s += dt_step
                             if int(sup.get("crowd_in_zone", 0)) >= self._safety.crowd_defer_count:
                                 self._crowd_block_elapsed_s += dt_step
-                        elif sup["action"] == "reroute" and reroute_count < max_reroutes:
-                            reroute_count += 1
-                            rerouted = True
-                            self._rerouting = True
-                            self._obstacle_wait_elapsed_s = 0.0
-                            paused_for_obstacle = False
-                            waypoints = _simplify_waypoints(
-                                self._avoider.plan_path(
-                                    (self._pose.x, self._pose.y),
-                                    goal_xy,
-                                    dynamic_obstacles=self._dynamic_obstacles_unlocked(),
-                                )
-                            )
-                            if not waypoints:
-                                waypoints = [(self._pose.x, self._pose.y), goal_xy]
-                            self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
-                            wp_idx = 1 if len(waypoints) > 1 else 0
-                            replanned_this_leg = True
-                            leg_done = True
                         else:
-                            self._obstacle_wait_elapsed_s = 0.0
+                            if moved_m >= 0.025 or (not paused_for_obstacle and not self._obstacle_detected):
+                                self._obstacle_wait_elapsed_s = 0.0
                             if int(sup.get("crowd_in_zone", 0)) >= self._safety.crowd_defer_count:
                                 self._crowd_block_elapsed_s += dt_step
                             else:
@@ -2169,6 +2427,63 @@ class SimCleanerAdapter(CleanerHAL):
                                 active_drive_speed = desired_speed
                                 drive_params["max_speed_mps"] = active_drive_speed
                                 self.kit.send_command("drive_to_pose", drive_params)
+
+                if trigger_reroute:
+                    if reroute_do_reverse:
+                        rev_status = self._execute_reverse_escape(
+                            cancel_check=cancel_check,
+                            timeout_deadline=t0 + float(timeout_s),
+                        )
+                        if rev_status == "cancelled":
+                            self.stop()
+                            return NavigationResult(
+                                status="cancelled",
+                                final_pose=self.get_telemetry().pose,
+                                duration_s=round(time.monotonic() - t0, 3),
+                                rerouted=rerouted,
+                                cleared_target_ids=cleared_ids,
+                            )
+                        if rev_status == "paused":
+                            self.stop()
+                            return NavigationResult(
+                                status="paused",
+                                final_pose=self.get_telemetry().pose,
+                                duration_s=round(time.monotonic() - t0, 3),
+                                rerouted=rerouted,
+                                cleared_target_ids=cleared_ids,
+                            )
+                        if rev_status == "estop":
+                            return NavigationResult(
+                                status="estop",
+                                final_pose=self.get_telemetry().pose,
+                                duration_s=round(time.monotonic() - t0, 3),
+                                rerouted=rerouted,
+                                cleared_target_ids=cleared_ids,
+                                error_code="ESTOP_ACTIVE",
+                            )
+                        if rev_status == "disconnected":
+                            return NavigationResult(
+                                status="failed",
+                                final_pose=self.get_telemetry().pose,
+                                duration_s=round(time.monotonic() - t0, 3),
+                                rerouted=rerouted,
+                                cleared_target_ids=cleared_ids,
+                                error_code="KIT_DISCONNECTED",
+                                error_message="Потеряна связь с Isaac Sim (:8227)",
+                            )
+                    with self._lock:
+                        recorded_obs = None
+                        if reroute_do_reverse:
+                            recorded_obs = self._remember_obstacle_unlocked(
+                                reroute_obs_xy,
+                                radius_m=self.cfg.remembered_obstacle_radius_m,
+                                ttl_s=self.cfg.remembered_obstacle_ttl_s,
+                            )
+                        waypoints = self._plan_detour_waypoints_unlocked(goal_xy, recorded_obs)
+                        self._active_path = [[round(px, 3), round(py, 3)] for px, py in waypoints]
+                        wp_idx = 1 if len(waypoints) > 1 else 0
+                        replanned_this_leg = True
+                        leg_done = True
 
                 if fire_cb is not None:
                     try:
@@ -2459,6 +2774,8 @@ class SimCleanerAdapter(CleanerHAL):
             self._deep_snow_hazards = []
             self._deep_snow_mode = "normal"
             self._auger_load_pct = 0.0
+            self._reversing_escape = False
+            self._remembered_obstacles = []
             self._res.set_drain_multiplier(1.0)
             self._res.set_sensor_occlusion(0.0, heater_blocked=False)
             self._res.set_sensor_heater(False)

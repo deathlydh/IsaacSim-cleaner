@@ -137,9 +137,11 @@ class CoveragePlannerTest(unittest.TestCase):
         self.assertAlmostEqual(snow_e1.honest_sweep_radius_m, 0.92 * 0.58, places=4)
         snow_e1.plan()
         e1_stripes = snow_e1.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
-        self.assertEqual(len(e1_stripes), 15)
-        e1_ys = [round(float(s["y"]), 3) for s in e1_stripes]
-        for y0, y1 in zip(e1_ys, e1_ys[1:]):
+        # 15 rows at exact 0.74 m spacing; north row splits safely around lamp_1 (-11.0, 3.8) -> 16 stripes
+        e1_unique_ys = sorted({round(float(s["y"]), 3) for s in e1_stripes})
+        self.assertEqual(len(e1_unique_ys), 15)
+        self.assertEqual(len(e1_stripes), 16)
+        for y0, y1 in zip(e1_unique_ys, e1_unique_ys[1:]):
             self.assertAlmostEqual(y1 - y0, 0.74, places=3)
 
         # Indoor vacuum module: exact 0.65 m lane spacing (0.76 m deck -> ~14.5% overlap)
@@ -290,6 +292,84 @@ class CoveragePlannerTest(unittest.TestCase):
             # Second-to-last waypoint should be near dock approach pose
             self.assertAlmostEqual(path[-2][0], dock["approach_x"], places=1)
             self.assertAlmostEqual(path[-2][1], dock["approach_y"], places=1)
+
+    def test_safe_clearance_around_lamps_planters_and_full_zone_passability(self) -> None:
+        # 1. Verify default ObstacleAvoider inflation (>= 0.90 m) and CoveragePlanner clearance (>= 0.90 m)
+        av_street = ObstacleAvoider(self.street_cfg)
+        self.assertGreaterEqual(av_street.inflation_m, 0.90)
+        self.assertLessEqual(av_street.inflation_m, 0.95)
+
+        pl_street = CoveragePlanner(self.street_cfg, self.robot_cfg)
+        self.assertGreaterEqual(pl_street.obstacle_clearance_m, 0.90)
+        pl_street.plan()
+        stripes = pl_street.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
+
+        # Every coverage stripe segment must keep >= 0.90 m clearance from lamp_1..3 and tree_1..2
+        key_obs = {
+            obs["id"]: obs
+            for obs in self.street_cfg["static_obstacles"]
+            if obs["id"] in ("lamp_1", "lamp_2", "lamp_3", "tree_1", "tree_2")
+        }
+        self.assertEqual(set(key_obs.keys()), {"lamp_1", "lamp_2", "lamp_3", "tree_1", "tree_2"})
+        for seg in stripes:
+            sx, sy = float(seg["start_x"]), float(seg["start_y"])
+            ex, ey = float(seg["end_x"]), float(seg["end_y"])
+            x_lo, x_hi = min(sx, ex), max(sx, ex)
+            for oid, obs in key_obs.items():
+                ox, oy = float(obs["x"]), float(obs["y"])
+                hw, hh = float(obs["w"]) * 0.5, float(obs["h"]) * 0.5
+                dx = max(0.0, (ox - hw) - x_hi, x_lo - (ox + hw))
+                dy = max(0.0, abs(sy - oy) - hh)
+                dist = math.hypot(dx, dy)
+                self.assertGreaterEqual(
+                    dist,
+                    0.90 - 1e-3,
+                    f"Stripe {seg['zone_id']}#{seg['stripe_index']} ({sx},{sy})->({ex},{ey}) too close to {oid}: {dist:.3f} m",
+                )
+
+        # North row of E1 must NOT bridge straight beneath lamp_1 (-11.0, 3.8)
+        e1_north = [s for s in stripes if s["zone_id"] == "E1" and float(s["y"]) > 2.4]
+        self.assertEqual(len(e1_north), 2, "E1 north row must split safely around lamp_1")
+        for seg in e1_north:
+            x_lo, x_hi = min(float(seg["start_x"]), float(seg["end_x"])), max(float(seg["start_x"]), float(seg["end_x"]))
+            self.assertFalse(x_lo < -11.0 < x_hi, "E1 north stripe must not drive through lamp_1 safety buffer")
+
+        # 2. Verify 100% passability across all 4 zones, all inter-zone transitions, and dock on BOTH sites
+        for cfg in (self.street_cfg, self.campus_cfg):
+            av = ObstacleAvoider(cfg)
+            dock = cfg["dock_station"]
+            dock_xy = (float(dock["x"]), float(dock["y"]))
+            zone_centers: dict[str, tuple[float, float]] = {}
+            for z in cfg["zones"]:
+                x0, y0, x1, y1 = [float(v) for v in z["rect_m"]]
+                zone_centers[str(z["id"])] = (0.5 * (x0 + x1), 0.5 * (y0 + y1))
+
+            for zid, zpt in zone_centers.items():
+                p_from_dock = av.plan_path(dock_xy, zpt)
+                self.assertGreaterEqual(len(p_from_dock), 2, f"{cfg['site_id']}: dock -> {zid} blocked!")
+                p_to_dock = av.plan_return_to_dock(zpt)
+                self.assertGreaterEqual(len(p_to_dock), 2, f"{cfg['site_id']}: {zid} -> dock blocked!")
+                for zid2, zpt2 in zone_centers.items():
+                    if zid == zid2:
+                        continue
+                    p_trans = av.plan_path(zpt, zpt2)
+                    self.assertGreaterEqual(len(p_trans), 2, f"{cfg['site_id']}: {zid} -> {zid2} blocked!")
+
+            # Verify every planned stripe end -> next stripe start transition is passable via A*
+            pl = CoveragePlanner(cfg, self.robot_cfg)
+            self.assertGreaterEqual(pl.obstacle_clearance_m, 0.90)
+            pl.plan()
+            st_list = pl.build_stripe_plan(start_xy=dock_xy, reorder_cells=True)
+            for s_prev, s_next in zip(st_list, st_list[1:]):
+                p_link = av.plan_path(
+                    (float(s_prev["end_x"]), float(s_prev["end_y"])),
+                    (float(s_next["start_x"]), float(s_next["start_y"])),
+                )
+                self.assertGreaterEqual(
+                    len(p_link),
+                    2,
+                    f"{cfg['site_id']}: transition {s_prev['zone_id']}#{s_prev['stripe_index']} -> {s_next['zone_id']}#{s_next['stripe_index']} blocked!",
+                )
 
     def test_safety_supervisor_rules(self) -> None:
         sup = SafetySupervisor(stop_distance_m=1.2, wait_limit_s=8.0, occlusion_threshold_pct=45.0)

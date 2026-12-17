@@ -65,7 +65,8 @@ class TestSevenDemoScenarios(unittest.TestCase):
         self.assertGreater(m["snow_cleared_m3"], 0.0)
         self.assertGreater(m["cleaned_cells"], 0)
         self.assertGreaterEqual(m["coverage_pct"], 95.0)
-        self.assertIn(len(self.mm._active_stripe_plan), (14, 15))
+        # 15 dense rows at 0.74 m spacing; north row splits safely around lamp_1 (-11.0, 3.8) -> 16 stripes
+        self.assertIn(len(self.mm._active_stripe_plan), (15, 16))
         incidents = self.db.list_incidents(mission_id=m["id"])
         self.assertTrue(any(i["kind"] in ("dry_snow", "wet_snow") for i in incidents))
 

@@ -788,7 +788,7 @@ class MockCleanerAdapter(CleanerHAL):
         y_max = float(bounds.get("y_max", 14.0)) - margin
         if not (x_min <= sx <= x_max and y_min <= sy <= y_max and x_min <= gx <= x_max and y_min <= gy <= y_max):
             return False
-        infl = float(getattr(self._avoider, "inflation_m", 0.65))
+        infl = float(getattr(self._avoider, "inflation_m", 0.92))
         for obs in self._site_cfg.get("static_obstacles", []):
             if obs.get("passable") is True:
                 continue

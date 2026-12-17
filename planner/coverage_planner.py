@@ -34,8 +34,8 @@ DEFAULT_CLEARING_WIDTH_M: dict[str, float] = {
 }
 
 DEFAULT_CLEARANCE_M: dict[str, float] = {
-    "snow_plow_auger": 0.48,
-    "indoor_vacuum": 0.42,
+    "snow_plow_auger": 0.92,
+    "indoor_vacuum": 0.90,
 }
 
 HONEST_SWEEP_RADIUS_FACTOR: float = 0.58
@@ -168,11 +168,17 @@ class CoveragePlanner:
         return round(self.clearing_width_m * (1.0 - overlap), 2)
 
     def _resolve_clearance_m(self) -> float:
+        overall = (
+            self.robot_config.get("overall_dimensions_m", {})
+            if isinstance(self.robot_config, dict)
+            else {}
+        )
         att_cfg = self._attachment_cfg()
-        if "clearing_width_m" in att_cfg:
-            # Half attachment width plus a small safety buffer
-            return round(float(att_cfg["clearing_width_m"]) * 0.5 + 0.04, 3)
-        return float(DEFAULT_CLEARANCE_M.get(self.attachment_type, 0.48))
+        footprint_r = float(overall.get("footprint_radius_m", 0.78))
+        half_w = float(att_cfg.get("clearing_width_m", self.clearing_width_m)) * 0.5
+        base = float(DEFAULT_CLEARANCE_M.get(self.attachment_type, 0.90))
+        # Ensure >= 0.90 m clearance around static poles/planters for the 1.42x0.92 m chassis + front scoop
+        return round(max(0.90, base, footprint_r + 0.12, half_w + 0.46), 3)
 
     def _resolve_chute_range_deg(self) -> tuple[float, float]:
         attachments = (
@@ -201,14 +207,53 @@ class CoveragePlanner:
     def _collides_static_obstacle(self, x: float, y: float) -> bool:
         clearance = self.obstacle_clearance_m
         for obs in self.site_config.get("static_obstacles", []):
+            if obs.get("passable") is True:
+                continue
             ox = float(obs["x"])
             oy = float(obs["y"])
-            half_w = float(obs.get("w", 0.6)) * 0.5
-            half_h = float(obs.get("h", 0.6)) * 0.5
-            dx = max(0.0, abs(x - ox) - half_w)
-            dy = max(0.0, abs(y - oy) - half_h)
-            if math.hypot(dx, dy) < clearance:
-                return True
+            if "w" in obs or "h" in obs:
+                half_w = float(obs.get("w", 0.6)) * 0.5
+                half_h = float(obs.get("h", 0.6)) * 0.5
+                dx = max(0.0, abs(x - ox) - half_w)
+                dy = max(0.0, abs(y - oy) - half_h)
+                if math.hypot(dx, dy) < clearance:
+                    return True
+            else:
+                radius = float(obs.get("radius_m", obs.get("radius", 0.45)))
+                if math.hypot(x - ox, y - oy) < (radius + clearance):
+                    return True
+        return False
+
+    def _segment_collides_static_obstacle(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+    ) -> bool:
+        """Check whether any point along horizontal/linear segment (x0,y0)->(x1,y1) violates obstacle_clearance_m."""
+        clearance = self.obstacle_clearance_m
+        x_lo, x_hi = (x0, x1) if x0 <= x1 else (x1, x0)
+        y_lo, y_hi = (y0, y1) if y0 <= y1 else (y1, y0)
+        is_horiz = abs(y1 - y0) <= 1e-6
+        for obs in self.site_config.get("static_obstacles", []):
+            if obs.get("passable") is True:
+                continue
+            ox = float(obs["x"])
+            oy = float(obs["y"])
+            if is_horiz and ("w" in obs or "h" in obs):
+                half_w = float(obs.get("w", 0.6)) * 0.5
+                half_h = float(obs.get("h", 0.6)) * 0.5
+                dx = max(0.0, (ox - half_w) - x_hi, x_lo - (ox + half_w))
+                dy = max(0.0, abs(y0 - oy) - half_h)
+                if math.hypot(dx, dy) < clearance:
+                    return True
+            else:
+                # General fallback: 5-point sampling along segment
+                for i in range(1, 5):
+                    t = i / 5.0
+                    if self._collides_static_obstacle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t):
+                        return True
         return False
 
     def _selected_zones(self) -> list[dict[str, Any]]:
@@ -244,11 +289,11 @@ class CoveragePlanner:
             prev = runs[-1][-1]
             if isinstance(item, CoverageCell):
                 gx_prev, gx_cur = prev.gx, item.gx
-                mx, my = 0.5 * (prev.x + item.x), 0.5 * (prev.y + item.y)
+                x0, y0, x1, y1 = prev.x, prev.y, item.x, item.y
             else:
                 gx_prev, gx_cur = int(prev[0]), int(item[0])
-                mx, my = 0.5 * (float(prev[2]) + float(item[2])), 0.5 * (float(prev[3]) + float(item[3]))
-            if (gx_cur - gx_prev) > 1 or self._collides_static_obstacle(mx, my):
+                x0, y0, x1, y1 = float(prev[2]), float(prev[3]), float(item[2]), float(item[3])
+            if (gx_cur - gx_prev) > 1 or self._segment_collides_static_obstacle(x0, y0, x1, y1):
                 runs.append([item])
             else:
                 runs[-1].append(item)

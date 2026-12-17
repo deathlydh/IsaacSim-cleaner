@@ -1390,14 +1390,17 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         self.assertNotIn("incompatible xformable", captured_c_stderr)
         self.assertNotIn("ChuteNozzle", captured_c_stderr)
 
-        # 2. Reset snow & run full 15-stripe 0.74 m E1 boustrophedon snake -> ZERO uncarved grid vertices inside E1!
+        # 2. Reset snow & run full 0.74 m E1 boustrophedon snake (15 rows; north row split safely around lamp_1)
+        #    -> ZERO uncarved snow sliver vertices anywhere in E1 outside lamp_1's 0.90 m safety buffer!
         ctrl.handle_command({"cmd": "reset_snow_blanket"})
         site_cfg = load_site_config("street_plaza")
         robot_cfg = load_robot_config()
         planner = CoveragePlanner(site_cfg, robot_cfg, enabled_zone_ids=["E1"])
         planner.plan()
         stripes = planner.build_stripe_plan(start_xy=(-17.2, -10.8), reorder_cells=True)
-        self.assertEqual(len(stripes), 15)
+        unique_row_ys = sorted({round(float(s["y"]), 3) for s in stripes})
+        self.assertEqual(len(unique_row_ys), 15)
+        self.assertEqual(len(stripes), 16)
 
         for seg in stripes:
             sx, sy = float(seg["start_x"]), float(seg["start_y"])
@@ -1415,7 +1418,10 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
         xs = ctrl._snow_x_min + np.arange(ctrl._snow_nx) * ctrl._snow_step_m
         ys = ctrl._snow_y_min + np.arange(ctrl._snow_ny) * ctrl._snow_step_m
         X, Y = np.meshgrid(xs, ys)
-        e1_mask = (X >= -18.0) & (X <= -7.5) & (Y >= -8.0) & (Y <= 3.0)
+        lamp1_dx = np.maximum(0.0, np.abs(X - (-11.0)) - 0.3)
+        lamp1_dy = np.maximum(0.0, np.abs(Y - 3.8) - 0.3)
+        lamp1_keepout = np.hypot(lamp1_dx, lamp1_dy) < 0.90
+        e1_mask = (X >= -18.0) & (X <= -7.5) & (Y >= -8.0) & (Y <= 3.0) & (~lamp1_keepout)
         uncarved = int(np.sum(e1_mask & (ctrl._snow_H > 0.005)))
         self.assertEqual(uncarved, 0, f"Found {uncarved} uncarved snow sliver vertices inside E1!")
 
@@ -1613,6 +1619,61 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
                     sys.modules.pop(k, None)
                 else:
                     sys.modules[k] = v
+
+    def test_reverse_escape_and_turn_away_on_front_static_obstacle(self) -> None:
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=ROOT)
+
+        # Place robot 0.80 m west of lamp_1 (-11.0, 3.8, w=0.6) facing East directly into lamp_1
+        ctrl.teleport_to_pose(stage, -12.10, 3.8, 0.0)
+        st_front = ctrl.handle_command({"cmd": "get_state"})
+        self.assertTrue(st_front["obstacle_detected"], "LiDAR must detect lamp_1 straight ahead")
+        self.assertIsNotNone(st_front["obstacle_distance_m"])
+        self.assertLess(float(st_front["obstacle_distance_m"]), 1.15)
+
+        # 1. Reverse escape set_robot_velocity(vx=-0.38) MUST NOT be blocked by front obstacle < 1.15 m
+        #    and hardware interlock must keep auger/attachment OFF while reversing!
+        ctrl.handle_command({"cmd": "set_cleaning_deck", "mode": "snow_blower", "active": True})
+        r_rev = ctrl.handle_command({"cmd": "set_robot_velocity", "vx": -0.38, "wz": 0.0})
+        self.assertTrue(r_rev["ok"])
+        x_before = ctrl.pose[0]
+        for _ in range(8):
+            ctrl.feed_watchdog(arm=True)
+            ctrl.step(0.10, stage=stage)
+        self.assertAlmostEqual(ctrl.vx, -0.38, places=2)
+        self.assertEqual(ctrl._drive_status, "manual")
+        self.assertLess(ctrl.pose[0], x_before - 0.25, "Robot must physically back away from lamp_1")
+        st_rev = ctrl.handle_command({"cmd": "get_state"})
+        self.assertFalse(st_rev["attachment_active"], "Attachment/auger must stay OFF during reverse escape")
+
+        # 2. Rear pedestrian (< 1.4 m behind robot) MUST still halt reverse motion safely
+        ctrl.teleport_to_pose(stage, -12.10, 3.8, 0.0)
+        ctrl._ped_running = True
+        ctrl._ped_pos = [-13.10, 3.8, 0.0]  # 1.0 m directly behind robot
+        ctrl.handle_command({"cmd": "set_robot_velocity", "vx": -0.38, "wz": 0.0})
+        ctrl.step(0.10, stage=stage)
+        self.assertEqual(ctrl._drive_status, "obstacle_waiting")
+        self.assertAlmostEqual(ctrl.vx, 0.0, places=3)
+        ctrl._ped_running = False
+        ctrl._ped_pos = list(STREET_PLAZA_PED_PARK_POS)
+
+        # 3. drive_to_pose with front static obstacle (< 1.15 m) and detour angle > 25 deg (<= 72 deg)
+        #    MUST pivot in place (vx=0, wz!=0) instead of freezing wz_cmd=0.0!
+        ctrl.teleport_to_pose(stage, -12.10, 3.8, 0.0)
+        ctrl.handle_command({"cmd": "drive_to_pose", "x": -10.5, "y": 2.0, "yaw_deg": None, "max_speed_mps": 1.15})
+        ctrl.step(0.08, stage=stage)
+        self.assertEqual(ctrl._drive_status, "driving")
+        self.assertAlmostEqual(ctrl.vx, 0.0, places=3)
+        self.assertLess(ctrl.wz, -0.45, "Robot must pivot clockwise toward (-10.5, 2.0) away from lamp_1")
+
+        # 4. drive_to_pose straight INTO lamp_1 (|yaw_err| <= 25 deg) still holds safely in obstacle_waiting
+        ctrl.teleport_to_pose(stage, -12.10, 3.8, 0.0)
+        ctrl.handle_command({"cmd": "drive_to_pose", "x": -9.0, "y": 3.8, "yaw_deg": None, "max_speed_mps": 1.15})
+        ctrl.step(0.08, stage=stage)
+        self.assertEqual(ctrl._drive_status, "obstacle_waiting")
+        self.assertAlmostEqual(ctrl.vx, 0.0, places=3)
+        self.assertAlmostEqual(ctrl.wz, 0.0, places=3)
 
 
 if __name__ == "__main__":

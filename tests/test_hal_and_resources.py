@@ -650,6 +650,206 @@ class TestRealAndSimAdapters(unittest.TestCase):
         self.assertTrue(sim_off.spawn_deep_snow(kind="wall", depth_m=0.95)["ok"])
         self.assertEqual(sim_off.clear_deep_snow()["remaining"], 0)
 
+    def test_sim_cleaner_static_obstacle_reverse_escape_and_astar_detour(self) -> None:
+        # Mock Kit with an unmapped static pillar at (-12.0, -5.0) directly on (-15.0, -5.0) -> (-9.0, -5.0).
+        # Must NOT deadlock in drive_status="obstacle_waiting" until NAV_TIMEOUT:
+        # must trigger fast static escape (< 8 s), send vx < 0 reverse escape with auger OFF,
+        # remember obstacle_xy (r >= 0.85 m) in A*, and successfully detour to goal!
+        pillar_xy = (-12.0, -5.0)
+
+        class _StaticObstacleKitHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                line = self.rfile.readline()
+                if not line:
+                    return
+                req = json.loads(line.decode("utf-8"))
+                cmd = req.get("cmd")
+                self.server.commands.append(req)  # type: ignore[attr-defined]
+                st = self.server.sim_state  # type: ignore[attr-defined]
+
+                def _pillar_in_front() -> tuple[bool, float]:
+                    dxp = pillar_xy[0] - st["x"]
+                    dyp = pillar_xy[1] - st["y"]
+                    d = math.hypot(dxp, dyp)
+                    ang = (math.degrees(math.atan2(dyp, dxp)) - st["yaw_deg"] + 180.0) % 360.0 - 180.0
+                    return (d < 1.15 and abs(ang) <= 45.0), d
+
+                if cmd == "drive_to_pose":
+                    yaw_raw = req.get("yaw_deg", None)
+                    gyaw = st["yaw_deg"] if yaw_raw is None else float(yaw_raw)
+                    st["goal"] = (float(req.get("x", st["x"])), float(req.get("y", st["y"])), gyaw)
+                    st["vx"] = 0.0
+                    st["wz"] = 0.0
+                    st["drive_status"] = "driving"
+                    resp = {"ok": True, "cmd": cmd, "drive_status": "driving"}
+                elif cmd == "set_robot_velocity":
+                    st["vx"] = float(req.get("vx", 0.0))
+                    st["wz"] = float(req.get("wz", 0.0))
+                    st["goal"] = None
+                    st["drive_status"] = "manual" if abs(st["vx"]) > 1e-3 or abs(st["wz"]) > 1e-3 else "idle"
+                    resp = {"ok": True, "cmd": cmd, "vx": st["vx"], "wz": st["wz"], "drive_status": st["drive_status"]}
+                elif cmd == "get_state":
+                    if st.get("goal") is not None:
+                        gx, gy, gyaw = st["goal"]
+                        dx, dy = gx - st["x"], gy - st["y"]
+                        dist = math.hypot(dx, dy)
+                        if dist <= 0.20:
+                            st["x"], st["y"], st["yaw_deg"] = gx, gy, gyaw
+                            st["vx"], st["wz"] = 0.0, 0.0
+                            st["goal"] = None
+                            st["drive_status"] = "reached"
+                        else:
+                            target_yaw = math.degrees(math.atan2(dy, dx))
+                            st["yaw_deg"] = target_yaw
+                            blocked, _ = _pillar_in_front()
+                            if blocked:
+                                st["vx"], st["wz"] = 0.0, 0.0
+                                st["drive_status"] = "obstacle_waiting"
+                            else:
+                                step = min(dist, 0.45)
+                                nx = st["x"] + (dx / dist) * step
+                                ny = st["y"] + (dy / dist) * step
+                                # Halt right in front of pillar if step enters stop zone
+                                if math.hypot(nx - pillar_xy[0], ny - pillar_xy[1]) < 1.05:
+                                    ang_to_p = math.atan2(pillar_xy[1] - st["y"], pillar_xy[0] - st["x"])
+                                    st["x"] = pillar_xy[0] - 0.95 * math.cos(ang_to_p)
+                                    st["y"] = pillar_xy[1] - 0.95 * math.sin(ang_to_p)
+                                    st["vx"], st["wz"] = 0.0, 0.0
+                                    st["drive_status"] = "obstacle_waiting"
+                                else:
+                                    st["x"], st["y"] = nx, ny
+                                    st["vx"] = 0.65
+                                    st["wz"] = 0.0
+                                    st["drive_status"] = "driving"
+                    elif st["vx"] < -0.05:
+                        # Reverse escape is allowed even when pillar is in front!
+                        yr = math.radians(st["yaw_deg"])
+                        st["x"] += st["vx"] * math.cos(yr) * 0.25
+                        st["y"] += st["vx"] * math.sin(yr) * 0.25
+                        st["drive_status"] = "manual"
+
+                    blocked_now, d_pillar = _pillar_in_front()
+                    lidar = [
+                        [round(st["x"] + 5.0 * math.cos(2.0 * math.pi * i / 90), 3), round(st["y"] + 5.0 * math.sin(2.0 * math.pi * i / 90), 3)]
+                        for i in range(90)
+                    ]
+                    resp = {
+                        "ok": True,
+                        "pose": {"x": round(st["x"], 3), "y": round(st["y"], 3), "yaw_deg": round(st["yaw_deg"], 2)},
+                        "vx": st["vx"],
+                        "wz": st["wz"],
+                        "drive_status": st["drive_status"],
+                        "estop_active": False,
+                        "lidar_points": lidar,
+                        "obstacle_detected": blocked_now,
+                        "obstacle_distance_m": round(d_pillar, 3) if blocked_now else 5.0,
+                        "obstacle_xy": [pillar_xy[0], pillar_xy[1]] if blocked_now else None,
+                        "pedestrian": {"running": False, "position": [-8.0, 12.2, 0.0]},
+                        "pedestrians": [],
+                    }
+                else:
+                    resp = {"ok": True, "cmd": cmd}
+                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+
+        tcp_srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _StaticObstacleKitHandler)
+        tcp_srv.commands = []  # type: ignore[attr-defined]
+        tcp_srv.sim_state = {  # type: ignore[attr-defined]
+            "x": -15.0,
+            "y": -5.0,
+            "yaw_deg": 0.0,
+            "vx": 0.0,
+            "wz": 0.0,
+            "goal": None,
+            "drive_status": "idle",
+        }
+        t_tcp = threading.Thread(target=tcp_srv.serve_forever, daemon=True)
+        t_tcp.start()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_cam:
+                s_cam.bind(("127.0.0.1", 0))
+                unused_cam_port = int(s_cam.getsockname()[1])
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=tcp_srv.server_address[1],
+                    camera_port=unused_cam_port,
+                    timeout_s=1.0,
+                    nav_poll_interval_s=0.015,
+                    static_obstacle_wait_limit_s=0.35,
+                    reverse_escape_duration_s=0.45,
+                ),
+                site_id="street_plaza",
+            )
+            self.assertTrue(sim.connect())
+            nav = sim.navigate_to(-9.0, -5.0, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, timeout_s=10.0)
+            self.assertEqual(nav.status, "blocked_rerouted", f"Expected rerouted success, got {nav}")
+            self.assertTrue(nav.rerouted)
+            self.assertIsNone(nav.error_code)
+            self.assertLess(nav.duration_s, 7.0, "Static obstacle escape must not wait 8 s or hit NAV_TIMEOUT")
+            self.assertLessEqual(math.hypot(nav.final_pose.x - (-9.0), nav.final_pose.y - (-5.0)), 0.25)
+
+            # Verify reverse escape vx < 0 command was issued and auger was disabled during reverse
+            rev_cmds = [
+                c for c in tcp_srv.commands  # type: ignore[attr-defined]
+                if c.get("cmd") == "set_robot_velocity" and float(c.get("vx", 0.0)) < -0.05
+            ]
+            self.assertGreaterEqual(len(rev_cmds), 1, "Must issue reverse escape set_robot_velocity(vx < 0)")
+            self.assertAlmostEqual(float(rev_cmds[0]["vx"]), -0.38, places=2)
+            self.assertAlmostEqual(float(rev_cmds[0]["wz"]), 0.0, places=2)
+
+            first_rev_idx = tcp_srv.commands.index(rev_cmds[0])  # type: ignore[attr-defined]
+            prior_decks = [
+                c for c in tcp_srv.commands[:first_rev_idx]  # type: ignore[attr-defined]
+                if c.get("cmd") == "set_cleaning_deck"
+            ]
+            self.assertTrue(prior_decks and prior_decks[-1].get("active") is False, "Auger must be OFF on reverse escape")
+
+            # Verify obstacle_xy was stored in dynamic obstacles with radius >= 0.85 m for A*
+            dyn_obs = sim._dynamic_obstacles_unlocked()
+            self.assertTrue(
+                any(
+                    math.hypot(o["x"] - pillar_xy[0], o["y"] - pillar_xy[1]) <= 0.4
+                    and float(o.get("radius_m", 0.0)) >= 0.85
+                    for o in dyn_obs
+                ),
+                f"Expected remembered obstacle_xy {pillar_xy} with radius >= 0.85 m in {dyn_obs}",
+            )
+
+            # Verify A* detour sent a laterally displaced drive_to_pose waypoint around the pillar
+            drive_cmds = [c for c in tcp_srv.commands[first_rev_idx:] if c.get("cmd") == "drive_to_pose"]  # type: ignore[attr-defined]
+            self.assertTrue(
+                any(abs(float(c["y"]) - (-5.0)) >= 0.8 for c in drive_cmds),
+                f"Detour waypoints must steer laterally around pillar, got {drive_cmds}",
+            )
+
+            # Part B: Progress-based stuck detector (Kit stays in 'driving' with < 0.08 m progress while wedged)
+            tcp_srv.commands.clear()  # type: ignore[attr-defined]
+            tcp_srv.sim_state.update({"x": -13.3, "y": -5.0, "yaw_deg": 0.0, "vx": 0.0, "wz": 0.0, "goal": None, "drive_status": "idle"})  # type: ignore[attr-defined]
+            sim._remembered_obstacles.clear()
+            sim_stuck = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=tcp_srv.server_address[1],
+                    camera_port=unused_cam_port,
+                    timeout_s=1.0,
+                    nav_poll_interval_s=0.015,
+                    static_obstacle_wait_limit_s=5.0,  # force stuck detector (0.35 s) to fire first
+                    stuck_window_s=0.35,
+                    stuck_min_progress_m=0.08,
+                    reverse_escape_duration_s=0.40,
+                ),
+                site_id="street_plaza",
+            )
+            self.assertTrue(sim_stuck.connect())
+            nav_stuck = sim_stuck.navigate_to(-9.0, -5.0, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, timeout_s=10.0)
+            self.assertEqual(nav_stuck.status, "blocked_rerouted")
+            self.assertTrue(nav_stuck.rerouted)
+            self.assertLess(nav_stuck.duration_s, 4.5, "Progress-based stuck detector must trigger fast escape")
+            self.assertLessEqual(math.hypot(nav_stuck.final_pose.x - (-9.0), nav_stuck.final_pose.y - (-5.0)), 0.25)
+        finally:
+            tcp_srv.shutdown()
+            tcp_srv.server_close()
+
 
 class TestStage6CamerasWatchdogAndSlip(unittest.TestCase):
     def test_four_cameras_mock_sim_and_live_controller_http_server(self) -> None:

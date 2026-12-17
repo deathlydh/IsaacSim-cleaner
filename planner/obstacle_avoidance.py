@@ -27,7 +27,7 @@ class ObstacleAvoider:
         self,
         site_config: dict[str, Any],
         resolution_m: float = 0.5,
-        inflation_m: float = 0.65,
+        inflation_m: float = 0.92,
     ) -> None:
         self.site_config = site_config
         self.resolution_m = max(0.1, float(resolution_m))
@@ -248,6 +248,10 @@ class ObstacleAvoider:
 
         smoothed = self._smooth_grid_path(cell_path, grid)
         world_path: list[tuple[float, float]] = [(round(sx_w, 3), round(sy_w, 3))]
+        if start != raw_start:
+            start_free_pt = self._grid_to_world(start[0], start[1])
+            if math.hypot(start_free_pt[0] - world_path[-1][0], start_free_pt[1] - world_path[-1][1]) >= 0.15:
+                world_path.append(start_free_pt)
         for c in smoothed[1:-1]:
             pt = self._grid_to_world(c[0], c[1])
             if math.hypot(pt[0] - world_path[-1][0], pt[1] - world_path[-1][1]) >= 0.05:

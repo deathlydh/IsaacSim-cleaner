@@ -2101,6 +2101,24 @@ class LiveCleanerController:
             best = math.hypot(float(self._ped_pos[0]) - rx, float(self._ped_pos[1]) - ry)
         return best
 
+    def _has_rear_pedestrian_within(self, max_dist_m: float | None = None) -> bool:
+        limit = self.PEDESTRIAN_STOP_DIST_M if max_dist_m is None else float(max_dist_m)
+        rx, ry, yaw_deg = float(self.pose[0]), float(self.pose[1]), float(self.pose[2])
+        positions: list[tuple[float, float]] = []
+        if self._crowd:
+            for rec in self._crowd.values():
+                if rec.get("active", True):
+                    positions.append((float(rec["pos"][0]), float(rec["pos"][1])))
+        elif self._ped_running:
+            positions.append((float(self._ped_pos[0]), float(self._ped_pos[1])))
+        for px, py in positions:
+            d = math.hypot(px - rx, py - ry)
+            if d < limit:
+                rel_deg = _wrap_angle_deg(math.degrees(math.atan2(py - ry, px - rx)) - yaw_deg)
+                if abs(rel_deg) >= 90.0 or d < 0.85:
+                    return True
+        return False
+
     def _clear_crowd_unlocked(self, stage: Any | None) -> None:
         Gf, _Sdf, Usd, UsdGeom, *_ = import_pxr()
         self._crowd = {}
@@ -2366,6 +2384,7 @@ class LiveCleanerController:
         moving = (abs(self.vx) > 0.03 or abs(self.wz) > 0.05) and healthy
         interlock_ok = bool(
             moving
+            and (self.vx >= -0.05)
             and self.attachment_coupled
             and self.cleaning_mode != "idle"
             and healthy
@@ -3040,10 +3059,29 @@ class LiveCleanerController:
                     front_dist = scan.get("obstacle_distance_m")
                     ped_min_d = self._min_active_pedestrian_distance()
                     ped_too_close = ped_min_d is not None and ped_min_d < self.PEDESTRIAN_STOP_DIST_M
-                    if ped_too_close or (vx_cmd > 0.05 and front_obs and front_dist is not None and float(front_dist) < 1.15):
+                    front_blocked = front_obs and front_dist is not None and float(front_dist) < 1.15
+                    if ped_too_close:
                         vx_cmd = 0.0
                         wz_cmd = 0.0
                         self._drive_status = "obstacle_waiting"
+                    elif vx_cmd > 0.05 and front_blocked:
+                        if abs(err_deg) > 25.0:
+                            # Static obstacle ahead (no close pedestrian) & detour goal off-axis > 25 deg:
+                            # allow in-place pivot away from obstacle instead of freezing wz_cmd=0.0.
+                            vx_cmd = 0.0
+                            wz_cmd = max(-self.MAX_WZ_RPS, min(self.MAX_WZ_RPS, 2.35 * err_rad))
+                            if abs(wz_cmd) < 0.50:
+                                wz_cmd = math.copysign(0.50, err_rad)
+                            if not physx_active and dt > 0.0:
+                                max_step_wz = abs(err_rad) / dt
+                                if abs(wz_cmd) > max_step_wz:
+                                    wz_cmd = math.copysign(max_step_wz, err_rad)
+                            self._drive_pivoting = True
+                            self._drive_status = "driving"
+                        else:
+                            vx_cmd = 0.0
+                            wz_cmd = 0.0
+                            self._drive_status = "obstacle_waiting"
                     else:
                         self._drive_status = "driving"
                 else:
@@ -3104,9 +3142,21 @@ class LiveCleanerController:
                         self._apply_robot_pose_kinematic(st, nx, ny, nyaw)
                         self._apply_wheel_visuals_kinematic(st, dt, vx_cmd, wz_cmd)
             else:
-                # Direct velocity command mode (teleop / idle / brief pass-through coast grace window)
+                # Direct velocity command mode (teleop / idle / reverse escape / brief pass-through coast grace window)
                 ped_min_d_direct = self._min_active_pedestrian_distance()
-                if ped_min_d_direct is not None and ped_min_d_direct < self.PEDESTRIAN_STOP_DIST_M and abs(self._cmd_vx) > 0.01:
+                ped_too_close_direct = ped_min_d_direct is not None and ped_min_d_direct < self.PEDESTRIAN_STOP_DIST_M
+                is_reversing = self._cmd_vx < -0.05
+                if is_reversing:
+                    # Reverse motion (vx < -0.05) is NEVER blocked by front LiDAR obstacle;
+                    # halt only when an active pedestrian is behind the robot (< 1.4 m).
+                    if self._has_rear_pedestrian_within(self.PEDESTRIAN_STOP_DIST_M):
+                        self._cmd_vx = 0.0
+                        self._cmd_wz = 0.0
+                        self.vx = 0.0
+                        self.wz = 0.0
+                        self._drive_status = "obstacle_waiting"
+                        self._apply_wheel_drives(st, 0.0, 0.0, use_skid_steer_scale=physx_active)
+                elif ped_too_close_direct and abs(self._cmd_vx) > 0.01:
                     self._cmd_vx = 0.0
                     self._cmd_wz = 0.0
                     self.vx = 0.0

@@ -634,7 +634,7 @@ class Ros2Nav2Bridge:
         with self._lock:
             if self._avoider is None or self._avoider_site_id != site_id:
                 site_cfg = load_site_config(site_id)
-                self._avoider = ObstacleAvoider(site_cfg, resolution_m=0.5, inflation_m=0.65)
+                self._avoider = ObstacleAvoider(site_cfg, resolution_m=0.5, inflation_m=0.92)
                 self._avoider_site_id = site_id
             return self._avoider
 

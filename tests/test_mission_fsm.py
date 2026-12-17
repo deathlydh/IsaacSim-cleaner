@@ -397,8 +397,9 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
             error_code="NAV_TIMEOUT",
             error_message="Все участки перекрыты",
         )
-        # Return unreachable for every dense E1 stripe (15 stripes at 0.74 m), leaving final dock return as reached
-        ad = _ScriptedNavAdapter([unreach_res] * 15, site_id="street_plaza", step_sleep_s=0.0)
+        # Return unreachable for every dense E1 stripe (15 rows; north row split around lamp_1 -> 16 stripes),
+        # leaving final dock return as reached
+        ad = _ScriptedNavAdapter([unreach_res] * 16, site_id="street_plaza", step_sleep_s=0.0)
         mm = MissionManager(
             data_service=self.db,
             adapter=ad,
@@ -479,19 +480,29 @@ class TestNavigationFailureAndUnreachableGuards(unittest.TestCase):
         self.assertGreaterEqual(fin_e1["coverage_pct"], 95.0)
 
         plan_e1 = mm._active_stripe_plan
-        self.assertEqual(len(plan_e1), 15, "E1 (10.5x11.0 m) at 0.74 m spacing must generate 15 dense parallel stripes")
+        self.assertEqual(
+            len(plan_e1),
+            16,
+            "E1 (10.5x11.0 m) at 0.74 m spacing must generate 15 rows (16 stripes with north row split around lamp_1)",
+        )
         stripe_ys = [round(float(s["mid_y"]), 3) for s in plan_e1]
         self.assertEqual(stripe_ys, sorted(stripe_ys), "E1 stripes must progress monotonically bottom-to-top")
-        for i in range(1, len(plan_e1)):
-            self.assertAlmostEqual(stripe_ys[i] - stripe_ys[i - 1], 0.74, places=3)
+        # Group by distinct row_index to verify exact 0.74 m row spacing and +X/-X + chute sign alternation
+        rows_e1: list[dict[str, Any]] = []
+        for s in plan_e1:
+            if not rows_e1 or rows_e1[-1]["row_index"] != s["row_index"]:
+                rows_e1.append(s)
+        self.assertEqual(len(rows_e1), 15)
+        for i in range(1, len(rows_e1)):
+            self.assertAlmostEqual(float(rows_e1[i]["mid_y"]) - float(rows_e1[i - 1]["mid_y"]), 0.74, places=3)
             self.assertNotEqual(
-                plan_e1[i]["going_east"],
-                plan_e1[i - 1]["going_east"],
-                "Consecutive boustrophedon stripes must alternate +X / -X",
+                rows_e1[i]["going_east"],
+                rows_e1[i - 1]["going_east"],
+                "Consecutive boustrophedon rows must alternate +X / -X",
             )
             # Dynamic chute angle flips sign with East<->West so snow always flies NORTH (+Y) away from cleared lanes
             self.assertLess(
-                float(plan_e1[i]["chute_angle_deg"]) * float(plan_e1[i - 1]["chute_angle_deg"]),
+                float(rows_e1[i]["chute_angle_deg"]) * float(rows_e1[i - 1]["chute_angle_deg"]),
                 0.0,
             )
 

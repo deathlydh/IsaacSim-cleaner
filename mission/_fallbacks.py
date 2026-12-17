@@ -257,7 +257,7 @@ except ImportError:
             self,
             site_config: dict[str, Any],
             resolution_m: float = 0.5,
-            inflation_m: float = 0.65,
+            inflation_m: float = 0.92,
         ) -> None:
             self.site_config = site_config
             self.resolution_m = float(resolution_m)
