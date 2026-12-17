@@ -249,8 +249,8 @@ def create_app(
                     mm_local: MissionManager = s["mission_manager"]
                     active_mid = mm_local.get_active_mission_id()
                     if active_mid is not None:
-                        payload = s["system_manager"].get_telemetry_payload()
-                        s["blackbox"].record_telemetry(active_mid, payload)
+                        payload = await asyncio.to_thread(s["system_manager"].get_telemetry_payload)
+                        await asyncio.to_thread(s["blackbox"].record_telemetry, active_mid, payload)
                 except Exception:
                     pass
                 try:
@@ -904,7 +904,7 @@ def create_app(
         sys_mgr: SystemManager = svc()["system_manager"]
         try:
             while True:
-                payload = sys_mgr.get_telemetry_payload()
+                payload = await asyncio.to_thread(sys_mgr.get_telemetry_payload)
                 await websocket.send_json(payload)
                 await asyncio.sleep(0.1)  # ~10 Hz
         except (WebSocketDisconnect, asyncio.CancelledError):

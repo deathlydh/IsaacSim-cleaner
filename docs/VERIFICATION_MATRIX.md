@@ -3,7 +3,7 @@
 **Репозиторий:** `D:\IsaacSim-cleaner`  
 **Платформа:** Модульный Sim-to-Real цифровой двойник автономного робота **CleanBot S1** (`1.42 × 0.92 × 1.04 м`, 4WD шасси, колёса `d = 38 см`)  
 **Локации и сменные модули:** Приоритет №1 — **`street_plaza`** (`40 × 28 м`, зима, `snow_plow_auger`, `0.92 м`); Модуль №2 — **`campus_hall`** (`32 × 24 м`, внутри, `indoor_vacuum`, `0.76 м`, бункер `35 л`)  
-**Статус финального прогона автотестов:** `[TOTAL_TESTS_TBD_BY_INTEGRATOR]` *(точное число объединённых `unittest` проставляется финальным интегратором после слияния веток Этапа 6)*
+**Статус финального прогона автотестов:** **123 / 123 PASS** (`0` fail, `0` err, `python -m unittest discover -s tests -q`, 10 тестовых модулей, `0` реальных spawn процессов)
 
 ---
 
@@ -11,7 +11,7 @@
 
 | Контур проверки | Объём и среда | Статус / показатель | Ключевые артефакты и тесты |
 | :--- | :--- | :--- | :--- |
-| **Полный пакет автотестов (`unittest`)** | `python -m unittest discover -s tests -v` (10 модулей: OpenUSD, AST CV zero-leak, CV ONNX/OpenCV, CPP/Safety, HAL/Watchdog/Slip, FSM/Outbox, 9 демо-сценариев, WSL2 ROS 2 Nav2, `ProcessOrchestrator` + `MissionBlackbox`, REST/WS API + PDF/CSV) | **`[TOTAL_TESTS_TBD_BY_INTEGRATOR]` PASS** (`0` fail, `0` err, `0` реальных spawn процессов в тестах) | `tests/test_*.py` |
+| **Полный пакет автотестов (`unittest`)** | `python -m unittest discover -s tests -v` (10 модулей: OpenUSD, AST CV zero-leak, CV ONNX/OpenCV, CPP/Safety, HAL/Watchdog/Slip, FSM/Outbox, 9 демо-сценариев, WSL2 ROS 2 Nav2, `ProcessOrchestrator` + `MissionBlackbox`, REST/WS API + PDF/CSV) | **123 / 123 PASS** (`0` fail, `0` err, `0` реальных spawn процессов в тестах) | `tests/test_*.py` |
 | **Сборка и типизация SCADA UI** | `cd frontend; npx tsc --noEmit; npm run build` (React 18 + TS + Vite + Tailwind + 60 FPS Canvas + панель «Службы» + 4 камеры + Watchdog/Slip/CV/Blackbox) | **0 ошибок TS**, чистая production-сборка `frontend/dist/` | `frontend/src/`, `frontend/dist/` |
 | **3D-робот, сцены OpenUSD и 4-ракурсный контроль** | Blender 5.0 Cycles + offline `pxr`: `cleanbot_s1.usda`, `street_plaza.usda` (heightfield `161×113` + 72 `EjectaParticles`), `campus_hall.usda`, автоподхват `custom_*.glb` | **PASS** (0 недостающих текстур, 100% паритет с `site.json`, CPU PhysX `MBP`) | `scenes/*.usda`, `reports/scene_preview/*.png`, [`tests/test_scenes_usd.py`](../tests/test_scenes_usd.py) |
 | **Независимый Pixel-Only CV + AST-аудит** | `OnnxYoloDebrisBackend` (YOLOv8n/YOLO11n + NMS) + silent fallback `opencv_pixel_v1` (6 классов + залепление оптики `>= 45%`); AST-запрет импортов `omni`, `pxr`, `sim`, `backend`, `mission` | **4/4 AST PASS (0% truth-leak)**; `opencv_pixel_v1`: **42/42 (100%)** по 6 классам, **12/12 (0% FP)** на чистых кадрах, **15/15 (100%)** по залеплению, ср. **19.87 мс CPU** | [`tests/test_cv_no_truth_leak.py`](../tests/test_cv_no_truth_leak.py), [`tests/test_cv_pipeline.py`](../tests/test_cv_pipeline.py), [`reports/cv_eval/cv_eval_summary.md`](../reports/cv_eval/cv_eval_summary.md) |
@@ -23,7 +23,7 @@
 
 ## 2. Матрица верификации требований (MVP Capabilities)
 
-> **Примечание по артефактам Этапа 6:** скриншоты `v6_01_four_cameras_grid.png`, `v6_02_services_panel_1440x900.png`, `v6_03_active_op_4cam_1440x900.png` формируются финальным интегратором на живом стенде NVIDIA Isaac Sim 6.1 после слияния веток Этапа 6; все артефакты `v3_*`, `v4_*`, `v5_*`, `docs/media/*.gif` и отчёты `reports/cv_eval/` уже зафиксированы в репозитории.
+> **Артефакты Этапа 6 (верифицированы на живом стенде NVIDIA Isaac Sim 6.1 + Chrome `1440×900`):** [`v6_01_four_cameras_grid.png`](../reports/live_isaac_qa/v6_01_four_cameras_grid.png), [`v6_02_services_panel_1440x900.png`](../reports/live_isaac_qa/v6_02_services_panel_1440x900.png), [`v6_03_active_op_4cam_1440x900.png`](../reports/live_isaac_qa/v6_03_active_op_4cam_1440x900.png) зафиксированы вместе с артефактами `v3_*`, `v4_*`, `v5_*`, `docs/media/*.gif` и отчётами `reports/cv_eval/`.
 
 ### 2.1. Аппаратно-модульная архитектура, Interlock и 3D-физика
 
@@ -71,6 +71,6 @@
 | [`tests/test_mission_fsm.py`](../tests/test_mission_fsm.py) | Все 16 состояний FSM, валидация переходов, `PersistentOutbox` (идемпотентность), возобновление с неубранной клетки | PASS |
 | [`tests/test_demo_scenarios.py`](../tests/test_demo_scenarios.py) | Сквозное выполнение всех **9 демо-сценариев** (включая `crowd_campus_break` и `deep_snow_drift`) | PASS |
 | [`tests/test_ros_nav2.py`](../tests/test_ros_nav2.py) | `cleanbot_s1.urdf`, Nav2/SLAM YAML, LF-окончания, домены `46/47`, UDP loopback `:19610/:19611`, `nav2_closed_loop` + fallback на Python A*, `RealCleanerAdapter` mock `rclpy` pub/sub | PASS |
-| `tests/test_process_orchestrator.py` | Безопасный `ProcessOrchestrator` (`allow_real_spawn=False`, mock spawner, 50-строчный ring buffer), автоподхват `isaac_sim` и `wsl_nav2` в `SystemManager`, `MissionBlackbox` (`5 Гц` NDJSON + события безопасности) | PASS |
+| [`tests/test_process_orchestrator.py`](../tests/test_process_orchestrator.py) | Безопасный `ProcessOrchestrator` (`allow_real_spawn=False`, mock spawner, 50-строчный ring buffer), автоподхват `isaac_sim` и `wsl_nav2` в `SystemManager`, `MissionBlackbox` (`5 Гц` NDJSON + события безопасности) | PASS |
 | [`tests/test_backend_api.py`](../tests/test_backend_api.py) | REST API (включая `/system/services`, `/camera/active`, `/missions/{id}/blackbox[.jsonl]`), WebSocket `10 Гц` (Stage 6 поля), PDF/CSV-отчёты, 1-клик лаунчеры | PASS |
-| **Итого по объединённому пакету** | **`python -m unittest discover -s tests -v`** | **`[TOTAL_TESTS_TBD_BY_INTEGRATOR]` PASS** |
+| **Итого по объединённому пакету** | **`python -m unittest discover -s tests -v`** | **123 / 123 PASS** |

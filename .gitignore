@@ -26,6 +26,7 @@ data/*.db-*
 data/outbox.jsonl
 data/media/
 data/logs/
+data/blackbox/
 scenes/textures/live/
 
 # Local heavy dumps (keep verification & preview reports tracked)

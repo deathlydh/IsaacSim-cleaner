@@ -203,7 +203,7 @@ React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS архитектур
 
 | Направление проверки | Подтверждённый результат | Подробности / Артефакт |
 | :--- | :--- | :--- |
-| **Объединённый пакет автотестов (`unittest`)** | **`[TOTAL_TESTS_TBD_BY_INTEGRATOR]` PASS** (10 тестовых модулей, `0` реальных spawn процессов) | [`docs/VERIFICATION_MATRIX.md`](docs/VERIFICATION_MATRIX.md) |
+| **Объединённый пакет автотестов (`unittest`)** | **123 / 123 PASS** (10 тестовых модулей, `0` реальных spawn процессов) | [`docs/VERIFICATION_MATRIX.md`](docs/VERIFICATION_MATRIX.md) |
 | **Изоляция CV от эталона (AST-аудит)** | **4 / 4 PASS** (`0%` утечки эталона, 11 ключей Контракта 2, `OnnxYolo` + `opencv_pixel_v1`) | [`tests/test_cv_no_truth_leak.py`](tests/test_cv_no_truth_leak.py), [`reports/cv_eval/cv_eval_summary.md`](reports/cv_eval/cv_eval_summary.md) |
 | **3D-робот, PBR-сцены и 161×113 снег** | **PASS** — `cleanbot_s1.usda`, `street_plaza.usda`, `campus_hall.usda`, `0` щелей `E1`, `0` CUDA error 700 | [`tests/test_scenes_usd.py`](tests/test_scenes_usd.py), [`reports/live_isaac_qa/live_qa_summary.json`](reports/live_isaac_qa/live_qa_summary.json) |
 | **Safety Watchdog `0.5 с`, Interlock, Slip, Blackbox** | **PASS** — мгновенный стоп при таймауте `> 500 мс`, `wheel_slip_pct ∈ [0..45%]`, `5 Гц` NDJSON `.jsonl` | [`tests/test_hal_and_resources.py`](tests/test_hal_and_resources.py), `tests/test_process_orchestrator.py` |
@@ -236,7 +236,7 @@ React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS архитектур
 | `frontend/` | SCADA-пульт (React 18 + TS + Vite + Tailwind + Recharts + 60 FPS Canvas, панель «Службы», 4 камеры, Watchdog/Slip/CV, Чёрный ящик, Lightbox; сборка в `frontend/dist/`) |
 | `tools/blender/`, `tools/isaac/`, `scenes/`, `assets/` | Headless Blender 5.0 генератор мешей и превью, OpenUSD-сцены (`street_plaza.usda`, `campus_hall.usda`, `cleanbot_s1.usda`), 101-суставные пешеходы, `live_scene_controller.py` (`:8227`/`:8765`), `run_in_kit.py` |
 | `tools/ros/` | WSL2 ROS 2 Humble стек (`cleanbot_nav2.launch.py`, `cleanbot_nav2.yaml`, `cleanbot_slam.yaml`, `cleanbot_fastdds_udp.xml`, `wsl_cleanbot_relay.py`, `cleanbot_nav2.sh`) |
-| `tests/` | 10 тестовых модулей (`[TOTAL_TESTS_TBD_BY_INTEGRATOR]` автотестов, 100% офлайн без запуска Kit/WSL) |
+| `tests/` | 10 тестовых модулей (**123** автотеста, 100% офлайн без запуска Kit/WSL) |
 
 ---
 
