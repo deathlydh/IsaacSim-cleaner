@@ -6,7 +6,7 @@
 
 [![Isaac Sim 6.1](https://img.shields.io/badge/NVIDIA%20Isaac%20Sim-6.1%20RTX-76B900?style=flat-square&logo=nvidia&logoColor=white)](scenes/street_plaza.usda)
 [![ROS 2 Humble](https://img.shields.io/badge/ROS%202-Humble%20Nav2%20%2B%20SLAM%20(46%2F47)-22314E?style=flat-square&logo=ros&logoColor=white)](tools/ros/cleanbot_nav2.launch.py)
-[![Tests](https://img.shields.io/badge/Tests-10%20Modules%20%7C%20100%25%20PASS-10B981?style=flat-square)](docs/VERIFICATION_MATRIX.md)
+[![Tests](https://img.shields.io/badge/Tests-128%2F128%20PASS%20(10%20Modules)-10B981?style=flat-square)](docs/VERIFICATION_MATRIX.md)
 [![CV](https://img.shields.io/badge/CV-ONNX%20YOLO%20%2B%20OpenCV%20CPU%20%7C%200%25%20Truth%20Leak-06B6D4?style=flat-square)](tests/test_cv_no_truth_leak.py)
 [![Safety](https://img.shields.io/badge/Safety-Watchdog%200.5s%20%7C%20Interlock%20%7C%20Blackbox%205Hz-EF4444?style=flat-square)](docs/DECISIONS.md)
 [![Zero-CLI](https://img.shields.io/badge/Launch-CleanBot__Start.bat%20(1--Click)-F59E0B?style=flat-square)](CleanBot_Start.bat)
@@ -15,7 +15,9 @@
 
 ---
 
-## 🎬 Живая работа CleanBot S1 в 3D (NVIDIA Isaac Sim 6.1, реальная физика)
+## 🎬 Шоурил-видео и живая работа CleanBot S1 в 3D (NVIDIA Isaac Sim 6.1)
+
+> 🎥 **Полное презентационное шоурил-видео (56 с, H.264):** компактная превью-версия **[`docs/media/cleanbot_s1_demo_preview.mp4`](docs/media/cleanbot_s1_demo_preview.mp4)** (`1280×720 @ 30 FPS`, `< 7 МБ`, совместимо с браузерами/Telegram/iOS). Воспроизводимая сборка Full HD `1920×1080` версий (`EN` для LinkedIn и `RU` для заказчика) — через [`tools/media/build_showcase_video.py`](tools/media/build_showcase_video.py).
 
 <table>
   <tr>
@@ -32,13 +34,13 @@
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>📷 Живая камера CleanBot S1 + Pixel-Only CV (0% утечки эталона)</b><br/>
-      <sub>Поток <code>1280×720</code> с <code>:8765</code>, детекция сухого/мокрого снега, наледи, конуса и налипания на оптику (<code>&gt;= 45%</code>)</sub><br/><br/>
-      <img src="docs/media/cleanbot_front_cv_live.gif" alt="Живая фронтальная камера CleanBot S1 и CV-анализ" width="100%" />
+      <b>📷 Живая фронтальная RTX-камера + Pixel-Only CV (0% утечки эталона)</b><br/>
+      <sub>Поток <code>1280×720</code> с <code>:8765</code> на бесшовном снегу <code>161×113</code>, фиолетовый шнек, мокрая брусчатка и плавная детекция CV (<code>11–18 мс</code>)</sub><br/><br/>
+      <img src="docs/media/cleanbot_front_cv_live.gif" alt="Живая фронтальная RTX-камера CleanBot S1 и CV-анализ" width="100%" />
     </td>
     <td width="50%" align="center">
       <b>🏢 Сменный модуль пылесоса в кампусе (Модуль №2 — <code>campus_hall</code>)</b><br/>
-      <sub>Быстросъёмная навеска <code>indoor_vacuum</code> (0.76 м, бункер 35 л), объезд талой лужи <code>wet_hazard</code> и рюкзака</sub><br/><br/>
+      <sub>Финальный Yarbo 4WD с быстросъёмной фиолетовой навеской <code>indoor_vacuum</code> (0.76 м, 35 л), уборка мусора и объезд лужи <code>wet_hazard</code> / рюкзака</sub><br/><br/>
       <img src="docs/media/cleanbot_campus_vacuum_3d.gif" alt="Сменный модуль пылесоса CleanBot S1 в кампусе" width="100%" />
     </td>
   </tr>
@@ -58,6 +60,11 @@
    - **`WSL2 ROS 2 Nav2`** (`wsl_nav2`, домены `46/47`, UDP `:19610/:19611`) — поднимает стек ROS 2 Humble + `slam_toolbox` + Nav2; как только мост отвечает на probe, навигатор **автоматически переключается** с **`Резерв A*`** на **`ROS 2 Nav2 · Активен`** (`NAV2_AUTO_CONNECTED`).
    - **`RViz2 (Domain 47)`** (`rviz2`) — опциональная 3D-визуализация TF, карты SLAM, `/perception/scan` и `/plan` в WSL2.
    - Прямо в панели «Службы» отображается живой кольцевой буфер последних логов (`50` строк) и бейджи автоподхвата.
+
+<p align="center">
+  <img src="reports/live_isaac_qa/v6_02_services_panel_1440x900.png" alt="Панель Службы — запуск Isaac Sim 6.1, WSL2 ROS 2 Nav2 и RViz2 в 1 клик" width="90%" /><br/>
+  <sub><b>Встроенный веб-оркестратор «Службы» (<code>1440×900</code>)</b> · Запуск и автоподхват <code>NVIDIA Isaac Sim 6.1</code>, <code>WSL2 ROS 2 Nav2</code> и <code>RViz2</code> в 1 клик</sub>
+</p>
 
 <details>
 <summary><b>Альтернативные / legacy-сценарии запуска и опции разработчика</b></summary>
@@ -151,6 +158,11 @@ flowchart LR
   - **Честный fallback `OpenCVDebrisBackend` (`opencv_pixel_v1`)**: если `onnxruntime` или `.onnx`-веса не установлены, конвейер бесшумно и прозрачно работает на CPU OpenCV (**`19.87 мс`** среднее время на `1280×720`, **`42/42` (100%)** по 6 классам `dry_snow` / `wet_snow` / `ice_patch` / `dry_trash` / `wet_hazard` / `large_obstacle`, **`12/12` (0% FP)** на чистых кадрах, **`15/15` (100%)** по залеплению линзы `>= 45%`, см. [`reports/cv_eval/cv_eval_summary.md`](reports/cv_eval/cv_eval_summary.md)).
   - **AST-аудит изоляции ([`tests/test_cv_no_truth_leak.py`](tests/test_cv_no_truth_leak.py)):** **4/4 PASS** — в `cv/` физически запрещены любые импорты `omni`, `pxr`, `sim`, `backend`, `mission`; конвейер видит исключительно RGB-массив пикселей.
 
+<p align="center">
+  <img src="reports/live_isaac_qa/v6_01_four_cameras_grid.png" alt="Коллаж 4 живых RTX-камер CleanBot S1 в NVIDIA Isaac Sim 6.1" width="92%" /><br/>
+  <sub><b>4 живые RTX-камеры 360° в NVIDIA Isaac Sim 6.1 (<code>:8765</code> HTTP)</b> · <code>Front (0°)</code> · <code>Left (+90°)</code> · <code>Right (-90°)</code> · <code>Floor (-42°)</code> · <code>0</code> CUDA error 700</sub>
+</p>
+
 ---
 
 ## 🛡️ Безопасность: Watchdog `0.5 с`, Пробуксовка 4WD, Толпа, Глубокий снег и Чёрный ящик `5 Гц`
@@ -187,12 +199,22 @@ React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS архитектур
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="reports/live_isaac_qa/v5_00_clean_e1_no_slivers.png" alt="100% расчистка E1 без щелей в Isaac Sim 6.1" width="100%" /><br/>
-      <sub><b>Isaac Sim 6.1 · Зона <code>E1</code> 100% без щелей</b> + снежные валы и <code>EjectaParticles</code></sub>
+      <img src="reports/live_isaac_qa/v7_01_overview_wide_map.png" alt="SCADA Обзор с увеличенной 60 FPS картой в процессе уборки E1" width="100%" /><br/>
+      <sub><b>SCADA «Обзор» (<code>1440×900</code>)</b> · Увеличенная 60 FPS карта покрытия в процессе уборки <code>E1</code>, <code>INTERLOCK OK</code>, <code>ROS 2 Nav2 • WSL2</code></sub>
     </td>
     <td width="50%" align="center">
-      <img src="reports/live_isaac_qa/v5_03_scada_ui_1440x900.png" alt="SCADA-пульт CleanBot S1 1440x900" width="100%" /><br/>
-      <sub><b>SCADA-пульт (<code>1440×900</code>)</b> · 0 ошибок консоли, 0 битых <code>&lt;img&gt;</code>, живая 60 FPS карта</sub>
+      <img src="reports/live_isaac_qa/v7_02_active_op_live_rtx.png" alt="SCADA Активная уборка с живым RTX-видео, 4 камерами, CV, Watchdog и Чёрным ящиком" width="100%" /><br/>
+      <sub><b>SCADA «Активная уборка» (<code>1440×900</code>)</b> · Живое RTX-видео, 4 камеры, синхронные карточки CV, <code>Watchdog 0.5 с</code>, <code>Пробуксовка 4WD</code> и Чёрный ящик 5 Гц</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="reports/live_isaac_qa/v5_00_clean_e1_no_slivers.png" alt="100% расчистка E1 без щелей в Isaac Sim 6.1" width="100%" /><br/>
+      <sub><b>Isaac Sim 6.1 · Зона <code>E1</code> 100% без щелей</b> · Бесшовный снег <code>161×113</code>, боковые снежные валы и <code>EjectaParticles</code></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="reports/live_isaac_qa/v5_02_deep_snow_wall.png" alt="Умный A* объезд снежной стены 0.95 м без тарана" width="100%" /><br/>
+      <sub><b>Isaac Sim 6.1 · Умный A* объезд снежной стены <code>0.95 м</code></b> · Без тарана (<code>deep_snow_wall</code>) с сохранением траектории</sub>
     </td>
   </tr>
 </table>
@@ -203,7 +225,7 @@ React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS архитектур
 
 | Направление проверки | Подтверждённый результат | Подробности / Артефакт |
 | :--- | :--- | :--- |
-| **Объединённый пакет автотестов (`unittest`)** | **123 / 123 PASS** (10 тестовых модулей, `0` реальных spawn процессов) | [`docs/VERIFICATION_MATRIX.md`](docs/VERIFICATION_MATRIX.md) |
+| **Объединённый пакет автотестов (`unittest`)** | **128 / 128 PASS** (10 тестовых модулей, `0` реальных spawn процессов) | [`docs/VERIFICATION_MATRIX.md`](docs/VERIFICATION_MATRIX.md) |
 | **Изоляция CV от эталона (AST-аудит)** | **4 / 4 PASS** (`0%` утечки эталона, 11 ключей Контракта 2, `OnnxYolo` + `opencv_pixel_v1`) | [`tests/test_cv_no_truth_leak.py`](tests/test_cv_no_truth_leak.py), [`reports/cv_eval/cv_eval_summary.md`](reports/cv_eval/cv_eval_summary.md) |
 | **3D-робот, PBR-сцены и 161×113 снег** | **PASS** — `cleanbot_s1.usda`, `street_plaza.usda`, `campus_hall.usda`, `0` щелей `E1`, `0` CUDA error 700 | [`tests/test_scenes_usd.py`](tests/test_scenes_usd.py), [`reports/live_isaac_qa/live_qa_summary.json`](reports/live_isaac_qa/live_qa_summary.json) |
 | **Safety Watchdog `0.5 с`, Interlock, Slip, Blackbox** | **PASS** — мгновенный стоп при таймауте `> 500 мс`, `wheel_slip_pct ∈ [0..45%]`, `5 Гц` NDJSON `.jsonl` | [`tests/test_hal_and_resources.py`](tests/test_hal_and_resources.py), `tests/test_process_orchestrator.py` |
@@ -235,8 +257,9 @@ React 18 + TypeScript + Vite + Tailwind + Recharts + 60 FPS архитектур
 | `planner/`, `mission/` | `CoveragePlanner` (плотная змейка + желоб), A* `ObstacleAvoider`, `SocialSafetySupervisor` (толпа + 3-уровневый глубокий снег), 16-состояний FSM, `PersistentOutbox`, **9 демо-сценариев** |
 | `frontend/` | SCADA-пульт (React 18 + TS + Vite + Tailwind + Recharts + 60 FPS Canvas, панель «Службы», 4 камеры, Watchdog/Slip/CV, Чёрный ящик, Lightbox; сборка в `frontend/dist/`) |
 | `tools/blender/`, `tools/isaac/`, `scenes/`, `assets/` | Headless Blender 5.0 генератор мешей и превью, OpenUSD-сцены (`street_plaza.usda`, `campus_hall.usda`, `cleanbot_s1.usda`), 101-суставные пешеходы, `live_scene_controller.py` (`:8227`/`:8765`), `run_in_kit.py` |
+| `tools/media/` | Живой захват 3D/4-кам/SCADA футажей (`capture_showcase_footage.py`) и воспроизводимый монтаж шоурил-видео H.264 (`build_showcase_video.py`) |
 | `tools/ros/` | WSL2 ROS 2 Humble стек (`cleanbot_nav2.launch.py`, `cleanbot_nav2.yaml`, `cleanbot_slam.yaml`, `cleanbot_fastdds_udp.xml`, `wsl_cleanbot_relay.py`, `cleanbot_nav2.sh`) |
-| `tests/` | 10 тестовых модулей (**123** автотеста, 100% офлайн без запуска Kit/WSL) |
+| `tests/` | 10 тестовых модулей (**128** автотестов, 100% офлайн без запуска Kit/WSL) |
 
 ---
 
