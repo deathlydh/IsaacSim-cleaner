@@ -206,6 +206,7 @@ def create_app(
             initial_nav_engine=eff_nav_engine,
             process_orchestrator=process_orchestrator,
             blackbox=blackbox,
+            camera_manager=cam_mgr,
             allow_real_spawn=eff_allow_real_spawn,
         )
 

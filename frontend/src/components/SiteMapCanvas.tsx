@@ -313,10 +313,10 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
       const { x_min, x_max, y_min, y_max } = mapData.bounds_m;
       const worldW = Math.max(1, x_max - x_min);
       const worldH = Math.max(1, y_max - y_min);
-      const padLeft = compact ? 12 : 30;
-      const padRight = compact ? 12 : 36;
-      const padTop = compact ? 12 : 44;
-      const padBottom = compact ? 12 : 36;
+      const padLeft = compact ? 10 : 18;
+      const padRight = compact ? 10 : 30;
+      const padTop = compact ? 10 : 30;
+      const padBottom = compact ? 10 : 28;
       const availW = Math.max(60, width - padLeft - padRight);
       const availH = Math.max(60, height - padTop - padBottom);
       const baseScale = Math.min(availW / worldW, availH / worldH);
@@ -1028,8 +1028,8 @@ export const SiteMapCanvas: React.FC<SiteMapCanvasProps> = ({
     const rect = canvas.getBoundingClientRect();
     const { x_min, x_max, y_min, y_max } = mapData.bounds_m;
     const baseScale = Math.min(
-      (rect.width - 66) / (x_max - x_min),
-      (rect.height - 80) / (y_max - y_min)
+      (rect.width - 48) / (x_max - x_min),
+      (rect.height - 58) / (y_max - y_min)
     );
     const zoom = Math.max(1.5, view.zoom);
     const scale = baseScale * zoom;

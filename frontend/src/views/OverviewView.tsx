@@ -426,9 +426,9 @@ export const OverviewView: React.FC = () => {
         </div>
       </div>
 
-      {/* Bottom Row: Mini 60 FPS Canvas Map + Recent Events Feed */}
+      {/* Bottom Row: Expanded 60 FPS Canvas Map + Recent Events Feed */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <div className="xl:col-span-7 scada-card rounded-2xl p-3.5 flex flex-col gap-2.5">
+        <div className="xl:col-span-8 scada-card rounded-2xl p-3.5 flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <MapIcon className="w-4 h-4 text-cyan-400" />
@@ -444,7 +444,7 @@ export const OverviewView: React.FC = () => {
               Открыть карту на весь экран →
             </button>
           </div>
-          <div className="h-[320px]">
+          <div className="h-[480px] xl:h-[540px] 2xl:h-[620px]">
             <SiteMapCanvas
               mapData={mapData}
               telemetry={telemetry}
@@ -457,12 +457,11 @@ export const OverviewView: React.FC = () => {
                 else setActiveView('map');
               }}
               onSelectZone={() => setActiveView('map')}
-              compact
             />
           </div>
         </div>
 
-        <div className="xl:col-span-5 scada-card rounded-2xl p-3.5 flex flex-col gap-2.5">
+        <div className="xl:col-span-4 scada-card rounded-2xl p-3.5 flex flex-col gap-2.5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
               Журнал событий (WS в реальном времени)
@@ -471,7 +470,7 @@ export const OverviewView: React.FC = () => {
               Записей: {events.length}
             </span>
           </div>
-          <div className="h-[320px] overflow-y-auto space-y-1.5 pr-1">
+          <div className="h-[480px] xl:h-[540px] 2xl:h-[620px] overflow-y-auto space-y-1.5 pr-1">
             {events.length === 0 ? (
               <div className="h-full flex items-center justify-center text-xs text-slate-500">
                 События появятся после запуска уборки или демо-сценария.

@@ -64,6 +64,7 @@ class SystemManager:
         initial_nav_engine: str | None = None,
         process_orchestrator: ProcessOrchestrator | None = None,
         blackbox: MissionBlackbox | None = None,
+        camera_manager: Any | None = None,
         allow_real_spawn: bool = False,
     ) -> None:
         self._lock = threading.RLock()
@@ -73,6 +74,7 @@ class SystemManager:
         self.sim_adapter = sim_adapter or SimCleanerAdapter(site_id=mock_adapter.get_telemetry().site_id)
         self.real_adapter = real_adapter or RealCleanerAdapter(site_id=mock_adapter.get_telemetry().site_id, dry_run=True)
         self.blackbox: MissionBlackbox | None = blackbox
+        self.camera_manager: Any | None = camera_manager
 
         self._active_mode: str = "mock"
         self._active_camera: str = "front"
@@ -799,9 +801,21 @@ class SystemManager:
             else 0
         )
 
+        camera_live_rtx = False
+        if self._active_mode == "isaac" and self._isaac_connected:
+            live_fn = getattr(ad, "is_camera_live_rtx", None)
+            if callable(live_fn):
+                try:
+                    camera_live_rtx = bool(live_fn(active_camera))
+                except Exception:
+                    camera_live_rtx = False
+            else:
+                camera_live_rtx = bool(getattr(ad, "camera_live_rtx", False))
+
         cv_backend_active = self._resolve_cv_backend_active()
         return {
             "active_camera": active_camera,
+            "camera_live_rtx": camera_live_rtx,
             "watchdog_ok": watchdog_ok,
             "watchdog_age_ms": watchdog_age_ms,
             "wheel_slip_pct": wheel_slip_pct,
@@ -822,11 +836,13 @@ class SystemManager:
             stage6 = self._collect_stage6_telemetry_unlocked(tel, robot_dict, mission_id=mid)
             robot_dict.update({
                 "active_camera": stage6["active_camera"],
+                "camera_live_rtx": stage6["camera_live_rtx"],
                 "watchdog_ok": stage6["watchdog_ok"],
                 "watchdog_age_ms": stage6["watchdog_age_ms"],
                 "wheel_slip_pct": stage6["wheel_slip_pct"],
                 "blackbox_frames": stage6["blackbox_frames"],
             })
+            payload["camera_live_rtx"] = stage6["camera_live_rtx"]
 
             mission_block = payload.setdefault("mission", {})
             if isinstance(mission_block, dict):
@@ -836,6 +852,27 @@ class SystemManager:
 
             cv_dict = payload.setdefault("cv", {})
             if isinstance(cv_dict, dict):
+                cam_cv: dict[str, Any] | None = None
+                if self.camera_manager is not None and callable(getattr(self.camera_manager, "get_last_analysis", None)):
+                    try:
+                        cam_cv = self.camera_manager.get_last_analysis(stage6["active_camera"])
+                    except Exception:
+                        cam_cv = None
+                mission_cv_ts_getter = getattr(self.mission_manager, "get_last_cv_timestamp", None)
+                if callable(mission_cv_ts_getter):
+                    mission_cv_ts = float(mission_cv_ts_getter() or 0.0)
+                else:
+                    mission_cv_ts = float(getattr(self.mission_manager, "_last_cv_ts", 0.0) or 0.0)
+                if isinstance(cam_cv, dict) and float(cam_cv.get("ts_mono", 0.0)) >= mission_cv_ts:
+                    cv_dict["last_cleanliness_score"] = float(cam_cv["last_cleanliness_score"])
+                    cv_dict["sensor_occlusion_pct"] = round(
+                        max(float(cam_cv["sensor_occlusion_pct"]), float(tel.resources.sensor_occlusion_pct)),
+                        2,
+                    )
+                    cv_dict["processing_ms"] = float(cam_cv["processing_ms"])
+                    cv_dict["active_detections"] = int(cam_cv["active_detections"])
+                    if cam_cv.get("engine"):
+                        cv_dict["engine"] = str(cam_cv["engine"])
                 cv_dict["backend_active"] = stage6["cv_backend_active"]
                 cv_dict["cv_backend_active"] = stage6["cv_backend_active"]
                 if not cv_dict.get("engine"):
@@ -886,6 +923,7 @@ class SystemManager:
                 "active_site_id": tel.site_id,
                 "active_attachment_type": tel.attachment_type,
                 "active_camera": stage6["active_camera"],
+                "camera_live_rtx": stage6["camera_live_rtx"],
                 "lighting": lighting,
                 "active_user": active_user,
                 "outbox_pending": self.mission_manager.outbox.pending_count(),

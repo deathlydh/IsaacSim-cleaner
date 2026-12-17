@@ -22,7 +22,7 @@ interface CameraFeedProps {
 }
 
 export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, className = '' }) => {
-  const { telemetry, systemStatus, activeCamera, switchCamera, setLightbox } = useApp();
+  const { telemetry, systemStatus, wsTelemetryConnected, activeCamera, switchCamera, setLightbox } = useApp();
   const [overlay, setOverlay] = useState(true);
   // Default to chained double-buffered latest.jpg so Chrome never leaks MJPEG sockets or renders broken icons
   const [transport, setTransport] = useState<'jpg' | 'mjpeg'>('jpg');
@@ -103,9 +103,15 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
 
   const mjpegUrl = `/api/v1/camera/stream?overlay=${overlayParam}&camera=${cameraRole}&sid=${sidRef.current}_${retrySeed}`;
   const occlusion = Math.round(telemetry.resources.sensor_occlusion_pct);
+  const cvOcclusion = Math.round(telemetry.cv.sensor_occlusion_pct);
   const fouled = telemetry.robot.modules.perception_snow_fouled || occlusion >= 45;
   const watchdogOk = telemetry.robot.watchdog_ok;
   const watchdogAgeMs = Math.round(telemetry.robot.watchdog_age_ms);
+  const isIsaacMode = systemStatus.active_mode === 'isaac';
+  const isLiveRtx =
+    isIsaacMode &&
+    systemStatus.isaac_connected &&
+    (wsTelemetryConnected ? telemetry.robot.camera_live_rtx : systemStatus.camera_live_rtx);
   const cvBackendRaw =
     telemetry.cv.backend_active ||
     telemetry.cv.engine ||
@@ -130,7 +136,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
           label: 'Позиция',
           value: `X=${telemetry.robot.pose.x.toFixed(2)} Y=${telemetry.robot.pose.y.toFixed(2)} м`,
         },
-        { label: 'Залепление оптики', value: `${occlusion}%` },
+        { label: 'Залепление оптики', value: `${cvOcclusion}%` },
         { label: 'Чистота CV', value: `${Math.round(telemetry.cv.last_cleanliness_score)}%` },
         { label: 'CV-движок', value: isOnnxActive ? 'ONNX YOLO' : 'OpenCV CPU' },
       ],
@@ -170,21 +176,21 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
 
           <span
             className={`hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border whitespace-nowrap ${
-              systemStatus.active_mode === 'isaac' && systemStatus.isaac_connected
+              isLiveRtx
                 ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
                 : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
             }`}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
-                systemStatus.active_mode === 'isaac' && systemStatus.isaac_connected
-                  ? 'bg-emerald-400 animate-pulse'
-                  : 'bg-amber-400'
+                isLiveRtx ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
               }`}
             />
-            {systemStatus.active_mode === 'isaac' && systemStatus.isaac_connected
+            {isLiveRtx
               ? 'ISAAC 3D · LIVE'
-              : 'MOCK CV · STREAM'}
+              : isIsaacMode
+                ? 'ОЖИДАНИЕ RTX :8765'
+                : 'MOCK CV · STREAM'}
           </span>
         </div>
 

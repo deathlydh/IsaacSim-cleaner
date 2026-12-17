@@ -33,6 +33,18 @@ class CameraStreamManager:
         self._held_frames: dict[str, tuple[float, np.ndarray, np.ndarray]] = {}
         self._hold_s: float = 3.0
         self._overlay_cache: dict[str, tuple[float, np.ndarray]] = {}
+        self._last_analysis_by_cam: dict[str, dict[str, Any]] = {}
+        self._last_analysis: dict[str, Any] | None = None
+
+    def get_last_analysis(self, camera: str | None = None) -> dict[str, Any] | None:
+        """Return latest live CV analysis summary from camera stream (per-camera if available, else latest overall)."""
+        with self._lock:
+            if camera is not None:
+                cam_role = normalize_camera_role(camera)
+                entry = self._last_analysis_by_cam.get(cam_role)
+                if entry is not None:
+                    return dict(entry)
+            return dict(self._last_analysis) if self._last_analysis is not None else None
 
     def update_frames(
         self,
@@ -107,8 +119,22 @@ class CameraStreamManager:
         try:
             analysis = analyze_floor_frame(rgb, site_id=site_id, camera_role=cam_role, lighting=lighting)
             ann = annotate_frame(rgb, analysis)
+            summary: dict[str, Any] = {
+                "camera_role": cam_role,
+                "site_id": site_id,
+                "ts_mono": time.monotonic(),
+                "last_cleanliness_score": round(float(analysis.get("cleanliness_score", 100.0)), 2),
+                "sensor_occlusion_pct": round(float(analysis.get("sensor_occlusion_pct", 0.0)), 2),
+                "processing_ms": round(float(analysis.get("processing_ms", 0.0)), 2),
+                "active_detections": len(analysis.get("detections", [])),
+                "engine": str(analysis.get("engine", "opencv_pixel_v1")),
+                "recommended_action": str(analysis.get("recommended_action", "continue")),
+                "sensor_fouled": bool(analysis.get("sensor_fouled", False)),
+            }
             with self._lock:
                 self._overlay_cache[cam_role] = (now, ann.copy())
+                self._last_analysis_by_cam[cam_role] = summary
+                self._last_analysis = summary
             return ann
         except Exception:
             return rgb

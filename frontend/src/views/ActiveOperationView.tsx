@@ -211,7 +211,7 @@ export const ActiveOperationView: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [keyboardArmed, sendTeleop]);
 
-  const occlusion = Math.round(telemetry.resources.sensor_occlusion_pct);
+  const occlusion = Math.round(telemetry.cv.sensor_occlusion_pct);
   const watchdogOk = telemetry.robot.watchdog_ok;
   const watchdogAgeMs = Math.round(telemetry.robot.watchdog_age_ms);
   const wheelSlipPct = Math.max(0, Math.min(100, telemetry.robot.wheel_slip_pct));

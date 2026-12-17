@@ -40,7 +40,7 @@ const ScadaShell: React.FC = () => {
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <Sidebar />
         <main className="flex-1 min-w-0 overflow-y-auto px-4 lg:px-5 py-4 scada-grid-bg">
-          <div className="max-w-[1640px] mx-auto">{renderView()}</div>
+          <div className="max-w-[2240px] mx-auto">{renderView()}</div>
         </main>
       </div>
       <DemoDrawer />

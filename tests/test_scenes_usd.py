@@ -1517,6 +1517,103 @@ class TestLiveCleanerControllerOffline(unittest.TestCase):
             finally:
                 ctrl.stop_tcp_server()
 
+    def test_rtx_camera_attach_no_frequency10_per_camera_isolation_and_retry_after_cooldown(self) -> None:
+        import start_cleaner
+
+        # 1. Static regression check: neither start_cleaner.py nor live_scene_controller.py passes frequency=10
+        for rel_path in ("tools/isaac/start_cleaner.py", "tools/isaac/live_scene_controller.py"):
+            src = (ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertNotIn("frequency=10", src, f"{rel_path} must not hardcode frequency=10 on Camera(...)")
+
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(ROOT / "scenes" / "street_plaza.usda"))
+
+        cam_calls: list[dict[str, object]] = []
+        warn_logs: list[str] = []
+        fail_state = {"front_fails": True, "left_fails": True}
+
+        class _StrictCamera:
+            def __init__(self, prim_path: str, resolution=(1280, 720), **kwargs) -> None:
+                if "frequency" in kwargs and kwargs["frequency"] is not None:
+                    raise RuntimeError(f"Camera must not set fixed frequency={kwargs['frequency']!r}")
+                self.prim_path = prim_path
+                self.resolution = resolution
+                self.kwargs = dict(kwargs)
+                cam_calls.append({"prim_path": prim_path, "resolution": resolution, "kwargs": dict(kwargs)})
+
+            def initialize(self) -> None:
+                if self.prim_path.endswith("/FrontCamera") and fail_state["front_fails"]:
+                    raise RuntimeError("transient FrontCamera attach error")
+                if self.prim_path.endswith("/LeftCamera") and fail_state["left_fails"]:
+                    raise RuntimeError("transient LeftCamera attach error")
+
+            def get_rgb(self):
+                return np.full((self.resolution[1], self.resolution[0], 3), 128, dtype=np.uint8)
+
+        fake_carb = types.SimpleNamespace(log_warn=lambda msg: warn_logs.append(str(msg)))
+        fake_isaac_cam = types.SimpleNamespace(Camera=_StrictCamera)
+        fake_isaac_sensors = types.SimpleNamespace(camera=fake_isaac_cam)
+        fake_isaac = types.SimpleNamespace(sensors=fake_isaac_sensors)
+        fake_mods = {
+            "carb": fake_carb,
+            "isaacsim": fake_isaac,
+            "isaacsim.sensors": fake_isaac_sensors,
+            "isaacsim.sensors.camera": fake_isaac_cam,
+        }
+        saved_mods = {k: sys.modules.get(k) for k in fake_mods}
+        old_cams = getattr(sys, "_cleanbot_cameras", None)
+        sys.modules.update(fake_mods)
+        try:
+            # 2. Per-camera try/except isolation in start_cleaner._attach_cleanbot_cameras:
+            #    FrontCamera fails -> FloorCamera MUST still attach and carb.log_warn must fire!
+            attached = start_cleaner._attach_cleanbot_cameras(stage)
+            self.assertNotIn("front", attached)
+            self.assertIn("floor", attached)
+            self.assertTrue(any("front" in msg.lower() for msg in warn_logs))
+            self.assertTrue(all(c["kwargs"].get("frequency") is None for c in cam_calls))
+
+            # 3. CleanerCameraHttpServer._maybe_attach_live_rtx_camera must NOT permanently ban
+            #    a camera after a transient attach error when frames == 0: retries after cooldown!
+            setattr(sys, "_cleanbot_cameras", {})
+            cam_calls.clear()
+            warn_logs.clear()
+            srv = CleanerCameraHttpServer(host="127.0.0.1", port=0, fps=10.0, rtx_attach_cooldown_s=0.05)
+
+            # First attempt on front fails transiently -> returns None, logs warning, frames stay 0
+            self.assertIsNone(srv._maybe_attach_live_rtx_camera("front", stage=stage))
+            self.assertEqual(len(cam_calls), 1)
+            self.assertEqual(srv.health()["cameras"]["front"]["frames"], 0)
+            self.assertTrue(any("front" in msg.lower() for msg in warn_logs))
+
+            # Immediate retry within cooldown is throttled (no tight-loop spam)
+            fail_state["front_fails"] = False
+            self.assertIsNone(srv._maybe_attach_live_rtx_camera("front", stage=stage))
+            self.assertEqual(len(cam_calls), 1)
+
+            # After cooldown elapses -> retries cleanly and attaches front without frequency=10
+            time.sleep(0.07)
+            cam_ok = srv._maybe_attach_live_rtx_camera("front", stage=stage)
+            self.assertIsNotNone(cam_ok)
+            self.assertEqual(len(cam_calls), 2)
+            self.assertIn("front", getattr(sys, "_cleanbot_cameras", {}))
+            self.assertTrue(all(c["kwargs"].get("frequency") is None for c in cam_calls))
+
+            # Same non-permanent retry behavior for lazy side camera ('left')
+            self.assertIsNone(srv._maybe_attach_live_rtx_camera("left", stage=stage))
+            self.assertEqual(srv.health()["cameras"]["left"]["frames"], 0)
+            fail_state["left_fails"] = False
+            time.sleep(0.07)
+            left_ok = srv._maybe_attach_live_rtx_camera("left", stage=stage)
+            self.assertIsNotNone(left_ok)
+            self.assertIn("left", getattr(sys, "_cleanbot_cameras", {}))
+        finally:
+            setattr(sys, "_cleanbot_cameras", old_cams)
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

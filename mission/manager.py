@@ -100,6 +100,7 @@ class MissionManager:
             "processing_ms": 0.0,
             "active_detections": 0,
         }
+        self._last_cv_ts: float = 0.0
         self._last_mission_summary: dict[str, Any] = {}
         self._scenario_triggers: dict[str, dict[str, Any]] = {}
 
@@ -229,6 +230,10 @@ class MissionManager:
             t.join(timeout=timeout_s)
         mid = self._active_mission_id
         return self.db.get_mission(mid) if mid is not None else None
+
+    def get_last_cv_timestamp(self) -> float:
+        with self._lock:
+            return float(self._last_cv_ts)
 
     def get_telemetry_payload(self) -> dict[str, Any]:
         """Return exact WS /ws/telemetry schema from Contract 3 section 4."""
@@ -1963,6 +1968,7 @@ class MissionManager:
                 "processing_ms": float(res.get("processing_ms", 0.0)),
                 "active_detections": len(res.get("detections", [])),
             }
+            self._last_cv_ts = time.monotonic()
         if callable(self.on_frame_captured):
             try:
                 ann = annotate_frame(rgb, res)

@@ -107,17 +107,23 @@ def _attach_cleanbot_cameras(stage: Any) -> dict[str, Any]:
     cameras: dict[str, Any] = {}
     try:
         from isaacsim.sensors.camera import Camera
-
-        for role, prim_path, res in (
-            ("front", "/World/Robot/PerceptionDeck/Sensors/FrontCamera", (1280, 720)),
-            ("floor", "/World/Robot/PerceptionDeck/Sensors/FloorCamera", (640, 360)),
-        ):
-            if stage and stage.GetPrimAtPath(prim_path).IsValid():
-                cam = Camera(prim_path=prim_path, resolution=res, frequency=10)
-                cam.initialize()
-                cameras[role] = cam
     except Exception as exc:
-        carb.log_warn(f"CleanBot RTX camera sensor attach skipped/partial: {exc!r}")
+        carb.log_warn(f"CleanBot RTX camera import skipped: {exc!r}")
+        setattr(sys, "_cleanbot_cameras", cameras)
+        return cameras
+
+    for role, prim_path, res in (
+        ("front", "/World/Robot/PerceptionDeck/Sensors/FrontCamera", (1280, 720)),
+        ("floor", "/World/Robot/PerceptionDeck/Sensors/FloorCamera", (640, 360)),
+    ):
+        if not (stage and stage.GetPrimAtPath(prim_path).IsValid()):
+            continue
+        try:
+            cam = Camera(prim_path=prim_path, resolution=res)
+            cam.initialize()
+            cameras[role] = cam
+        except Exception as exc:
+            carb.log_warn(f"CleanBot RTX camera '{role}' ({prim_path}) attach failed: {exc!r}")
     setattr(sys, "_cleanbot_cameras", cameras)
     return cameras
 

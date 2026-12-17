@@ -293,6 +293,7 @@ class IsaacCameraClient:
         self.port = int(port)
         self.timeout_s = float(timeout_s)
         self.last_error: str | None = None
+        self.last_fetch_live_rtx: bool = False
 
     def check_health(self) -> dict[str, Any]:
         url = f"http://{self.host}:{self.port}/health"
@@ -314,14 +315,19 @@ class IsaacCameraClient:
         try:
             with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
                 if resp.status != 200:
+                    self.last_fetch_live_rtx = False
                     return None
                 data = resp.read()
                 if data:
                     self.last_error = None
+                    live_hdr = resp.headers.get("X-CleanBot-Live-RTX") if hasattr(resp, "headers") else None
+                    self.last_fetch_live_rtx = live_hdr != "0"
                     return data
+                self.last_fetch_live_rtx = False
                 return None
         except Exception as exc:
             self.last_error = f"Camera HTTP fetch failed: {exc}"
+            self.last_fetch_live_rtx = False
             return None
 
     def fetch_rgb(self, camera_role: str = "front") -> np.ndarray | None:
@@ -361,6 +367,8 @@ class SimCleanerAdapter(CleanerHAL):
         self._attachment_type = str(self._site_cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
         self._lighting = "day"
         self._active_camera = "front"
+        self._camera_live_rtx = False
+        self._camera_live_rtx_by_role: dict[str, bool] = {cam: False for cam in VALID_CAMERAS}
         self._cleaning_mode = CleaningMode.IDLE.value
         self._nominal_chute_angle_deg = 45.0
         self._chute_angle_deg = 45.0
@@ -455,11 +463,23 @@ class SimCleanerAdapter(CleanerHAL):
         kit_ok = bool(ping.get("ok"))
         cam_health = self.cam.check_health() if kit_ok else {"ok": False, "error": "Kit offline"}
         cam_ok = bool(cam_health.get("ok"))
+        cam_live_rtx = False
+        cams_map = cam_health.get("cameras") if isinstance(cam_health, dict) else None
+        if isinstance(cams_map, dict):
+            with self._lock:
+                for role_k in VALID_CAMERAS:
+                    slot = cams_map.get(role_k)
+                    if isinstance(slot, dict):
+                        is_live = bool(slot.get("live_rtx", slot.get("ready") and int(slot.get("frames", 0)) > 0))
+                        self._camera_live_rtx_by_role[role_k] = is_live
+                cam_live_rtx = bool(self._camera_live_rtx_by_role.get(self._active_camera, False))
+                self._camera_live_rtx = cam_live_rtx
         state = self.kit.send_command("get_state", timeout_s=min(0.8, self.cfg.timeout_s)) if kit_ok else {}
         return {
             "reachable": kit_ok,
             "kit_tcp_ok": kit_ok,
             "camera_http_ok": cam_ok,
+            "camera_live_rtx": cam_live_rtx,
             "host": self.cfg.host,
             "kit_port": self.cfg.kit_port,
             "camera_port": self.cfg.camera_port,
@@ -740,6 +760,16 @@ class SimCleanerAdapter(CleanerHAL):
     def get_active_camera(self) -> str:
         with self._lock:
             return self._active_camera
+
+    @property
+    def camera_live_rtx(self) -> bool:
+        with self._lock:
+            return bool(self._camera_live_rtx_by_role.get(self._active_camera, self._camera_live_rtx))
+
+    def is_camera_live_rtx(self, camera_role: str | None = None) -> bool:
+        with self._lock:
+            role = _validate_camera_role(camera_role) if camera_role is not None else self._active_camera
+            return bool(self._camera_live_rtx_by_role.get(role, False))
 
     def _sync_deck_to_kit_unlocked(self, *, force: bool = True) -> None:
         mods, _, _, _, led = self._compute_modules_unlocked()
@@ -1239,6 +1269,8 @@ class SimCleanerAdapter(CleanerHAL):
             if self._connected:
                 self.stop()
             self._connected = False
+            self._camera_live_rtx = False
+            self._camera_live_rtx_by_role = {cam: False for cam in VALID_CAMERAS}
 
     def _refresh_state_from_kit_unlocked(self) -> dict[str, Any] | None:
         if not self._connected:
@@ -1407,6 +1439,8 @@ class SimCleanerAdapter(CleanerHAL):
             self._attachment_type = att
             self._cleaning_mode = CleaningMode.IDLE.value
             self._last_deck_signature = None
+            self._camera_live_rtx = False
+            self._camera_live_rtx_by_role = {cam: False for cam in VALID_CAMERAS}
             self._reset_watchdog_unlocked()
             self._res.reset(battery_pct=96.0, attachment_type=att, environment=str(cfg.get("environment", "outdoor_winter")))
             if self._connected:
@@ -2230,7 +2264,13 @@ class SimCleanerAdapter(CleanerHAL):
 
     def get_live_camera_jpeg(self, camera_role: str = "front") -> bytes | None:
         role = _validate_camera_role(camera_role)
-        return self.cam.fetch_jpeg(camera_role=role)
+        data = self.cam.fetch_jpeg(camera_role=role)
+        live_rtx = bool(data) and bool(getattr(self.cam, "last_fetch_live_rtx", True))
+        with self._lock:
+            self._camera_live_rtx_by_role[role] = live_rtx
+            if role == self._active_camera:
+                self._camera_live_rtx = live_rtx
+        return data
 
     def capture_frame(
         self,
@@ -2240,7 +2280,11 @@ class SimCleanerAdapter(CleanerHAL):
     ) -> CapturedFrame:
         role = _validate_camera_role(camera_role)
         rgb = self.cam.fetch_rgb(camera_role=role)
+        live_rtx = (rgb is not None) and bool(getattr(self.cam, "last_fetch_live_rtx", True))
         with self._lock:
+            self._camera_live_rtx_by_role[role] = live_rtx
+            if role == self._active_camera:
+                self._camera_live_rtx = live_rtx
             res = self._res.snapshot()
             if rgb is None:
                 base_role = "floor" if role == "floor" else "front"

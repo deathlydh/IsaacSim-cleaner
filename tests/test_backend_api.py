@@ -461,21 +461,28 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(tel_robot0["crowd_count"], 0)
 
         # 3. POST /api/v1/system/nav-engine (offline fallback + python_a_star + online bridge mock)
-        r_nav_ros = self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "ros2_nav2"})
-        self.assertEqual(r_nav_ros.status_code, 200)
-        d_nav_ros = r_nav_ros.json()
-        self.assertTrue(d_nav_ros["ok"])
-        self.assertEqual(d_nav_ros["requested_nav_engine"], "ros2_nav2")
-        self.assertEqual(d_nav_ros["nav_engine"], "ros2_nav2")
-        self.assertFalse(d_nav_ros["nav2_wsl_connected"])
-        self.assertTrue(d_nav_ros["fallback_active"])
-        self.assertTrue(d_nav_ros["message"])
-
-        # Mocked online WSL2 bridge reports connected=True and fallback_active=False
         sys_mgr = self.app.state.services()["system_manager"]
         old_bridge = sys_mgr._nav2_bridge
         try:
-            sys_mgr._nav2_bridge = types.SimpleNamespace(probe=lambda timeout_s=0.35: {"connected": True})
+            sys_mgr._nav2_bridge = types.SimpleNamespace(
+                probe=lambda timeout_s=0.35: {"connected": False},
+                is_connected=lambda: False,
+            )
+            r_nav_ros = self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "ros2_nav2"})
+            self.assertEqual(r_nav_ros.status_code, 200)
+            d_nav_ros = r_nav_ros.json()
+            self.assertTrue(d_nav_ros["ok"])
+            self.assertEqual(d_nav_ros["requested_nav_engine"], "ros2_nav2")
+            self.assertEqual(d_nav_ros["nav_engine"], "ros2_nav2")
+            self.assertFalse(d_nav_ros["nav2_wsl_connected"])
+            self.assertTrue(d_nav_ros["fallback_active"])
+            self.assertTrue(d_nav_ros["message"])
+
+            # Mocked online WSL2 bridge reports connected=True and fallback_active=False
+            sys_mgr._nav2_bridge = types.SimpleNamespace(
+                probe=lambda timeout_s=0.35: {"connected": True},
+                is_connected=lambda: True,
+            )
             r_nav_online = self.client.post("/api/v1/system/nav-engine", json={"nav_engine": "ros2_nav2"})
             self.assertEqual(r_nav_online.status_code, 200)
             self.assertTrue(r_nav_online.json()["nav2_wsl_connected"])
@@ -1421,6 +1428,160 @@ class TestLauncherRestartExistingGuard(unittest.TestCase):
         self.assertIn("CLEANBOT_ALLOW_REAL_SPAWN=1", unified_txt)
         self.assertIn("Службы", unified_txt)
         self.assertNotIn("start_cleaner_3d.bat", unified_txt)
+
+    def test_camera_live_rtx_flag_and_live_cv_telemetry_sync(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import cv2
+        import numpy as np
+
+        kit_port = _pick_unused_local_port()
+        cam_port = _pick_unused_local_port()
+        cam_state = {"serve_live": False}
+
+        class _LiveKitHandler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                while True:
+                    raw = self.rfile.readline(65536)
+                    if not raw:
+                        break
+                    req = json.loads(raw.decode("utf-8"))
+                    cmd = req.get("cmd")
+                    if cmd == "get_state":
+                        resp = {
+                            "ok": True,
+                            "pose": {"x": -17.2, "y": -10.8, "yaw_deg": 0.0},
+                            "vx": 0.0,
+                            "wz": 0.0,
+                            "active_camera": "front",
+                        }
+                    else:
+                        resp = {"ok": True, "cmd": cmd}
+                    self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+
+        class _ToggleCamHttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/health"):
+                    body = json.dumps({
+                        "ok": True,
+                        "cameras": {
+                            "front": {
+                                "frames": 5 if cam_state["serve_live"] else 0,
+                                "ready": bool(cam_state["serve_live"]),
+                                "live_rtx": bool(cam_state["serve_live"]),
+                            }
+                        },
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path.startswith("/frame.jpg"):
+                    if not cam_state["serve_live"]:
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    img = np.full((180, 320, 3), (180, 200, 220), dtype=np.uint8)
+                    ok, enc = cv2.imencode(".jpg", img)
+                    data = enc.tobytes() if ok else b""
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("X-CleanBot-Live-RTX", "1")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        tcp_srv = _ReuseMockKitTcpServer(("127.0.0.1", kit_port), _LiveKitHandler)
+        http_srv = ThreadingHTTPServer(("127.0.0.1", cam_port), _ToggleCamHttpHandler)
+        t1 = threading.Thread(target=tcp_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t2 = threading.Thread(target=http_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t1.start()
+        t2.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sim = SimCleanerAdapter(
+                    SimCleanerConfig(
+                        host="127.0.0.1",
+                        kit_port=kit_port,
+                        camera_port=cam_port,
+                        timeout_s=0.5,
+                        camera_timeout_s=0.3,
+                    ),
+                    site_id="street_plaza",
+                )
+                app = create_app(
+                    db_path=root / "t.db",
+                    media_dir=root / "m",
+                    outbox_path=root / "o.jsonl",
+                    blackbox_dir=root / "bb",
+                    sim_adapter=sim,
+                    allow_real_spawn=False,
+                    seed_historical=False,
+                )
+                with TestClient(app) as client:
+                    # 1. Switch to isaac mode while :8765 has frames=0 -> camera_live_rtx MUST be False!
+                    r_mode = client.post("/api/v1/system/mode", json={"mode": "isaac"})
+                    self.assertEqual(r_mode.status_code, 200)
+                    self.assertFalse(r_mode.json()["camera_live_rtx"])
+
+                    r_jpg_fb = client.get("/api/v1/camera/latest.jpg?overlay=1&camera=front")
+                    self.assertEqual(r_jpg_fb.status_code, 200)
+                    tel_fb = client.get("/api/v1/telemetry").json()
+                    self.assertFalse(tel_fb["camera_live_rtx"])
+                    self.assertFalse(tel_fb["robot"]["camera_live_rtx"])
+
+                    # Live CV analysis from CameraStreamManager MUST propagate into telemetry.cv!
+                    cam_mgr = app.state.services()["camera_manager"]
+                    last_an = cam_mgr.get_last_analysis("front")
+                    self.assertIsNotNone(last_an)
+                    assert last_an is not None
+                    self.assertGreater(last_an["processing_ms"], 0.0)
+                    self.assertAlmostEqual(
+                        tel_fb["cv"]["last_cleanliness_score"], last_an["last_cleanliness_score"], places=2
+                    )
+                    self.assertAlmostEqual(tel_fb["cv"]["processing_ms"], last_an["processing_ms"], places=2)
+                    self.assertEqual(tel_fb["cv"]["active_detections"], last_an["active_detections"])
+
+                    # 2. When :8765 starts serving live RTX frames -> camera_live_rtx flips True!
+                    cam_state["serve_live"] = True
+                    time.sleep(0.20)  # expire 0.18s overlay cache so fresh live frame is fetched
+                    r_jpg_live = client.get("/api/v1/camera/latest.jpg?overlay=1&camera=front")
+                    self.assertEqual(r_jpg_live.status_code, 200)
+                    tel_live = client.get("/api/v1/telemetry").json()
+                    st_live = client.get("/api/v1/system/status").json()
+                    self.assertTrue(tel_live["camera_live_rtx"])
+                    self.assertTrue(tel_live["robot"]["camera_live_rtx"])
+                    self.assertTrue(st_live["camera_live_rtx"])
+
+                    # 3. Fresher mission checkpoint takes precedence over older camera_manager analysis
+                    mm = app.state.services()["mission_manager"]
+                    with mm._lock:
+                        mm._last_cv = {
+                            "last_cleanliness_score": 41.5,
+                            "sensor_occlusion_pct": 12.0,
+                            "processing_ms": 9.9,
+                            "active_detections": 7,
+                        }
+                        mm._last_cv_ts = time.monotonic() + 10.0
+                    tel_mission = client.get("/api/v1/telemetry").json()
+                    self.assertAlmostEqual(tel_mission["cv"]["last_cleanliness_score"], 41.5, places=2)
+                    self.assertEqual(tel_mission["cv"]["active_detections"], 7)
+        finally:
+            tcp_srv.shutdown()
+            tcp_srv.server_close()
+            http_srv.shutdown()
+            http_srv.server_close()
+            t1.join(timeout=1.5)
+            t2.join(timeout=1.5)
 
 
 if __name__ == "__main__":

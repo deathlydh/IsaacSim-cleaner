@@ -422,6 +422,7 @@ class CleanerCameraHttpServer:
         quality: int = 84,
         camera_providers: dict[str, Callable[[], Any]] | None = None,
         synthetic_fallback: bool = False,
+        rtx_attach_cooldown_s: float = 5.0,
     ) -> None:
         self.host = str(host)
         self.port = int(port)
@@ -429,15 +430,16 @@ class CleanerCameraHttpServer:
         self.quality = max(10, min(98, int(quality)))
         self._providers: dict[str, Callable[[], Any]] = dict(camera_providers or {})
         self._synthetic_fallback: bool = bool(synthetic_fallback)
+        self._rtx_attach_cooldown_s: float = max(0.0, float(rtx_attach_cooldown_s))
 
         self._lock = threading.Lock()
         self._buffers: dict[str, dict[str, Any]] = {
-            cam: {"jpeg": None, "width": 0, "height": 0, "frames": 0, "ts": None}
+            cam: {"jpeg": None, "width": 0, "height": 0, "frames": 0, "ts": None, "synthetic": False}
             for cam in VALID_CAMERAS
         }
         self._active_camera: str = "front"
         self._requested_cameras: set[str] = set()
-        self._rtx_attach_attempted: set[str] = set()
+        self._rtx_attach_attempted: dict[str, float] = {}
         self._kit_attached: bool = False
         self._last_poll_ts = 0.0
         self._poll_toggle = 0
@@ -480,7 +482,7 @@ class CleanerCameraHttpServer:
         with self._lock:
             return self._active_camera
 
-    def update_frame(self, rgb: np.ndarray, camera: str = "front") -> bool:
+    def update_frame(self, rgb: np.ndarray, camera: str = "front", *, synthetic: bool = False) -> bool:
         cam_key = str(camera).strip().lower()
         if cam_key not in VALID_CAMERAS:
             return False
@@ -498,6 +500,7 @@ class CleanerCameraHttpServer:
             slot["height"] = int(arr.shape[0])
             slot["frames"] += 1
             slot["ts"] = now
+            slot["synthetic"] = bool(synthetic)
         return True
 
     def get_latest_jpeg(self, camera: str = "front") -> bytes | None:
@@ -515,10 +518,17 @@ class CleanerCameraHttpServer:
             raw_pose = getattr(ctrl, "pose", [0.0, 0.0, 0.0]) if ctrl is not None else [0.0, 0.0, 0.0]
             pose_t = (float(raw_pose[0]), float(raw_pose[1]), float(raw_pose[2]))
             rgb = render_synthetic_camera_frame(cam_key, site_id=site_id, pose=pose_t, lighting=lighting)
-            self.update_frame(rgb, camera=cam_key)
+            self.update_frame(rgb, camera=cam_key, synthetic=True)
             with self._lock:
                 jpeg = self._buffers[cam_key]["jpeg"]
         return jpeg
+
+    def is_latest_synthetic(self, camera: str = "front") -> bool:
+        cam_key = str(camera).strip().lower()
+        if cam_key not in VALID_CAMERAS:
+            return True
+        with self._lock:
+            return bool(self._buffers[cam_key].get("synthetic", False))
 
     def health(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -528,12 +538,14 @@ class CleanerCameraHttpServer:
             for k in VALID_CAMERAS:
                 slot = self._buffers[k]
                 age = round(max(0.0, now - slot["ts"]), 3) if slot["ts"] is not None else None
+                is_synth = bool(slot.get("synthetic", False))
                 cams[k] = {
                     "frames": int(slot["frames"]),
                     "width": int(slot["width"]),
                     "height": int(slot["height"]),
                     "age_s": age,
                     "ready": slot["jpeg"] is not None,
+                    "live_rtx": bool(slot["jpeg"] is not None and not is_synth),
                 }
         return {
             "ok": True,
@@ -567,16 +579,25 @@ class CleanerCameraHttpServer:
         stage: Any | None = None,
         prim_path: str | None = None,
     ) -> Any | None:
-        """Lazily attach a lightweight RTX Camera ONCE on Kit's main thread (never destroys RenderProducts)."""
+        """Lazily attach a lightweight RTX Camera on Kit's main thread (never destroys RenderProducts).
+
+        If a transient error occurs, retries after `_rtx_attach_cooldown_s` while `frames == 0`
+        (or only synthetic frames exist) instead of permanently banning the camera.
+        """
         if cam_key not in VALID_CAMERAS or self._switching_stage:
             return None
         live_reg = getattr(sys, "_cleanbot_cameras", None)
         if isinstance(live_reg, dict) and cam_key in live_reg:
             return live_reg[cam_key]
+        now = time.monotonic()
         with self._lock:
-            if cam_key in self._rtx_attach_attempted:
+            slot = self._buffers[cam_key]
+            if int(slot["frames"]) > 0 and not bool(slot.get("synthetic", False)):
                 return None
-            self._rtx_attach_attempted.add(cam_key)
+            last_attempt = self._rtx_attach_attempted.get(cam_key)
+            if last_attempt is not None and (now - last_attempt) < self._rtx_attach_cooldown_s:
+                return None
+            self._rtx_attach_attempted[cam_key] = now
 
         spec = _CAMERA_SPECS[cam_key]
         ctrl = getattr(sys, _CTRL_SYS_ATTR, None)
@@ -618,18 +639,28 @@ class CleanerCameraHttpServer:
                 except Exception:
                     pass
 
-                cam_obj = Camera(prim_path=target_path, resolution=tuple(spec["resolution"]), frequency=10)
+                cam_obj = Camera(prim_path=target_path, resolution=tuple(spec["resolution"]))
                 cam_obj.initialize()
                 if not isinstance(live_reg, dict):
                     live_reg = {}
                     setattr(sys, "_cleanbot_cameras", live_reg)
                 live_reg[cam_key] = cam_obj
+                with self._lock:
+                    self._rtx_attach_attempted.pop(cam_key, None)
                 return cam_obj
-            except Exception:
-                pass
+            except Exception as exc:
+                try:
+                    import carb
 
-        # Clean labeled synthetic fallback only if Kit RTX attach is unavailable for requested side cameras
-        if cam_key in ("left", "right") and (self._kit_attached or self._synthetic_fallback):
+                    carb.log_warn(
+                        f"CleanBot RTX camera '{cam_key}' ({target_path}) attach failed "
+                        f"(retry in {self._rtx_attach_cooldown_s:.1f}s): {exc!r}"
+                    )
+                except Exception:
+                    pass
+
+        # Clean labeled synthetic fallback only when explicitly enabled
+        if cam_key in ("left", "right") and self._synthetic_fallback:
             site_id = str(getattr(ctrl, "site_id", "street_plaza")) if ctrl is not None else "street_plaza"
             lighting = str(getattr(ctrl, "lighting", "day")) if ctrl is not None else "day"
             raw_pose = getattr(ctrl, "pose", [0.0, 0.0, 0.0]) if ctrl is not None else [0.0, 0.0, 0.0]
@@ -641,6 +672,7 @@ class CleanerCameraHttpServer:
                     lighting=lighting,
                 ),
                 camera=cam_key,
+                synthetic=True,
             )
         return None
 
@@ -689,7 +721,7 @@ class CleanerCameraHttpServer:
                     cam = None
             elif isinstance(live_reg, dict) and cam_key in live_reg:
                 cam = live_reg.get(cam_key)
-            elif self._kit_attached and (cam_key == active_cam or cam_key in req_cams):
+            elif self._kit_attached and (cam_key in ("front", "floor") or cam_key == active_cam or cam_key in req_cams):
                 cam = self._maybe_attach_live_rtx_camera(cam_key)
                 live_reg = getattr(sys, "_cleanbot_cameras", None)
 
@@ -765,6 +797,7 @@ class CleanerCameraHttpServer:
                         self.send_header("Content-Type", "image/jpeg")
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(len(jpeg)))
+                        self.send_header("X-CleanBot-Live-RTX", "0" if owner.is_latest_synthetic(cam) else "1")
                         self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Connection", "close")
                         self.end_headers()

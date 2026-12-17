@@ -111,6 +111,7 @@ export interface SystemStatus {
   pedestrians: PedestrianTelemetry[];
   deep_snow_hazards: DeepSnowHazard[];
   active_camera: CameraRole;
+  camera_live_rtx: boolean;
   watchdog_ok: boolean;
   watchdog_age_ms: number;
   wheel_slip_pct: number;
@@ -290,6 +291,7 @@ export interface RobotTelemetry {
   pedestrians: PedestrianTelemetry[];
   deep_snow_hazards: DeepSnowHazard[];
   active_camera: CameraRole;
+  camera_live_rtx: boolean;
   watchdog_ok: boolean;
   watchdog_age_ms: number;
   wheel_slip_pct: number;
