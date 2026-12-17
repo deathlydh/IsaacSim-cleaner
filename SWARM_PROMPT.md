@@ -1,3 +1,15 @@
+> **[ARCHIVED / Этап 0 — Исторический промпт начальной сборки]**
+>
+> Данный документ сохранён исключительно как исторический артефакт Этапа 0 (первичной постановки задачи до итераций Этапов 1–6) и **не отражает** финальную архитектуру Engineering MVP (4WD база, 4 камеры, ONNX YOLO + OpenCV CV, WSL2 ROS 2 Humble Nav2/SLAM, Watchdog 0.5 с, Чёрный ящик 5 Гц и единый веб-оркестратор `CleanBot_Start.bat`).
+>
+> **Актуальная документация комплекса CleanBot S1:**
+> - [`README.md`](README.md) — актуальный обзор, 1-клик запуск через `CleanBot_Start.bat` и панель «Службы»;
+> - [`docs/VERIFICATION_MATRIX.md`](docs/VERIFICATION_MATRIX.md) — полная матрица верификации требований Engineering MVP;
+> - [`docs/DECISIONS.md`](docs/DECISIONS.md) — журнал архитектурных решений (ADR-001 — ADR-008);
+> - [`docs/SIM_TO_REAL_TRANSFER_GUIDE.md`](docs/SIM_TO_REAL_TRANSFER_GUIDE.md) — руководство по переносу Sim-to-Real на физический робот.
+
+---
+
 # Готовый промпт для запуска `/swarm` в новом чате
 
 Открой папку **`D:\IsaacSim-cleaner`** в Antigravity, создай **новый чат** и отправь следующий текст целиком:
