@@ -17,9 +17,11 @@ import threading
 import time
 from typing import Any, Callable
 
+import cv2
 import numpy as np
 
 from adapters.base import (
+    VALID_CAMERAS,
     AttachmentType,
     CapturedFrame,
     CleanerHAL,
@@ -47,6 +49,84 @@ def _utc_now_iso() -> str:
 
 def _wrap_angle_deg(angle: float) -> float:
     return (float(angle) + 180.0) % 360.0 - 180.0
+
+
+def _validate_camera_role(camera_role: str) -> str:
+    role = str(camera_role).strip().lower()
+    if role not in VALID_CAMERAS:
+        raise ValueError(f"Unsupported camera_role {camera_role!r}; expected one of {VALID_CAMERAS}")
+    return role
+
+
+def _stylize_4cam_rgb(
+    base_rgb: np.ndarray,
+    *,
+    camera_role: str,
+    site_id: str,
+    pose: tuple[float, float, float],
+) -> np.ndarray:
+    """Apply distinct side-camera perspective/palette styling and non-ROI bottom-left HUD label."""
+    img = base_rgb.copy()
+    h, w = img.shape[:2]
+
+    if camera_role == "left":
+        shift_x = int(w * 0.06)
+        mat = np.float32([[1.0, -0.05, shift_x], [0.0, 1.0, 0.0]])
+        img = cv2.warpAffine(img, mat, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        f = img.astype(np.float32)
+        f[:, :, 0] *= 0.88
+        f[:, :, 1] = np.clip(f[:, :, 1] * 1.04 + 6.0, 0.0, 255.0)
+        f[:, :, 2] = np.clip(f[:, :, 2] * 1.12 + 12.0, 0.0, 255.0)
+        img = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        pts = np.array([[w - int(w * 0.14), h], [w, h - int(h * 0.28)], [w, h]], dtype=np.int32)
+        cv2.fillPoly(img, [pts], (118, 28, 36))
+    elif camera_role == "right":
+        shift_x = -int(w * 0.06)
+        mat = np.float32([[1.0, 0.05, shift_x], [0.0, 1.0, 0.0]])
+        img = cv2.warpAffine(img, mat, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        f = img.astype(np.float32)
+        f[:, :, 0] = np.clip(f[:, :, 0] * 1.12 + 12.0, 0.0, 255.0)
+        f[:, :, 1] = np.clip(f[:, :, 1] * 1.03 + 5.0, 0.0, 255.0)
+        f[:, :, 2] *= 0.86
+        img = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        pts = np.array([[0, h - int(h * 0.28)], [int(w * 0.14), h], [0, h]], dtype=np.int32)
+        cv2.fillPoly(img, [pts], (118, 28, 36))
+
+    # Bottom-left HUD badge strictly outside CV ground ROI (bottom 11.5% is excluded by CV)
+    hud_meta = {
+        "front": ("CAM: FRONT (0 deg)", (56, 152, 248)),
+        "left": ("CAM: LEFT (+90 deg)", (34, 211, 238)),
+        "right": ("CAM: RIGHT (-90 deg)", (251, 191, 36)),
+        "floor": ("CAM: FLOOR (-42 deg)", (168, 85, 247)),
+    }
+    label, accent = hud_meta[camera_role]
+    by1 = h - 8
+    by0 = max(int(h * 0.90), by1 - 44)
+    bx0, bx1 = 14, min(w - 14, 370)
+    cv2.rectangle(img, (bx0, by0), (bx1, by1), (12, 18, 28), thickness=-1)
+    cv2.rectangle(img, (bx0, by0), (bx0 + 6, by1), accent, thickness=-1)
+    cv2.rectangle(img, (bx0, by0), (bx1, by1), accent, thickness=1)
+    cv2.putText(
+        img,
+        label,
+        (bx0 + 14, by0 + 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.54,
+        (242, 248, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        img,
+        f"{site_id} | x={pose[0]:.1f} y={pose[1]:.1f} yaw={pose[2]:.0f}",
+        (bx0 + 14, by1 - 7),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (164, 184, 210),
+        1,
+        cv2.LINE_AA,
+    )
+    return img
 
 
 def _point_to_segment_distance(
@@ -169,6 +249,7 @@ class MockCleanerAdapter(CleanerHAL):
         obstacle_wait_limit_s: float = 8.0,
         fast_wait_scale: float = 0.05,
         fast_sim: bool | None = None,
+        watchdog_timeout_s: float = 0.5,
     ) -> None:
         self._lock = threading.RLock()
         self.seed = int(seed)
@@ -176,15 +257,22 @@ class MockCleanerAdapter(CleanerHAL):
         self.obstacle_wait_limit_s = float(obstacle_wait_limit_s)
         self.fast_wait_scale = max(0.005, min(1.0, float(fast_wait_scale)))
         self.fast_sim = (self.step_sleep_s == 0.0) if fast_sim is None else bool(fast_sim)
+        self.watchdog_timeout_s = max(0.05, float(watchdog_timeout_s))
 
         self.robot_cfg = load_robot_config()
         self._site_id = site_id
         self._site_cfg = load_site_config(site_id)
         self._attachment_type = str(self._site_cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
         self._lighting = "day"
+        self._active_camera = "front"
 
         self._connected = True
         self._estop_active = False
+        self._watchdog_armed = False
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_last_feed_mono: float | None = None
+        self._watchdog_age_ms = 0.0
         self._attachment_coupled = True
         self._scanning_active = False
         self._cleaning_mode = CleaningMode.IDLE.value
@@ -281,12 +369,13 @@ class MockCleanerAdapter(CleanerHAL):
 
     def _compute_modules_unlocked(self) -> tuple[ModuleStatus, bool, bool, bool]:
         """Compute exact 3-module hardware status & enforce HARD motion interlock."""
-        moving = (not self._estop_active) and (abs(self._vx) > 0.03 or abs(self._wz) > 0.05)
+        healthy = (not self._estop_active) and bool(self._watchdog_ok)
+        moving = healthy and (abs(self._vx) > 0.03 or abs(self._wz) > 0.05)
         interlock_ok = bool(
             moving
             and self._attachment_coupled
             and (self._cleaning_mode != CleaningMode.IDLE.value)
-            and (not self._estop_active)
+            and healthy
         )
         attachment_active = interlock_ok
         auger_active = bool(
@@ -307,8 +396,8 @@ class MockCleanerAdapter(CleanerHAL):
         fouled = self._res.is_sensor_fouled()
         mods = ModuleStatus(
             drive_base_moving=moving,
-            drive_base_ok=not self._estop_active,
-            perception_analyzing=bool((moving or self._scanning_active) and not self._estop_active),
+            drive_base_ok=healthy,
+            perception_analyzing=bool((moving or self._scanning_active) and healthy),
             perception_ok=not fouled,
             perception_snow_fouled=fouled,
             attachment_type=self._attachment_type,
@@ -319,7 +408,7 @@ class MockCleanerAdapter(CleanerHAL):
         return mods, auger_active, plow_down, brushes_active
 
     def _compute_led_color_unlocked(self, mods: ModuleStatus) -> str:
-        if self._estop_active:
+        if self._estop_active or (not self._watchdog_ok):
             return "red"
         if mods.perception_snow_fouled or self._obstacle_detected:
             return "amber"
@@ -330,6 +419,143 @@ class MockCleanerAdapter(CleanerHAL):
         if mods.drive_base_moving:
             return "green"
         return "blue"
+
+    # ------------------------------------------------------------------
+    # Stage 6: 0.5 s Safety Watchdog, 4WD Wheel Slip Model, and 4 Cameras
+    # ------------------------------------------------------------------
+    @property
+    def watchdog_ok(self) -> bool:
+        with self._lock:
+            return bool(self._watchdog_ok)
+
+    @property
+    def watchdog_age_ms(self) -> float:
+        with self._lock:
+            return float(self._watchdog_age_ms)
+
+    def _reset_watchdog_unlocked(self) -> None:
+        self._watchdog_armed = False
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_last_feed_mono = None
+        self._watchdog_age_ms = 0.0
+
+    def _feed_watchdog_unlocked(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        arm: bool | None = None,
+    ) -> None:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_age_ms = 0.0
+        if arm is not None:
+            self._watchdog_armed = bool(arm)
+        if self._watchdog_armed:
+            self._watchdog_last_feed_mono = now
+        else:
+            self._watchdog_last_feed_mono = None
+
+    def feed_watchdog(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        arm: bool | None = None,
+    ) -> dict[str, Any]:
+        """Reset/feed the 0.5 s safety watchdog (accepts injectable monotonic clock)."""
+        with self._lock:
+            self._feed_watchdog_unlocked(now_monotonic=now_monotonic, arm=arm)
+            return {
+                "watchdog_ok": bool(self._watchdog_ok),
+                "watchdog_age_ms": float(self._watchdog_age_ms),
+                "armed": bool(self._watchdog_armed),
+            }
+
+    def _check_watchdog_unlocked(self, now_monotonic: float | None = None) -> bool:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if self._watchdog_tripped:
+            self._watchdog_ok = False
+            if self._watchdog_last_feed_mono is not None:
+                elapsed_ms = max(0.0, (now - self._watchdog_last_feed_mono) * 1000.0)
+                self._watchdog_age_ms = round(
+                    max(self._watchdog_age_ms, self.watchdog_timeout_s * 1000.0, elapsed_ms), 1
+                )
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+            self._auger_load_pct = 0.0
+            return False
+
+        if not self._watchdog_armed:
+            self._watchdog_ok = True
+            self._watchdog_age_ms = 0.0
+            return True
+
+        ref_mono = self._watchdog_last_feed_mono if self._watchdog_last_feed_mono is not None else now
+        elapsed_s = max(0.0, now - ref_mono)
+        self._watchdog_age_ms = round(elapsed_s * 1000.0, 1)
+        if elapsed_s >= self.watchdog_timeout_s:
+            self._watchdog_tripped = True
+            self._watchdog_armed = False
+            self._watchdog_ok = False
+            self._watchdog_age_ms = round(max(self.watchdog_timeout_s * 1000.0, elapsed_s * 1000.0), 1)
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._vel_until_mono = 0.0
+            self._auger_load_pct = 0.0
+            return False
+
+        self._watchdog_ok = True
+        return True
+
+    def check_watchdog(self, now_monotonic: float | None = None) -> bool:
+        """Check 0.5 s safety watchdog; trips STOP & disengages front attachment on timeout."""
+        with self._lock:
+            return self._check_watchdog_unlocked(now_monotonic=now_monotonic)
+
+    def _compute_wheel_slip_pct_unlocked(self) -> float:
+        """4WD wheel slip model clamped strictly in [0.0, 45.0]%."""
+        if self._estop_active or (not self._watchdog_ok) or (abs(self._vx) <= 0.03 and abs(self._wz) <= 0.05):
+            return 0.0
+        speed_ratio = min(1.0, abs(self._vx) / 1.5)
+        turn_ratio = min(1.0, abs(self._wz) / 2.0)
+        motion_factor = min(1.0, 0.55 * speed_ratio + 0.45 * turn_ratio + 0.20)
+
+        on_ice = self._near_target_kind_unlocked("ice_patch", radius_extra=0.65)
+        on_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.65) or self._near_target_kind_unlocked(
+            "wet_hazard", radius_extra=0.65
+        )
+        ds_mode = self._deep_snow_mode
+        if ds_mode != "deep_snow_bite":
+            eval_mode, _, _ = self._evaluate_local_deep_snow_unlocked()
+            if eval_mode == "deep_snow_bite":
+                ds_mode = "deep_snow_bite"
+
+        if on_ice:
+            slip = 30.0 + 13.5 * motion_factor
+        elif ds_mode == "deep_snow_bite":
+            slip = 21.0 + 11.5 * motion_factor
+        elif on_wet:
+            slip = 15.0 + 8.0 * motion_factor
+        elif self._site_id == "campus_hall" or str(self._site_cfg.get("environment", "")) == "indoor":
+            slip = 1.2 + 1.6 * motion_factor
+        else:
+            slip = 2.4 + 4.0 * motion_factor
+
+        return round(max(0.0, min(45.0, slip)), 2)
+
+    def set_active_camera(self, camera: str) -> str:
+        cam = _validate_camera_role(camera)
+        with self._lock:
+            self._active_camera = cam
+            return cam
+
+    def get_active_camera(self) -> str:
+        with self._lock:
+            return self._active_camera
 
     def _tick_manual_velocity_unlocked(self) -> None:
         if self._vel_until_mono <= 0.0:
@@ -1037,6 +1263,7 @@ class MockCleanerAdapter(CleanerHAL):
             self._vy = 0.0
             self._wz = 0.0
             self._vel_until_mono = 0.0
+            self._reset_watchdog_unlocked()
             self._active_path = []
             self._swept_path.clear()
             self._cleaned_area_m2 = 0.0
@@ -1120,6 +1347,7 @@ class MockCleanerAdapter(CleanerHAL):
 
     def get_telemetry(self) -> CleanerTelemetry:
         with self._lock:
+            self._check_watchdog_unlocked()
             self._tick_manual_velocity_unlocked()
             if self._lidar_dirty or not self._last_lidar_points:
                 self._update_lidar_unlocked()
@@ -1144,6 +1372,7 @@ class MockCleanerAdapter(CleanerHAL):
                     self._nav2_wsl_connected = bool(self._nav2_bridge.is_connected())
                 except Exception:
                     self._nav2_wsl_connected = False
+            wheel_slip = self._compute_wheel_slip_pct_unlocked()
             return CleanerTelemetry(
                 pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 resources=res,
@@ -1187,6 +1416,10 @@ class MockCleanerAdapter(CleanerHAL):
                 nav2_wsl_connected=bool(self._nav2_wsl_connected),
                 pedestrians=peds_snap,
                 deep_snow_hazards=haz_snap,
+                active_camera=self._active_camera,
+                watchdog_ok=bool(self._watchdog_ok),
+                watchdog_age_ms=float(self._watchdog_age_ms),
+                wheel_slip_pct=float(wheel_slip),
             )
 
     def set_cleaning_mode(self, mode: CleaningMode | str, chute_angle_deg: float | None = None) -> bool:
@@ -1250,6 +1483,7 @@ class MockCleanerAdapter(CleanerHAL):
                 )
             self._manual_mode = False
             self._vel_until_mono = 0.0
+            self._reset_watchdog_unlocked()
             if cleaning_mode is not None:
                 self.set_cleaning_mode(cleaning_mode)
             start_xy = (self._pose.x, self._pose.y)
@@ -1630,6 +1864,7 @@ class MockCleanerAdapter(CleanerHAL):
             self._wz = 0.0
             self._auger_load_pct = 0.0
             self._vel_until_mono = 0.0
+            self._reset_watchdog_unlocked()
             self._active_path = []
 
     def safe_stop(self) -> None:
@@ -1640,11 +1875,13 @@ class MockCleanerAdapter(CleanerHAL):
             self._wz = 0.0
             self._auger_load_pct = 0.0
             self._vel_until_mono = 0.0
+            self._reset_watchdog_unlocked()
             self._active_path = []
 
     def clear_safe_stop(self) -> None:
         with self._lock:
             self._estop_active = False
+            self._reset_watchdog_unlocked()
 
     def set_velocity(self, vx: float, vy: float, wz: float, duration_s: float = 0.3) -> bool:
         with self._lock:
@@ -1656,13 +1893,19 @@ class MockCleanerAdapter(CleanerHAL):
             self._vx = max(-max_vx, min(max_vx, float(vx)))
             self._vy = max(-0.4, min(0.4, float(vy)))
             self._wz = max(-max_wz, min(max_wz, float(wz)))
-            self._manual_mode = True
+            is_moving_cmd = abs(self._vx) > 1e-3 or abs(self._vy) > 1e-3 or abs(self._wz) > 1e-3
+            self._manual_mode = is_moving_cmd
             now = time.monotonic()
-            dur = max(0.05, min(5.0, float(duration_s)))
-            self._vel_until_mono = now + dur
-            self._last_vel_tick = now
-            # Immediate micro-step so pose updates right away while velocity remains active until deadline
-            self._advance_kinematics_unlocked(min(0.05, dur))
+            if is_moving_cmd:
+                self._feed_watchdog_unlocked(now_monotonic=now, arm=True)
+                dur = max(0.05, min(5.0, float(duration_s)))
+                self._vel_until_mono = now + dur
+                self._last_vel_tick = now
+                # Immediate micro-step so pose updates right away while velocity remains active until deadline
+                self._advance_kinematics_unlocked(min(0.05, dur))
+            else:
+                self._vel_until_mono = 0.0
+                self._reset_watchdog_unlocked()
             return True
 
     def capture_frame(
@@ -1674,6 +1917,7 @@ class MockCleanerAdapter(CleanerHAL):
         override_targets: list[dict[str, Any]] | None = None,
         cleaned: bool = False,
     ) -> CapturedFrame:
+        role = _validate_camera_role(camera_role)
         with self._lock:
             self._scanning_active = True
             eff_light = lighting or self._lighting
@@ -1691,15 +1935,24 @@ class MockCleanerAdapter(CleanerHAL):
                 visible_targets.sort(
                     key=lambda t: math.hypot(float(t["x"]) - self._pose.x, float(t["y"]) - self._pose.y)
                 )
-            rgb = self._scene_sim.render_frame(
+            base_role = "floor" if role == "floor" else "front"
+            yaw_off = 90.0 if role == "left" else (-90.0 if role == "right" else 0.0)
+            eff_pose = (self._pose.x, self._pose.y, _wrap_angle_deg(self._pose.yaw_deg + yaw_off))
+            base_rgb = self._scene_sim.render_frame(
                 site_id=self._site_id,
-                camera_role=camera_role,
+                camera_role=base_role,
                 lighting=eff_light,
                 targets=visible_targets[:3],
                 cleaned=cleaned,
                 sensor_occlusion_pct=res.sensor_occlusion_pct,
-                robot_pose=(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                robot_pose=eff_pose,
                 pedestrian_visible=bool(self._pedestrian_active),
+            )
+            rgb = _stylize_4cam_rgb(
+                base_rgb,
+                camera_role=role,
+                site_id=self._site_id,
+                pose=(self._pose.x, self._pose.y, self._pose.yaw_deg),
             )
             self._scanning_active = False
             return CapturedFrame(
@@ -1708,7 +1961,7 @@ class MockCleanerAdapter(CleanerHAL):
                 height=int(rgb.shape[0]),
                 timestamp_utc=_utc_now_iso(),
                 source="mock_sim",
-                camera_role=camera_role,
+                camera_role=role,
                 site_id=self._site_id,
                 lighting=eff_light,
                 pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
@@ -1717,7 +1970,8 @@ class MockCleanerAdapter(CleanerHAL):
             )
 
     def get_live_camera_rgb(self, camera_role: str = "front") -> np.ndarray:
-        return self.capture_frame(camera_role=camera_role, lighting=self._lighting).image_rgb
+        role = _validate_camera_role(camera_role)
+        return self.capture_frame(camera_role=role, lighting=self._lighting).image_rgb
 
     def dock_and_service(
         self,

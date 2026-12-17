@@ -810,5 +810,179 @@ class TestLauncherNavEngineAndBat(unittest.TestCase):
         self.assertIn("47", txt)
 
 
+class TestNav2ClosedLoopAndFallback(unittest.TestCase):
+    def test_nav2_closed_loop_config_env_and_setter(self) -> None:
+        from adapters.sim_cleaner import SimCleanerAdapter, SimCleanerConfig
+
+        prev = os.environ.pop("CLEANBOT_NAV2_CLOSED_LOOP", None)
+        try:
+            # Default is False
+            cfg_def = Ros2Nav2BridgeConfig.from_env()
+            self.assertFalse(cfg_def.nav2_closed_loop)
+            bridge = Ros2Nav2Bridge(cfg_def)
+            self.assertFalse(bridge.nav2_closed_loop)
+            self.assertFalse(bridge.get_status()["nav2_closed_loop"])
+
+            # Setter toggles cleanly
+            self.assertTrue(bridge.set_nav2_closed_loop(True))
+            self.assertTrue(bridge.nav2_closed_loop)
+            self.assertTrue(bridge.get_status()["nav2_closed_loop"])
+            self.assertFalse(bridge.set_nav2_closed_loop(False))
+            self.assertFalse(bridge.nav2_closed_loop)
+
+            sim_def = SimCleanerAdapter(site_id="street_plaza")
+            self.assertFalse(sim_def.nav2_closed_loop)
+            self.assertTrue(sim_def.set_nav2_closed_loop(True))
+            self.assertTrue(sim_def.nav2_closed_loop)
+
+            # Env var CLEANBOT_NAV2_CLOSED_LOOP=1 enables on both Bridge and SimCleanerAdapter
+            os.environ["CLEANBOT_NAV2_CLOSED_LOOP"] = "1"
+            cfg_env = Ros2Nav2BridgeConfig.from_env()
+            self.assertTrue(cfg_env.nav2_closed_loop)
+            bridge_env = Ros2Nav2Bridge(cfg_env)
+            self.assertTrue(bridge_env.nav2_closed_loop)
+            sim_env = SimCleanerAdapter(SimCleanerConfig(), site_id="street_plaza")
+            self.assertTrue(sim_env.nav2_closed_loop)
+        finally:
+            if prev is None:
+                os.environ.pop("CLEANBOT_NAV2_CLOSED_LOOP", None)
+            else:
+                os.environ["CLEANBOT_NAV2_CLOSED_LOOP"] = prev
+
+    def test_sim_cleaner_nav2_closed_loop_streams_cmd_vel_to_kit_and_auto_fallbacks_to_pure_pursuit(self) -> None:
+        import sys
+        from adapters.sim_cleaner import SimCleanerAdapter, SimCleanerConfig
+
+        isaac_dir = REPO_ROOT / "tools" / "isaac"
+        if str(isaac_dir) not in sys.path:
+            sys.path.insert(0, str(isaac_dir))
+        from live_scene_controller import LiveCleanerController
+        from usd_env import import_pxr
+
+        _Gf, _Sdf, Usd, *_ = import_pxr()
+        stage = Usd.Stage.Open(str(REPO_ROOT / "scenes" / "street_plaza.usda"))
+        ctrl = LiveCleanerController(stage=stage, root=REPO_ROOT, watchdog_timeout_s=0.5)
+        ctrl.teleport_to_pose(stage, -15.5, -4.5, 0.0)
+
+        recorded_cmds: list[dict[str, Any]] = []
+        orig_handle = ctrl.handle_command
+
+        def _spy_handle(req: dict[str, Any], *, allow_deferred: bool = False) -> Any:
+            recorded_cmds.append(dict(req))
+            return orig_handle(req, allow_deferred=allow_deferred)
+
+        ctrl.handle_command = _spy_handle  # type: ignore[method-assign]
+        tcp_info = ctrl.start_tcp_server(host="127.0.0.1", port=0, attach_kit_stream=False)
+        tcp_port = int(tcp_info["port"])
+
+        stop_stepper = threading.Event()
+
+        def _stepper() -> None:
+            while not stop_stepper.is_set():
+                ctrl.step(0.08, stage=stage)
+                time.sleep(0.01)
+
+        stepper_t = threading.Thread(target=_stepper, daemon=True)
+        stepper_t.start()
+
+        relay = _LoopbackMockRelay(cmd_vx=0.95, cmd_wz=0.0, nav2_status="navigating")
+        relay.start()
+        bridge = Ros2Nav2Bridge(
+            Ros2Nav2BridgeConfig(
+                remote_host="127.0.0.1",
+                remote_port=relay.port,
+                listen_host="127.0.0.1",
+                listen_port=0,
+                heartbeat_timeout_s=0.12,
+                cmd_vel_max_age_s=0.12,
+                nav2_closed_loop=True,
+            )
+        )
+        try:
+            self.assertTrue(bridge.start())
+            self.assertTrue(bridge.probe(timeout_s=0.5)["connected"])
+            # Prime initial fresh /cmd_vel from loopback mock relay
+            bridge.send_state_and_goal(RobotPose(-15.5, -4.5, 0.0), 0.0, 0.0, [], goal=(-13.5, -4.5, 0.0))
+            deadline = time.monotonic() + 1.0
+            while bridge.get_cmd_vel() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNotNone(bridge.get_cmd_vel())
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_cam:
+                s_cam.bind(("127.0.0.1", 0))
+                unused_cam_port = int(s_cam.getsockname()[1])
+
+            sim = SimCleanerAdapter(
+                SimCleanerConfig(
+                    host="127.0.0.1",
+                    kit_port=tcp_port,
+                    camera_port=unused_cam_port,
+                    timeout_s=1.5,
+                    nav_poll_interval_s=0.015,
+                    nav2_closed_loop=True,
+                ),
+                site_id="street_plaza",
+            )
+            self.assertTrue(sim.connect())
+            eng_res = sim.set_nav_engine("ros2_nav2", nav2_bridge=bridge, nav2_closed_loop=True)
+            self.assertTrue(eng_res["ok"] and eng_res["nav2_wsl_connected"] and eng_res["nav2_closed_loop"])
+
+            # Phase A: Nav2 connected & fresh /cmd_vel -> streams set_robot_velocity directly to Kit!
+            recorded_cmds.clear()
+            nav_cl = sim.navigate_to(-13.5, -4.5, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, timeout_s=10.0)
+            self.assertEqual(nav_cl.status, "reached")
+            self.assertLessEqual(math.hypot(nav_cl.final_pose.x - (-13.5), nav_cl.final_pose.y - (-4.5)), 0.30)
+
+            vel_moves = [c for c in recorded_cmds if c.get("cmd") == "set_robot_velocity" and float(c.get("vx", 0.0)) > 0.3]
+            dtp_phase_a = [c for c in recorded_cmds if c.get("cmd") == "drive_to_pose"]
+            self.assertGreaterEqual(len(vel_moves), 2, "Nav2 closed-loop must drive Kit via set_robot_velocity stream")
+            self.assertEqual(len(dtp_phase_a), 0, "Fresh Nav2 closed-loop should not need Pure Pursuit drive_to_pose")
+            self.assertTrue(sim.get_telemetry().watchdog_ok, "Watchdog must remain healthy and cleanly disarmed on arrival")
+
+            # Phase B: Stop relay so Nav2 goes offline/stale -> automatic safe fallback to Pure Pursuit (drive_to_pose)
+            relay.stop()
+            time.sleep(0.18)
+            self.assertFalse(bridge.is_connected())
+            self.assertIsNone(bridge.get_cmd_vel())
+
+            recorded_cmds.clear()
+            nav_fb = sim.navigate_to(-11.5, -4.5, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, timeout_s=10.0)
+            self.assertEqual(nav_fb.status, "reached")
+            self.assertLessEqual(math.hypot(nav_fb.final_pose.x - (-11.5), nav_fb.final_pose.y - (-4.5)), 0.30)
+            dtp_phase_b = [c for c in recorded_cmds if c.get("cmd") == "drive_to_pose"]
+            self.assertGreaterEqual(len(dtp_phase_b), 1, "Stale/offline Nav2 MUST fall back to Pure Pursuit drive_to_pose")
+
+            # Phase C: Mid-leg drop (fresh Nav2 for 3 ticks, then stale/offline) -> seamless mid-leg fallback!
+            class _FlakyNav2Bridge:
+                def __init__(self) -> None:
+                    self.ticks = 0
+                    self.nav2_closed_loop = True
+
+                def is_connected(self) -> bool:
+                    return self.ticks < 3
+
+                def get_closed_loop_cmd_vel(self, pose, goal, lidar_points, **kwargs) -> dict[str, Any]:
+                    self.ticks += 1
+                    if self.ticks <= 3:
+                        return {"use_closed_loop": True, "vx": 0.9, "wz": 0.0, "source": "ros2_nav2", "connected": True}
+                    return {"use_closed_loop": False, "vx": None, "wz": None, "source": "pure_pursuit_fallback", "connected": False}
+
+            flaky = _FlakyNav2Bridge()
+            sim.set_nav_engine("ros2_nav2", nav2_bridge=flaky, nav2_closed_loop=True)
+            recorded_cmds.clear()
+            nav_mid = sim.navigate_to(-9.5, -4.5, 0.0, cleaning_mode=CleaningMode.SNOW_BLOWER, timeout_s=10.0)
+            self.assertEqual(nav_mid.status, "reached")
+            vel_mid = [c for c in recorded_cmds if c.get("cmd") == "set_robot_velocity" and float(c.get("vx", 0.0)) > 0.3]
+            dtp_mid = [c for c in recorded_cmds if c.get("cmd") == "drive_to_pose"]
+            self.assertGreaterEqual(len(vel_mid), 1, "Should stream set_robot_velocity while Nav2 is fresh")
+            self.assertGreaterEqual(len(dtp_mid), 1, "Should seamlessly switch to drive_to_pose when Nav2 drops mid-leg")
+        finally:
+            stop_stepper.set()
+            stepper_t.join(timeout=1.5)
+            ctrl.stop_tcp_server()
+            bridge.close()
+            relay.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

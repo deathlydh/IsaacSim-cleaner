@@ -93,6 +93,15 @@ def _env_int(name: str, default: int) -> int:
     return int(default)
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
 def _wrap_angle_rad(angle_rad: float) -> float:
     return (float(angle_rad) + math.pi) % (2.0 * math.pi) - math.pi
 
@@ -179,6 +188,7 @@ class Ros2Nav2BridgeConfig:
     max_wz_rps: float = 2.20
     default_cruise_vx_mps: float = 1.15
     pedestrian_stop_distance_m: float = 1.4
+    nav2_closed_loop: bool = False
 
     @classmethod
     def from_env(cls, *, site_id: str = "street_plaza") -> "Ros2Nav2BridgeConfig":
@@ -190,6 +200,7 @@ class Ros2Nav2BridgeConfig:
             ros_domain_bridge=_env_int("CLEANBOT_BRIDGE_DOMAIN_ID", CLEANBOT_ROS_DOMAIN_BRIDGE),
             ros_domain_nav2=_env_int("CLEANBOT_NAV2_DOMAIN_ID", CLEANBOT_ROS_DOMAIN_NAV2),
             site_id=site_id,
+            nav2_closed_loop=_env_bool("CLEANBOT_NAV2_CLOSED_LOOP", False),
         )
 
     def validate(self) -> None:
@@ -206,11 +217,19 @@ class Ros2Nav2BridgeConfig:
 class Ros2Nav2Bridge:
     """UDP/JSON bridge to WSL2 ROS 2 Humble Nav2 + SLAM with Python A* fallback."""
 
-    def __init__(self, config: Ros2Nav2BridgeConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: Ros2Nav2BridgeConfig | None = None,
+        *,
+        nav2_closed_loop: bool | None = None,
+    ) -> None:
         self.cfg = config or Ros2Nav2BridgeConfig.from_env()
+        if nav2_closed_loop is not None:
+            self.cfg.nav2_closed_loop = bool(nav2_closed_loop)
         self.cfg.validate()
 
         self._lock = threading.RLock()
+        self._nav2_closed_loop: bool = bool(self.cfg.nav2_closed_loop)
         self._sock: socket.socket | None = None
         self._local_port: int = int(self.cfg.listen_port)
         self._effective_remote_host: str = str(self.cfg.remote_host)
@@ -246,6 +265,18 @@ class Ros2Nav2Bridge:
     def local_port(self) -> int:
         with self._lock:
             return int(self._local_port)
+
+    @property
+    def nav2_closed_loop(self) -> bool:
+        with self._lock:
+            return bool(self._nav2_closed_loop)
+
+    def set_nav2_closed_loop(self, enabled: bool) -> bool:
+        """Enable/disable direct closed-loop Nav2 `/cmd_vel` streaming into Isaac Sim."""
+        with self._lock:
+            self._nav2_closed_loop = bool(enabled)
+            self.cfg.nav2_closed_loop = self._nav2_closed_loop
+            return self._nav2_closed_loop
 
     def start(self) -> bool:
         """Bind UDP socket and start background receiver thread."""
@@ -762,6 +793,73 @@ class Ros2Nav2Bridge:
             "planner_path": fb_path,
         }
 
+    def get_closed_loop_cmd_vel(
+        self,
+        pose: Any,
+        goal: Any,
+        lidar_points: Sequence[Any] | None,
+        *,
+        vx: float = 0.0,
+        wz: float = 0.0,
+        crowd_pedestrians: Sequence[dict[str, Any]] | None = None,
+        obstacles: Sequence[dict[str, Any]] | None = None,
+        max_age_s: float | None = None,
+        site_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Stream state+goal to WSL2 Nav2 and return fresh `(vx, wz)` iff `nav2_closed_loop` is enabled and fresh."""
+        with self._lock:
+            closed_loop_enabled = bool(self._nav2_closed_loop)
+        if not closed_loop_enabled:
+            return {
+                "use_closed_loop": False,
+                "vx": None,
+                "wz": None,
+                "source": "disabled",
+                "connected": self.is_connected(),
+                "status": "disabled",
+                "planner_path": [],
+            }
+
+        pose_d = _normalize_pose(pose)
+        goal_d = _normalize_goal(goal)
+        if self._running and self._sock is not None:
+            self.send_state_and_goal(
+                pose_d,
+                vx,
+                wz,
+                lidar_points,
+                goal=goal_d,
+                crowd_pedestrians=crowd_pedestrians,
+                obstacles=obstacles,
+                site_id=site_id,
+            )
+
+        nav2_cmd = self.get_cmd_vel(max_age_s=max_age_s)
+        if nav2_cmd is not None:
+            with self._lock:
+                status = self._nav2_status
+                path = list(self._planner_path)
+            return {
+                "use_closed_loop": True,
+                "vx": round(nav2_cmd[0], 4),
+                "wz": round(nav2_cmd[1], 4),
+                "source": "ros2_nav2",
+                "connected": True,
+                "status": status,
+                "planner_path": path,
+            }
+
+        connected = self.is_connected()
+        return {
+            "use_closed_loop": False,
+            "vx": None,
+            "wz": None,
+            "source": "pure_pursuit_fallback",
+            "connected": connected,
+            "status": "stale" if connected else "offline",
+            "planner_path": [],
+        }
+
     def get_status(self) -> dict[str, Any]:
         """Return full diagnostic status of the Windows <-> WSL2 Nav2 bridge."""
         with self._lock:
@@ -775,6 +873,7 @@ class Ros2Nav2Bridge:
                 "connected": connected,
                 "wsl_relay_alive": connected,
                 "fallback_active": not connected,
+                "nav2_closed_loop": bool(self._nav2_closed_loop),
                 "nav2_status": self._nav2_status if connected else "offline",
                 "ros_domain_bridge": int(self._remote_bridge_domain),
                 "ros_domain_nav2": int(self._remote_nav2_domain),

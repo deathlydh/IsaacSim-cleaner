@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import math
+import os
 import socket
 import threading
 import time
@@ -22,6 +23,7 @@ import cv2
 import numpy as np
 
 from adapters.base import (
+    VALID_CAMERAS,
     AttachmentType,
     CapturedFrame,
     CleanerHAL,
@@ -88,6 +90,95 @@ def _simplify_waypoints(
     return out
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(default)
+
+
+def _validate_camera_role(camera_role: str) -> str:
+    role = str(camera_role).strip().lower()
+    if role not in VALID_CAMERAS:
+        raise ValueError(f"Unsupported camera_role {camera_role!r}; expected one of {VALID_CAMERAS}")
+    return role
+
+
+def _stylize_4cam_rgb(
+    base_rgb: np.ndarray,
+    *,
+    camera_role: str,
+    site_id: str,
+    pose: tuple[float, float, float],
+) -> np.ndarray:
+    """Apply distinct side-camera perspective/palette styling and non-ROI bottom-left HUD label."""
+    img = base_rgb.copy()
+    h, w = img.shape[:2]
+
+    if camera_role == "left":
+        # Distinct port-side (+90 deg) perspective cue: horizontal shift, cool cyan balance, right-edge red shoulder
+        shift_x = int(w * 0.06)
+        mat = np.float32([[1.0, -0.05, shift_x], [0.0, 1.0, 0.0]])
+        img = cv2.warpAffine(img, mat, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        f = img.astype(np.float32)
+        f[:, :, 0] *= 0.88
+        f[:, :, 1] = np.clip(f[:, :, 1] * 1.04 + 6.0, 0.0, 255.0)
+        f[:, :, 2] = np.clip(f[:, :, 2] * 1.12 + 12.0, 0.0, 255.0)
+        img = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        pts = np.array([[w - int(w * 0.14), h], [w, h - int(h * 0.28)], [w, h]], dtype=np.int32)
+        cv2.fillPoly(img, [pts], (118, 28, 36))
+    elif camera_role == "right":
+        # Distinct starboard-side (-90 deg) perspective cue: opposite shift, warm amber balance, left-edge shoulder
+        shift_x = -int(w * 0.06)
+        mat = np.float32([[1.0, 0.05, shift_x], [0.0, 1.0, 0.0]])
+        img = cv2.warpAffine(img, mat, (w, h), borderMode=cv2.BORDER_REPLICATE)
+        f = img.astype(np.float32)
+        f[:, :, 0] = np.clip(f[:, :, 0] * 1.12 + 12.0, 0.0, 255.0)
+        f[:, :, 1] = np.clip(f[:, :, 1] * 1.03 + 5.0, 0.0, 255.0)
+        f[:, :, 2] *= 0.86
+        img = np.clip(f, 0.0, 255.0).astype(np.uint8)
+        pts = np.array([[0, h - int(h * 0.28)], [int(w * 0.14), h], [0, h]], dtype=np.int32)
+        cv2.fillPoly(img, [pts], (118, 28, 36))
+
+    # Compact bottom-left HUD badge positioned strictly below CV ROI (bottom 11.5% is excluded by CV)
+    hud_meta = {
+        "front": ("CAM: FRONT (0 deg)", (56, 152, 248)),
+        "left": ("CAM: LEFT (+90 deg)", (34, 211, 238)),
+        "right": ("CAM: RIGHT (-90 deg)", (251, 191, 36)),
+        "floor": ("CAM: FLOOR (-42 deg)", (168, 85, 247)),
+    }
+    label, accent = hud_meta[camera_role]
+    by1 = h - 8
+    by0 = max(int(h * 0.90), by1 - 44)
+    bx0, bx1 = 14, min(w - 14, 370)
+    cv2.rectangle(img, (bx0, by0), (bx1, by1), (12, 18, 28), thickness=-1)
+    cv2.rectangle(img, (bx0, by0), (bx0 + 6, by1), accent, thickness=-1)
+    cv2.rectangle(img, (bx0, by0), (bx1, by1), accent, thickness=1)
+    cv2.putText(
+        img,
+        label,
+        (bx0 + 14, by0 + 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.54,
+        (242, 248, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        img,
+        f"{site_id} | x={pose[0]:.1f} y={pose[1]:.1f} yaw={pose[2]:.0f}",
+        (bx0 + 14, by1 - 7),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (164, 184, 210),
+        1,
+        cv2.LINE_AA,
+    )
+    return img
+
+
 LOCKED_KIT_COMMANDS = (
     "ping",
     "get_state",
@@ -105,6 +196,7 @@ LOCKED_KIT_COMMANDS = (
     "clear_crowd",
     "spawn_deep_snow",
     "clear_deep_snow",
+    "set_active_camera",
     "safe_stop",
     "clear_safe_stop",
     "reset_snow_blanket",
@@ -135,6 +227,8 @@ class SimCleanerConfig:
     site_switch_timeout_s: float = 25.0
     nav_poll_interval_s: float = 0.08
     obstacle_wait_limit_s: float = 8.0
+    watchdog_timeout_s: float = 0.5
+    nav2_closed_loop: bool = False
 
 
 class LiveKitBridgeClient:
@@ -192,7 +286,7 @@ class LiveKitBridgeClient:
 
 
 class IsaacCameraClient:
-    """HTTP JPEG camera client for Isaac Sim :8765 (/frame.jpg?camera=front|floor & /health)."""
+    """HTTP JPEG camera client for Isaac Sim :8765 (/frame.jpg?camera=front|left|right|floor & /health)."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 8765, timeout_s: float = 1.2) -> None:
         self.host = host
@@ -214,7 +308,8 @@ class IsaacCameraClient:
             return {"ok": False, "error": self.last_error}
 
     def fetch_jpeg(self, camera_role: str = "front") -> bytes | None:
-        q = urllib.parse.urlencode({"camera": camera_role})
+        role = _validate_camera_role(camera_role)
+        q = urllib.parse.urlencode({"camera": role})
         url = f"http://{self.host}:{self.port}/frame.jpg?{q}"
         try:
             with urllib.request.urlopen(url, timeout=self.timeout_s) as resp:
@@ -252,6 +347,8 @@ class SimCleanerAdapter(CleanerHAL):
         site_id: str = "street_plaza",
         kit_client: LiveKitBridgeClient | None = None,
         camera_client: IsaacCameraClient | None = None,
+        nav2_closed_loop: bool | None = None,
+        watchdog_timeout_s: float | None = None,
     ) -> None:
         self.cfg = config or SimCleanerConfig()
         self._lock = threading.RLock()
@@ -263,6 +360,7 @@ class SimCleanerAdapter(CleanerHAL):
         self._site_cfg = load_site_config(site_id)
         self._attachment_type = str(self._site_cfg.get("attachment_type", AttachmentType.SNOW_PLOW_AUGER.value))
         self._lighting = "day"
+        self._active_camera = "front"
         self._cleaning_mode = CleaningMode.IDLE.value
         self._nominal_chute_angle_deg = 45.0
         self._chute_angle_deg = 45.0
@@ -272,6 +370,24 @@ class SimCleanerAdapter(CleanerHAL):
         self._nav_engine = "python_a_star"
         self._nav2_bridge: Any = None
         self._nav2_wsl_connected = False
+        resolved_cl = (
+            bool(nav2_closed_loop)
+            if nav2_closed_loop is not None
+            else (True if self.cfg.nav2_closed_loop else _env_bool("CLEANBOT_NAV2_CLOSED_LOOP", False))
+        )
+        self._nav2_closed_loop = resolved_cl
+        self._nav2_closed_loop_explicit = nav2_closed_loop is not None
+        self._nav2_closed_loop_active = False
+        self.cfg.nav2_closed_loop = resolved_cl
+        self.watchdog_timeout_s = max(
+            0.05, float(self.cfg.watchdog_timeout_s if watchdog_timeout_s is None else watchdog_timeout_s)
+        )
+        self._watchdog_armed = False
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_last_feed_mono: float | None = None
+        self._watchdog_age_ms = 0.0
+        self._kit_wheel_slip_pct: float | None = None
         self._attachment_coupled = True
         self._connected = False
         self._estop_active = False
@@ -352,12 +468,13 @@ class SimCleanerAdapter(CleanerHAL):
         }
 
     def _compute_modules_unlocked(self) -> tuple[ModuleStatus, bool, bool, bool, str]:
-        moving = (not self._estop_active) and (abs(self._vx) > 0.03 or abs(self._wz) > 0.05)
+        healthy = (not self._estop_active) and bool(self._watchdog_ok)
+        moving = healthy and (abs(self._vx) > 0.03 or abs(self._wz) > 0.05)
         interlock_ok = bool(
             moving
             and self._attachment_coupled
             and self._cleaning_mode != CleaningMode.IDLE.value
-            and (not self._estop_active)
+            and healthy
         )
         attachment_active = interlock_ok
         auger_active = bool(
@@ -378,7 +495,7 @@ class SimCleanerAdapter(CleanerHAL):
         fouled = self._res.is_sensor_fouled()
         led = (
             "red"
-            if self._estop_active
+            if (self._estop_active or (not self._watchdog_ok))
             else (
                 "amber"
                 if (fouled or self._obstacle_detected)
@@ -391,8 +508,8 @@ class SimCleanerAdapter(CleanerHAL):
         )
         mods = ModuleStatus(
             drive_base_moving=moving,
-            drive_base_ok=not self._estop_active,
-            perception_analyzing=moving and not self._estop_active,
+            drive_base_ok=healthy,
+            perception_analyzing=moving and healthy,
             perception_ok=not fouled,
             perception_snow_fouled=fouled,
             attachment_type=self._attachment_type,
@@ -401,6 +518,228 @@ class SimCleanerAdapter(CleanerHAL):
             attachment_active=attachment_active,
         )
         return mods, auger_active, plow_down, brushes_active, led
+
+    # ------------------------------------------------------------------
+    # Stage 6: 0.5 s Safety Watchdog, 4WD Wheel Slip Model, 4 Cameras & Nav2 Closed-Loop
+    # ------------------------------------------------------------------
+    @property
+    def watchdog_ok(self) -> bool:
+        with self._lock:
+            return bool(self._watchdog_ok)
+
+    @property
+    def watchdog_age_ms(self) -> float:
+        with self._lock:
+            return float(self._watchdog_age_ms)
+
+    def _reset_watchdog_unlocked(self) -> None:
+        self._watchdog_armed = False
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_last_feed_mono = None
+        self._watchdog_age_ms = 0.0
+
+    def _feed_watchdog_unlocked(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        arm: bool | None = None,
+    ) -> None:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        self._watchdog_tripped = False
+        self._watchdog_ok = True
+        self._watchdog_age_ms = 0.0
+        if arm is not None:
+            self._watchdog_armed = bool(arm)
+        if self._watchdog_armed:
+            self._watchdog_last_feed_mono = now
+        else:
+            self._watchdog_last_feed_mono = None
+
+    def feed_watchdog(
+        self,
+        now_monotonic: float | None = None,
+        *,
+        arm: bool | None = None,
+    ) -> dict[str, Any]:
+        """Reset/feed the 0.5 s safety watchdog (accepts injectable monotonic clock)."""
+        with self._lock:
+            self._feed_watchdog_unlocked(now_monotonic=now_monotonic, arm=arm)
+            return {
+                "watchdog_ok": bool(self._watchdog_ok),
+                "watchdog_age_ms": float(self._watchdog_age_ms),
+                "armed": bool(self._watchdog_armed),
+            }
+
+    def _check_watchdog_unlocked(self, now_monotonic: float | None = None) -> bool:
+        now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        if self._watchdog_tripped:
+            self._watchdog_ok = False
+            if self._watchdog_last_feed_mono is not None:
+                elapsed_ms = max(0.0, (now - self._watchdog_last_feed_mono) * 1000.0)
+                self._watchdog_age_ms = round(
+                    max(self._watchdog_age_ms, self.watchdog_timeout_s * 1000.0, elapsed_ms), 1
+                )
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._auger_load_pct = 0.0
+            return False
+
+        if not self._watchdog_armed:
+            self._watchdog_ok = True
+            self._watchdog_age_ms = 0.0
+            return True
+
+        ref_mono = self._watchdog_last_feed_mono if self._watchdog_last_feed_mono is not None else now
+        elapsed_s = max(0.0, now - ref_mono)
+        self._watchdog_age_ms = round(elapsed_s * 1000.0, 1)
+        if elapsed_s >= self.watchdog_timeout_s:
+            self._watchdog_tripped = True
+            self._watchdog_armed = False
+            self._watchdog_ok = False
+            self._watchdog_age_ms = round(max(self.watchdog_timeout_s * 1000.0, elapsed_s * 1000.0), 1)
+            self._vx = 0.0
+            self._vy = 0.0
+            self._wz = 0.0
+            self._auger_load_pct = 0.0
+            if self._connected:
+                self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
+                self._sync_deck_to_kit_unlocked(force=True)
+            return False
+
+        self._watchdog_ok = True
+        return True
+
+    def check_watchdog(self, now_monotonic: float | None = None) -> bool:
+        """Check 0.5 s safety watchdog; trips STOP & disengages front attachment on timeout."""
+        with self._lock:
+            return self._check_watchdog_unlocked(now_monotonic=now_monotonic)
+
+    def _compute_wheel_slip_pct_unlocked(self) -> float:
+        """4WD wheel slip model clamped strictly in [0.0, 45.0]%."""
+        if self._estop_active or (not self._watchdog_ok) or (abs(self._vx) <= 0.03 and abs(self._wz) <= 0.05):
+            return 0.0
+        speed_ratio = min(1.0, abs(self._vx) / 1.5)
+        turn_ratio = min(1.0, abs(self._wz) / 2.0)
+        motion_factor = min(1.0, 0.55 * speed_ratio + 0.45 * turn_ratio + 0.20)
+
+        on_ice = self._near_target_kind_unlocked("ice_patch", radius_extra=0.65)
+        on_wet = self._near_target_kind_unlocked("wet_snow", radius_extra=0.65) or self._near_target_kind_unlocked(
+            "wet_hazard", radius_extra=0.65
+        )
+        ds_mode = self._deep_snow_mode
+        if ds_mode != "deep_snow_bite":
+            eval_mode, _, _ = self._evaluate_local_deep_snow_unlocked()
+            if eval_mode == "deep_snow_bite":
+                ds_mode = "deep_snow_bite"
+
+        if on_ice:
+            slip = 30.0 + 13.5 * motion_factor
+        elif ds_mode == "deep_snow_bite":
+            slip = 21.0 + 11.5 * motion_factor
+        elif on_wet:
+            slip = 15.0 + 8.0 * motion_factor
+        elif self._site_id == "campus_hall" or str(self._site_cfg.get("environment", "")) == "indoor":
+            slip = 1.2 + 1.6 * motion_factor
+        else:
+            slip = 2.4 + 4.0 * motion_factor
+
+        if self._kit_wheel_slip_pct is not None:
+            slip = max(slip, float(self._kit_wheel_slip_pct))
+        return round(max(0.0, min(45.0, slip)), 2)
+
+    @property
+    def nav2_closed_loop(self) -> bool:
+        with self._lock:
+            return self._is_nav2_closed_loop_enabled_unlocked()
+
+    def _is_nav2_closed_loop_enabled_unlocked(self) -> bool:
+        if self._nav2_closed_loop_explicit:
+            return bool(self._nav2_closed_loop)
+        bridge_cl = bool(getattr(self._nav2_bridge, "nav2_closed_loop", False)) if self._nav2_bridge is not None else False
+        return bool(self._nav2_closed_loop or bridge_cl)
+
+    def set_nav2_closed_loop(self, enabled: bool) -> bool:
+        """Enable/disable direct WSL2 Nav2 `/cmd_vel` -> Kit `set_robot_velocity` closed-loop mode."""
+        with self._lock:
+            self._nav2_closed_loop = bool(enabled)
+            self._nav2_closed_loop_explicit = True
+            self.cfg.nav2_closed_loop = self._nav2_closed_loop
+            if self._nav2_bridge is not None and callable(getattr(self._nav2_bridge, "set_nav2_closed_loop", None)):
+                try:
+                    self._nav2_bridge.set_nav2_closed_loop(self._nav2_closed_loop)
+                except Exception:
+                    pass
+            return self._nav2_closed_loop
+
+    def _try_nav2_closed_loop_cmd_unlocked(
+        self,
+        wx: float,
+        wy: float,
+        goal_yaw: float,
+        max_speed: float,
+    ) -> tuple[float, float] | None:
+        """Query fresh Nav2 `/cmd_vel` when `nav_engine == 'ros2_nav2'` & `nav2_closed_loop` is enabled."""
+        if self._nav_engine != "ros2_nav2" or not self._is_nav2_closed_loop_enabled_unlocked():
+            return None
+        bridge = self._nav2_bridge
+        if bridge is None:
+            self._nav2_wsl_connected = False
+            return None
+        is_conn = getattr(bridge, "is_connected", None)
+        connected = bool(callable(is_conn) and is_conn())
+        self._nav2_wsl_connected = connected
+        if not connected:
+            return None
+
+        pose_t = (self._pose.x, self._pose.y, self._pose.yaw_deg)
+        goal_t = (wx, wy, goal_yaw)
+        max_vx = min(self._resolve_kinematic_speed("max_vx_mps"), max(0.15, float(max_speed)))
+        max_wz = self._resolve_kinematic_speed("max_wz_rps")
+
+        try:
+            cl_fn = getattr(bridge, "get_closed_loop_cmd_vel", None)
+            if callable(cl_fn):
+                res = cl_fn(
+                    pose_t,
+                    goal_t,
+                    self._last_lidar_points,
+                    vx=self._vx,
+                    wz=self._wz,
+                    crowd_pedestrians=self._pedestrians_snapshot_unlocked(),
+                    site_id=self._site_id,
+                )
+                if isinstance(res, dict) and res.get("use_closed_loop") and res.get("vx") is not None:
+                    vx_c = max(-max_vx, min(max_vx, float(res["vx"])))
+                    wz_c = max(-max_wz, min(max_wz, float(res.get("wz", 0.0))))
+                    return (round(vx_c, 4), round(wz_c, 4))
+                self._nav2_wsl_connected = bool(res.get("connected", False)) if isinstance(res, dict) else False
+                return None
+
+            cmd_fn = getattr(bridge, "compute_cmd_vel", None)
+            if callable(cmd_fn):
+                nv = cmd_fn(pose_t, goal_t, self._last_lidar_points)
+                if isinstance(nv, dict) and nv.get("source") == "ros2_nav2":
+                    vx_c = max(-max_vx, min(max_vx, float(nv.get("vx", 0.0))))
+                    wz_c = max(-max_wz, min(max_wz, float(nv.get("wz", 0.0))))
+                    return (round(vx_c, 4), round(wz_c, 4))
+        except Exception:
+            self._nav2_wsl_connected = False
+        return None
+
+    def set_active_camera(self, camera: str) -> str:
+        """Select active PerceptionDeck camera ('front', 'left', 'right', or 'floor') and forward to Kit :8227."""
+        cam = _validate_camera_role(camera)
+        with self._lock:
+            self._active_camera = cam
+            if self._connected:
+                self.kit.send_command("set_active_camera", {"camera": cam})
+            return cam
+
+    def get_active_camera(self) -> str:
+        with self._lock:
+            return self._active_camera
 
     def _sync_deck_to_kit_unlocked(self, *, force: bool = True) -> None:
         mods, _, _, _, led = self._compute_modules_unlocked()
@@ -541,7 +880,13 @@ class SimCleanerAdapter(CleanerHAL):
     # ------------------------------------------------------------------
     # Stage 5 Shared Cross-Worker Contract Helpers
     # ------------------------------------------------------------------
-    def set_nav_engine(self, nav_engine: str, nav2_bridge: Any = None) -> dict[str, Any]:
+    def set_nav_engine(
+        self,
+        nav_engine: str,
+        nav2_bridge: Any = None,
+        *,
+        nav2_closed_loop: bool | None = None,
+    ) -> dict[str, Any]:
         eng = str(nav_engine).strip()
         if eng not in ("python_a_star", "ros2_nav2"):
             raise ValueError(f"Unsupported nav_engine {eng!r}; expected 'python_a_star' or 'ros2_nav2'")
@@ -549,6 +894,14 @@ class SimCleanerAdapter(CleanerHAL):
             self._nav_engine = eng
             if nav2_bridge is not None:
                 self._nav2_bridge = nav2_bridge
+            if nav2_closed_loop is not None:
+                self.set_nav2_closed_loop(nav2_closed_loop)
+            elif self._nav2_closed_loop_explicit and self._nav2_bridge is not None:
+                if callable(getattr(self._nav2_bridge, "set_nav2_closed_loop", None)):
+                    try:
+                        self._nav2_bridge.set_nav2_closed_loop(self._nav2_closed_loop)
+                    except Exception:
+                        pass
             connected = False
             if self._nav2_bridge is not None and callable(getattr(self._nav2_bridge, "is_connected", None)):
                 try:
@@ -560,6 +913,7 @@ class SimCleanerAdapter(CleanerHAL):
                 "ok": True,
                 "nav_engine": self._nav_engine,
                 "nav2_wsl_connected": self._nav2_wsl_connected,
+                "nav2_closed_loop": self._is_nav2_closed_loop_enabled_unlocked(),
                 "fallback_active": bool(self._nav_engine == "ros2_nav2" and not self._nav2_wsl_connected),
             }
 
@@ -907,6 +1261,30 @@ class SimCleanerAdapter(CleanerHAL):
             self._estop_active = bool(st["estop_active"])
         if "drive_status" in st:
             self._drive_status = str(st["drive_status"])
+        if "active_camera" in st:
+            raw_cam = str(st["active_camera"]).strip().lower()
+            if raw_cam in VALID_CAMERAS:
+                self._active_camera = raw_cam
+        if "watchdog_ok" in st:
+            kit_wd_ok = bool(st["watchdog_ok"])
+            if not kit_wd_ok:
+                self._watchdog_tripped = True
+                self._watchdog_armed = False
+                self._watchdog_ok = False
+                self._vx = 0.0
+                self._vy = 0.0
+                self._wz = 0.0
+                if "watchdog_age_ms" in st:
+                    self._watchdog_age_ms = round(
+                        max(self._watchdog_age_ms, float(st.get("watchdog_age_ms", 500.0))), 1
+                    )
+        if "wheel_slip_pct" in st and st["wheel_slip_pct"] is not None:
+            try:
+                self._kit_wheel_slip_pct = max(0.0, min(45.0, float(st["wheel_slip_pct"])))
+            except (TypeError, ValueError):
+                self._kit_wheel_slip_pct = None
+        else:
+            self._kit_wheel_slip_pct = None
 
         raw_lidar = st.get("lidar_points")
         if isinstance(raw_lidar, list):
@@ -1029,6 +1407,7 @@ class SimCleanerAdapter(CleanerHAL):
             self._attachment_type = att
             self._cleaning_mode = CleaningMode.IDLE.value
             self._last_deck_signature = None
+            self._reset_watchdog_unlocked()
             self._res.reset(battery_pct=96.0, attachment_type=att, environment=str(cfg.get("environment", "outdoor_winter")))
             if self._connected:
                 self.kit.send_command("set_site", {"site_id": site_id}, timeout_s=self.cfg.site_switch_timeout_s)
@@ -1166,8 +1545,13 @@ class SimCleanerAdapter(CleanerHAL):
 
     def get_telemetry(self) -> CleanerTelemetry:
         with self._lock:
+            self._check_watchdog_unlocked()
             if self._connected:
                 self._refresh_state_from_kit_unlocked()
+                if self._watchdog_tripped:
+                    self._vx = 0.0
+                    self._vy = 0.0
+                    self._wz = 0.0
             mods, auger_active, plow_down, brushes_active, led = self._compute_modules_unlocked()
             res = self._res.snapshot()
             peds_snap = self._pedestrians_snapshot_unlocked()
@@ -1188,6 +1572,7 @@ class SimCleanerAdapter(CleanerHAL):
                     self._nav2_wsl_connected = bool(self._nav2_bridge.is_connected())
                 except Exception:
                     self._nav2_wsl_connected = False
+            wheel_slip = self._compute_wheel_slip_pct_unlocked()
             return CleanerTelemetry(
                 pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 resources=res,
@@ -1228,6 +1613,10 @@ class SimCleanerAdapter(CleanerHAL):
                 nav2_wsl_connected=bool(self._nav2_wsl_connected),
                 pedestrians=peds_snap,
                 deep_snow_hazards=haz_snap,
+                active_camera=self._active_camera,
+                watchdog_ok=bool(self._watchdog_ok),
+                watchdog_age_ms=float(self._watchdog_age_ms),
+                wheel_slip_pct=float(wheel_slip),
             )
 
     def set_cleaning_mode(self, mode: CleaningMode | str, chute_angle_deg: float | None = None) -> bool:
@@ -1363,7 +1752,13 @@ class SimCleanerAdapter(CleanerHAL):
                 self._deep_snow_mode = ds_mode_init
                 if ds_mode_init == "deep_snow_bite":
                     leg_speed = min(leg_speed, 0.25)
-                if self._nav_engine == "ros2_nav2" and self._nav2_bridge is not None:
+
+                # Stage 6: Optional Nav2 closed-loop direct /cmd_vel -> Kit set_robot_velocity
+                nav2_cl_cmd = self._try_nav2_closed_loop_cmd_unlocked(wx, wy, goal_yaw, leg_speed)
+                using_nav2_closed_loop = nav2_cl_cmd is not None
+                self._nav2_closed_loop_active = using_nav2_closed_loop
+
+                if not using_nav2_closed_loop and self._nav_engine == "ros2_nav2" and self._nav2_bridge is not None:
                     is_conn = getattr(self._nav2_bridge, "is_connected", None)
                     self._nav2_wsl_connected = bool(callable(is_conn) and is_conn())
                     if self._nav2_wsl_connected and callable(getattr(self._nav2_bridge, "compute_cmd_vel", None)):
@@ -1405,7 +1800,17 @@ class SimCleanerAdapter(CleanerHAL):
                 }
                 if wp_pass_through:
                     drive_params["pass_through"] = True
-                resp = self.kit.send_command("drive_to_pose", drive_params)
+
+                if using_nav2_closed_loop and nav2_cl_cmd is not None:
+                    nav_vx, nav_wz = nav2_cl_cmd
+                    self._vx = nav_vx
+                    self._wz = nav_wz
+                    self._feed_watchdog_unlocked(arm=(abs(nav_vx) > 1e-3 or abs(nav_wz) > 1e-3))
+                    resp = self.kit.send_command("set_robot_velocity", {"vx": nav_vx, "wz": nav_wz})
+                    self._sync_deck_to_kit_unlocked(force=True)
+                else:
+                    self._reset_watchdog_unlocked()
+                    resp = self.kit.send_command("drive_to_pose", drive_params)
                 if not resp.get("ok"):
                     self.stop()
                     return NavigationResult(
@@ -1662,6 +2067,7 @@ class SimCleanerAdapter(CleanerHAL):
                                 self._vx = 0.0
                                 self._wz = 0.0
                                 self._auger_load_pct = 0.0
+                                self._reset_watchdog_unlocked()
                                 self._sync_deck_to_kit_unlocked(force=True)
                                 paused_for_obstacle = True
                             self._obstacle_wait_elapsed_s += dt_step
@@ -1700,7 +2106,31 @@ class SimCleanerAdapter(CleanerHAL):
                             if self._deep_snow_mode == "deep_snow_bite":
                                 desired_speed = min(desired_speed, 0.25)
 
-                            if paused_for_obstacle or abs(desired_speed - active_drive_speed) >= 0.12:
+                            if self._nav_engine == "ros2_nav2" and self._is_nav2_closed_loop_enabled_unlocked():
+                                cl_tick = self._try_nav2_closed_loop_cmd_unlocked(wx, wy, goal_yaw, desired_speed)
+                                if cl_tick is not None:
+                                    nav_vx, nav_wz = cl_tick
+                                    nav_vx = math.copysign(min(abs(nav_vx), desired_speed), nav_vx)
+                                    self._vx = round(nav_vx, 4)
+                                    self._wz = round(nav_wz, 4)
+                                    self._feed_watchdog_unlocked(arm=(abs(self._vx) > 1e-3 or abs(self._wz) > 1e-3))
+                                    self.kit.send_command("set_robot_velocity", {"vx": self._vx, "wz": self._wz})
+                                    self._sync_deck_to_kit_unlocked(force=False)
+                                    using_nav2_closed_loop = True
+                                    self._nav2_closed_loop_active = True
+                                    paused_for_obstacle = False
+                                else:
+                                    # Automatic safe fallback to Pure Pursuit / Python A* when Nav2 goes stale or offline
+                                    fell_back = using_nav2_closed_loop
+                                    using_nav2_closed_loop = False
+                                    self._nav2_closed_loop_active = False
+                                    self._reset_watchdog_unlocked()
+                                    if fell_back or paused_for_obstacle or abs(desired_speed - active_drive_speed) >= 0.12:
+                                        paused_for_obstacle = False
+                                        active_drive_speed = desired_speed
+                                        drive_params["max_speed_mps"] = active_drive_speed
+                                        self.kit.send_command("drive_to_pose", drive_params)
+                            elif paused_for_obstacle or abs(desired_speed - active_drive_speed) >= 0.12:
                                 paused_for_obstacle = False
                                 active_drive_speed = desired_speed
                                 drive_params["max_speed_mps"] = active_drive_speed
@@ -1751,6 +2181,8 @@ class SimCleanerAdapter(CleanerHAL):
             self._vy = 0.0
             self._wz = 0.0
             self._auger_load_pct = 0.0
+            self._nav2_closed_loop_active = False
+            self._reset_watchdog_unlocked()
             if self._connected:
                 self.kit.send_command("set_robot_velocity", {"vx": 0.0, "wz": 0.0})
                 self._sync_deck_to_kit_unlocked()
@@ -1762,6 +2194,8 @@ class SimCleanerAdapter(CleanerHAL):
             self._vy = 0.0
             self._wz = 0.0
             self._auger_load_pct = 0.0
+            self._nav2_closed_loop_active = False
+            self._reset_watchdog_unlocked()
             if self._connected:
                 self.kit.send_command("safe_stop")
                 self._sync_deck_to_kit_unlocked()
@@ -1769,6 +2203,7 @@ class SimCleanerAdapter(CleanerHAL):
     def clear_safe_stop(self) -> None:
         with self._lock:
             self._estop_active = False
+            self._reset_watchdog_unlocked()
             if self._connected:
                 self.kit.send_command("clear_safe_stop")
 
@@ -1781,7 +2216,12 @@ class SimCleanerAdapter(CleanerHAL):
             self._vx = max(-max_vx, min(max_vx, float(vx)))
             self._vy = max(-0.4, min(0.4, float(vy)))
             self._wz = max(-max_wz, min(max_wz, float(wz)))
-            self._docked = False
+            is_moving_cmd = abs(self._vx) > 1e-3 or abs(self._vy) > 1e-3 or abs(self._wz) > 1e-3
+            if is_moving_cmd:
+                self._feed_watchdog_unlocked(arm=True)
+                self._docked = False
+            else:
+                self._reset_watchdog_unlocked()
             if self._connected:
                 resp = self.kit.send_command("set_robot_velocity", {"vx": self._vx, "wz": self._wz})
                 self._sync_deck_to_kit_unlocked()
@@ -1789,7 +2229,8 @@ class SimCleanerAdapter(CleanerHAL):
             return True
 
     def get_live_camera_jpeg(self, camera_role: str = "front") -> bytes | None:
-        return self.cam.fetch_jpeg(camera_role=camera_role)
+        role = _validate_camera_role(camera_role)
+        return self.cam.fetch_jpeg(camera_role=role)
 
     def capture_frame(
         self,
@@ -1797,16 +2238,26 @@ class SimCleanerAdapter(CleanerHAL):
         zone_id: str | None = None,
         lighting: str = "day",
     ) -> CapturedFrame:
-        rgb = self.cam.fetch_rgb(camera_role=camera_role)
+        role = _validate_camera_role(camera_role)
+        rgb = self.cam.fetch_rgb(camera_role=role)
         with self._lock:
             res = self._res.snapshot()
             if rgb is None:
-                rgb = self._fallback_sim.render_frame(
+                base_role = "floor" if role == "floor" else "front"
+                yaw_off = 90.0 if role == "left" else (-90.0 if role == "right" else 0.0)
+                eff_pose = (self._pose.x, self._pose.y, _wrap_angle_deg(self._pose.yaw_deg + yaw_off))
+                base_rgb = self._fallback_sim.render_frame(
                     site_id=self._site_id,
-                    camera_role=camera_role,
+                    camera_role=base_role,
                     lighting=lighting or self._lighting,
                     sensor_occlusion_pct=res.sensor_occlusion_pct,
-                    robot_pose=(self._pose.x, self._pose.y, self._pose.yaw_deg),
+                    robot_pose=eff_pose,
+                )
+                rgb = _stylize_4cam_rgb(
+                    base_rgb,
+                    camera_role=role,
+                    site_id=self._site_id,
+                    pose=(self._pose.x, self._pose.y, self._pose.yaw_deg),
                 )
             return CapturedFrame(
                 image_rgb=rgb,
@@ -1814,7 +2265,7 @@ class SimCleanerAdapter(CleanerHAL):
                 height=int(rgb.shape[0]),
                 timestamp_utc=_utc_now_iso(),
                 source="isaac",
-                camera_role=camera_role,
+                camera_role=role,
                 site_id=self._site_id,
                 lighting=lighting or self._lighting,
                 pose=RobotPose(self._pose.x, self._pose.y, self._pose.yaw_deg),
