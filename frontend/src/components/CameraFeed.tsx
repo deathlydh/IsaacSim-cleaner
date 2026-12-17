@@ -9,7 +9,9 @@ import {
   RefreshCw,
   ShieldAlert,
 } from 'lucide-react';
+import { CAMERA_ROLE_META, CAMERA_ROLE_ORDER } from '../constants/cleaner';
 import { useApp } from '../context/AppContext';
+import type { CameraRole } from '../types/api';
 
 const BLANK_GIF =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -20,8 +22,7 @@ interface CameraFeedProps {
 }
 
 export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, className = '' }) => {
-  const { telemetry, systemStatus, setLightbox } = useApp();
-  const [cameraRole, setCameraRole] = useState<'front' | 'floor'>('front');
+  const { telemetry, systemStatus, activeCamera, switchCamera, setLightbox } = useApp();
   const [overlay, setOverlay] = useState(true);
   // Default to chained double-buffered latest.jpg so Chrome never leaks MJPEG sockets or renders broken icons
   const [transport, setTransport] = useState<'jpg' | 'mjpeg'>('jpg');
@@ -29,9 +30,16 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
   const [frameFailed, setFrameFailed] = useState(false);
   const [retrySeed, setRetrySeed] = useState(0);
 
+  const cameraRole: CameraRole = activeCamera;
   const mjpegRef = useRef<HTMLImageElement | null>(null);
   const sidRef = useRef<string>(`${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const overlayParam = overlay ? '1' : '0';
+
+  const handleSelectCamera = (cam: CameraRole) => {
+    setFrameFailed(false);
+    setRetrySeed((k) => k + 1);
+    void switchCamera(cam);
+  };
 
   // Safe double-buffered JPG polling
   useEffect(() => {
@@ -96,22 +104,35 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
   const mjpegUrl = `/api/v1/camera/stream?overlay=${overlayParam}&camera=${cameraRole}&sid=${sidRef.current}_${retrySeed}`;
   const occlusion = Math.round(telemetry.resources.sensor_occlusion_pct);
   const fouled = telemetry.robot.modules.perception_snow_fouled || occlusion >= 45;
+  const watchdogOk = telemetry.robot.watchdog_ok;
+  const watchdogAgeMs = Math.round(telemetry.robot.watchdog_age_ms);
+  const cvBackendRaw =
+    telemetry.cv.backend_active ||
+    telemetry.cv.engine ||
+    systemStatus.cv_backend_active ||
+    'opencv_pixel_v1';
+  const isOnnxActive = cvBackendRaw.toLowerCase().includes('onnx');
 
   const handleOpenFullscreen = () => {
     const ts = Date.now();
     setLightbox({
-      title: `Камера CleanBot S1 (${cameraRole === 'front' ? 'Фронтальная' : 'Напольная'})`,
+      title: `Камера CleanBot S1 (${CAMERA_ROLE_META[cameraRole].ru})`,
       subtitle: `${telemetry.mission_state_ru} • Освещение: ${telemetry.lighting}`,
       beforeUrl: `/api/v1/camera/latest.jpg?overlay=0&camera=${cameraRole}&t=${ts}`,
       annotatedUrl: `/api/v1/camera/latest.jpg?overlay=1&camera=${cameraRole}&t=${ts}`,
       initialTab: overlay ? 'annotated' : 'before',
       metadata: [
         {
+          label: 'Камера',
+          value: CAMERA_ROLE_META[cameraRole].ru,
+        },
+        {
           label: 'Позиция',
           value: `X=${telemetry.robot.pose.x.toFixed(2)} Y=${telemetry.robot.pose.y.toFixed(2)} м`,
         },
         { label: 'Залепление оптики', value: `${occlusion}%` },
         { label: 'Чистота CV', value: `${Math.round(telemetry.cv.last_cleanliness_score)}%` },
+        { label: 'CV-движок', value: isOnnxActive ? 'ONNX YOLO' : 'OpenCV CPU' },
       ],
     });
   };
@@ -124,36 +145,27 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
       <div className="px-3 py-2 bg-[#0C1425]/95 border-b border-slate-800/80 flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
           <Camera className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-          {/* Front / Floor Switcher */}
-          <div className="inline-flex rounded-lg bg-slate-900 p-0.5 border border-slate-700/80">
-            <button
-              type="button"
-              onClick={() => {
-                setCameraRole('front');
-                setFrameFailed(false);
-              }}
-              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
-                cameraRole === 'front'
-                  ? 'bg-cyan-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Фронт
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCameraRole('floor');
-                setFrameFailed(false);
-              }}
-              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors ${
-                cameraRole === 'floor'
-                  ? 'bg-cyan-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              Пол / Ковш
-            </button>
+          {/* 4-Camera Switcher: Front / Left / Right / Floor */}
+          <div
+            className="inline-flex rounded-lg bg-slate-900 p-0.5 border border-slate-700/80"
+            role="group"
+            aria-label="Переключение 4 камер робота"
+          >
+            {CAMERA_ROLE_ORDER.map((cam) => (
+              <button
+                key={cam}
+                type="button"
+                onClick={() => handleSelectCamera(cam)}
+                title={CAMERA_ROLE_META[cam].ru}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  cameraRole === cam
+                    ? 'bg-cyan-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {CAMERA_ROLE_META[cam].short}
+              </button>
+            ))}
           </div>
 
           <span
@@ -248,7 +260,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
           <div className="flex flex-col items-center justify-center text-center p-6 scada-grid-bg w-full h-full">
             <Camera className="w-8 h-8 text-slate-600 mb-2" />
             <div className="text-xs font-semibold text-slate-300">
-              Ожидание видеопотока ({cameraRole === 'front' ? 'Фронт' : 'Пол'})
+              Ожидание видеопотока ({CAMERA_ROLE_META[cameraRole].short})
             </div>
             <div className="text-[11px] text-slate-500 mt-1 max-w-xs">
               Канал /api/v1/camera/stream подключится автоматически при запуске бэкенда.
@@ -283,7 +295,16 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
           </div>
         )}
 
-        {!telemetry.robot.estop_active && fouled && (
+        {!telemetry.robot.estop_active && !watchdogOk && (
+          <div className="pointer-events-none absolute inset-x-4 top-3 px-3 py-1.5 rounded-lg bg-red-600/90 border border-red-300/60 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-glowRed">
+            <OctagonAlert className="w-4 h-4 shrink-0 animate-pulse" />
+            <span>
+              WATCHDOG STOP ({watchdogAgeMs >= 500 ? `${watchdogAgeMs} мс` : '>500 мс'}) — ПРИВОД И INTERLOCK ОСТАНОВЛЕНЫ
+            </span>
+          </div>
+        )}
+
+        {!telemetry.robot.estop_active && watchdogOk && fouled && (
           <div className="pointer-events-none absolute inset-x-4 top-3 px-3 py-1.5 rounded-lg bg-rose-600/90 border border-rose-300/60 text-white text-xs font-bold flex items-center justify-center gap-2">
             <Flame className="w-4 h-4 shrink-0 animate-pulse" />
             <span>
@@ -293,7 +314,7 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
           </div>
         )}
 
-        {!telemetry.robot.estop_active && !fouled && telemetry.robot.obstacle_detected && (
+        {!telemetry.robot.estop_active && watchdogOk && !fouled && telemetry.robot.obstacle_detected && (
           <div className="pointer-events-none absolute inset-x-4 top-3 px-3 py-1.5 rounded-lg bg-amber-600/90 border border-amber-300/60 text-white text-xs font-bold flex items-center justify-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0" />
             <span>
@@ -305,7 +326,8 @@ export const CameraFeed: React.FC<CameraFeedProps> = ({ compact = false, classNa
         {/* Bottom HUD */}
         <div className="pointer-events-none absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-2 text-[10px] font-mono-num">
           <div className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-sm text-slate-200 border border-white/10">
-            {overlay ? 'CV ВКЛ' : 'RAW'} • {Math.round(telemetry.cv.processing_ms)} мс • Чистота{' '}
+            {CAMERA_ROLE_META[cameraRole].short} • {overlay ? 'CV ВКЛ' : 'RAW'} •{' '}
+            {isOnnxActive ? 'ONNX YOLO' : 'OpenCV CPU'} • {Math.round(telemetry.cv.processing_ms)} мс • Чистота{' '}
             {Math.round(telemetry.cv.last_cleanliness_score)}%
           </div>
           <div className="px-2 py-0.5 rounded bg-black/70 backdrop-blur-sm text-cyan-300 border border-cyan-400/20">

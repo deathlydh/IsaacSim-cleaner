@@ -1,12 +1,14 @@
 import {
   FALLBACK_DEMO_SCENARIOS,
   FALLBACK_MAPS,
+  INITIAL_SERVICES_STATUS,
   MISSION_STATE_META,
   SCENARIO_PRIORITY_ORDER,
 } from '../constants/cleaner';
 import type {
   AdapterMode,
   AttachmentType,
+  CameraRole,
   CleaningMode,
   CoverageCellItem,
   DeepSnowHazard,
@@ -15,8 +17,11 @@ import type {
   IncidentKind,
   IncidentRecord,
   LightingPreset,
+  LocalServiceStatus,
   MapData,
   MapTarget,
+  MissionBlackboxFrame,
+  MissionBlackboxSummary,
   MissionRecord,
   MissionReportDetail,
   MissionState,
@@ -24,6 +29,9 @@ import type {
   OperatorStatus,
   PedestrianTelemetry,
   ServiceCycleRecord,
+  ServiceName,
+  ServiceState,
+  ServicesStatusResponse,
   SiteId,
   StaticObstacle,
   SystemEvent,
@@ -109,6 +117,21 @@ function normNavEngine(v: unknown): NavEngine {
 function normDeepSnowMode(v: unknown): DeepSnowMode {
   if (v === 'deep_snow_bite' || v === 'deep_snow_wall' || v === 'normal') return v;
   return 'normal';
+}
+
+export function normCameraRole(v: unknown): CameraRole {
+  if (v === 'left' || v === 'right' || v === 'floor' || v === 'front') return v;
+  return 'front';
+}
+
+function normServiceState(v: unknown, running: boolean): ServiceState {
+  if (v === 'stopped' || v === 'starting' || v === 'running' || v === 'error') return v;
+  return running ? 'running' : 'stopped';
+}
+
+function normCvBackendName(v: unknown): string {
+  const s = asStr(v, '').trim();
+  return s || 'opencv_pixel_v1';
 }
 
 function normPedestrians(raw: unknown): PedestrianTelemetry[] {
@@ -242,6 +265,81 @@ export function normalizeSystemStatus(raw: unknown): SystemStatus {
     chute_safety_override: asBool(o.chute_safety_override, false),
     pedestrians,
     deep_snow_hazards: deepSnowHazards,
+    active_camera: normCameraRole(o.active_camera),
+    watchdog_ok: asBool(o.watchdog_ok, true),
+    watchdog_age_ms: Math.max(0, asNum(o.watchdog_age_ms, 0)),
+    wheel_slip_pct: Math.max(0, Math.min(100, asNum(o.wheel_slip_pct, 0))),
+    blackbox_frames: Math.max(0, Math.round(asNum(o.blackbox_frames, 0))),
+    cv_backend_active: normCvBackendName(o.cv_backend_active ?? o.cv_engine),
+  };
+}
+
+export function normalizeServicesStatus(raw: unknown): ServicesStatusResponse {
+  const o = asObj(raw);
+  const rawServices = asObj(o.services);
+  const autoObj = asObj(o.auto_attach);
+
+  const normalizeOne = (name: ServiceName): LocalServiceStatus => {
+    const fb = INITIAL_SERVICES_STATUS.services[name];
+    const s = asObj(rawServices[name]);
+    const running = asBool(s.running, fb.running);
+    const portsRaw = Array.isArray(s.ports) ? s.ports : fb.ports;
+    const logsRaw = Array.isArray(s.logs) ? s.logs.map((line) => String(line)) : [];
+    return {
+      name,
+      label: asStr(s.label, fb.label),
+      state: normServiceState(s.state, running),
+      running,
+      healthy: asBool(s.healthy, false),
+      pid: s.pid !== null && s.pid !== undefined ? asNum(s.pid) : null,
+      managed_by_orchestrator: asBool(s.managed_by_orchestrator, false),
+      ports: portsRaw.map((p) => asNum(p, 0)).filter((p) => p > 0),
+      message: asStr(s.message, fb.message),
+      started_at: typeof s.started_at === 'string' ? s.started_at : null,
+      logs: logsRaw,
+    };
+  };
+
+  const logs = Array.isArray(o.logs) ? o.logs.map((line) => String(line)) : [];
+  return {
+    ok: asBool(o.ok, true),
+    services: {
+      isaac_sim: normalizeOne('isaac_sim'),
+      wsl_nav2: normalizeOne('wsl_nav2'),
+      rviz2: normalizeOne('rviz2'),
+    },
+    logs,
+    auto_attach: {
+      isaac_active: asBool(autoObj.isaac_active, false),
+      nav2_active: asBool(autoObj.nav2_active, false),
+    },
+  };
+}
+
+export function normalizeMissionBlackbox(raw: unknown, missionId: number): MissionBlackboxSummary {
+  const o = asObj(raw);
+  const rawCounts = asObj(o.safety_event_counts);
+  const safety_event_counts: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawCounts)) {
+    safety_event_counts[k] = Math.max(0, Math.round(asNum(v, 0)));
+  }
+  const recentRaw = Array.isArray(o.recent_frames) ? o.recent_frames : [];
+  const recent_frames: MissionBlackboxFrame[] = recentRaw
+    .filter((f) => f && typeof f === 'object')
+    .map((f) => f as MissionBlackboxFrame);
+  const resolvedId = Math.max(0, Math.round(asNum(o.mission_id, missionId)));
+  return {
+    ok: asBool(o.ok, true),
+    mission_id: resolvedId,
+    file_name: asStr(o.file_name, `mission_${resolvedId}.jsonl`),
+    exists: asBool(o.exists, false),
+    total_frames: Math.max(0, Math.round(asNum(o.total_frames, 0))),
+    telemetry_frames: Math.max(0, Math.round(asNum(o.telemetry_frames, 0))),
+    safety_events_count: Math.max(0, Math.round(asNum(o.safety_events_count, 0))),
+    safety_event_counts,
+    size_bytes: Math.max(0, Math.round(asNum(o.size_bytes, 0))),
+    download_url: asStr(o.download_url, `/api/v1/missions/${resolvedId}/blackbox.jsonl`),
+    recent_frames,
   };
 }
 
@@ -256,6 +354,7 @@ export function normalizeTelemetry(raw: unknown): TelemetryFrame {
   const res = asObj(o.resources);
   const cov = asObj(o.coverage);
   const cv = asObj(o.cv);
+  const missionObj = asObj(o.mission);
   const fallbackDock = FALLBACK_MAPS[siteId].dock_station;
 
   const estopActive = asBool(r.estop_active, false);
@@ -333,6 +432,14 @@ export function normalizeTelemetry(raw: unknown): TelemetryFrame {
       nav2_wsl_connected: asBool(r.nav2_wsl_connected, false),
       pedestrians: normPedestrians(r.pedestrians),
       deep_snow_hazards: normDeepSnowHazards(r.deep_snow_hazards),
+      active_camera: normCameraRole(r.active_camera ?? o.active_camera),
+      watchdog_ok: asBool(r.watchdog_ok ?? o.watchdog_ok, true),
+      watchdog_age_ms: Math.max(0, asNum(r.watchdog_age_ms ?? o.watchdog_age_ms, 0)),
+      wheel_slip_pct: Math.max(0, Math.min(100, asNum(r.wheel_slip_pct ?? o.wheel_slip_pct, 0))),
+      blackbox_frames: Math.max(
+        0,
+        Math.round(asNum(r.blackbox_frames ?? missionObj.blackbox_frames ?? o.blackbox_frames, 0))
+      ),
     },
     resources: {
       battery_pct: asNum(res.battery_pct, 92),
@@ -363,6 +470,10 @@ export function normalizeTelemetry(raw: unknown): TelemetryFrame {
       sensor_occlusion_pct: asNum(cv.sensor_occlusion_pct, occlusion),
       processing_ms: asNum(cv.processing_ms, 22),
       active_detections: asNum(cv.active_detections, 0),
+      engine: normCvBackendName(cv.engine ?? cv.backend_active ?? o.cv_backend_active),
+      backend_active: normCvBackendName(
+        cv.backend_active ?? cv.cv_backend_active ?? cv.engine ?? o.cv_backend_active
+      ),
     },
   };
 }
